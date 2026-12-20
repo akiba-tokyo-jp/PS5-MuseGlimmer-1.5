@@ -88,6 +88,7 @@ struct ApiRequest {
     std::string model;
     std::string rendered_prompt;
     std::string rendered_prefix;
+    std::string rendered_system_prefix;
     std::string gbnf_grammar;
     Json tools = Json::array();
     bool uses_atem_protocol = false;
@@ -660,19 +661,22 @@ inline void serve_openai_api(
                 }
 #endif
                 job->req.rendered_prompt = render_for_msgs(msgs);
-                if (msgs.size() >= 2) {
+                if (!msgs.empty()) {
+                    const std::string marker = is_atem ? "<|eot|>" : "<|im_end|>\n";
                     try {
                         Json probe_msgs = msgs;
                         auto & last_m = probe_msgs.back();
                         const std::string last_role = last_m.is_object() ? last_m.value("role", "") : "";
                         if (last_m.is_object() && (last_role == "user" || last_role == "tool")) {
-                            const std::string orig_c = last_m.value("content", "");
+                            std::string orig_c;
+                            if (last_m.contains("content") && last_m["content"].is_string()) {
+                                orig_c = last_m["content"].get<std::string>();
+                            }
                             last_m["content"] = (!orig_c.empty() && orig_c[0] == 'A') ? "B" : "A";
                             const std::string cand = render_for_msgs(probe_msgs);
                             std::size_t lcp = 0;
                             const std::size_t max_lcp = std::min(cand.size(), job->req.rendered_prompt.size());
                             while (lcp < max_lcp && cand[lcp] == job->req.rendered_prompt[lcp]) ++lcp;
-                            const std::string marker = is_atem ? "<|eot|>" : "<|im_end|>\n";
                             if (lcp >= marker.size()) {
                                 const auto last_end = job->req.rendered_prompt.rfind(marker, lcp - marker.size());
                                 if (last_end != std::string::npos && last_end + marker.size() <= lcp) {
@@ -682,6 +686,39 @@ inline void serve_openai_api(
                         }
                     } catch (...) {
                         job->req.rendered_prefix.clear();
+                    }
+                    try {
+                        Json sys_probe_a = Json::array();
+                        for (const auto & m_it : msgs) {
+                            if (m_it.is_object() && m_it.value("role", "") == "system") {
+                                sys_probe_a.push_back(m_it);
+                            } else {
+                                break;
+                            }
+                        }
+                        Json sys_probe_b = sys_probe_a;
+                        sys_probe_a.push_back({{"role", "user"}, {"content", "A"}});
+                        sys_probe_b.push_back({{"role", "user"}, {"content", "B"}});
+                        const std::string sys_a = render_for_msgs(sys_probe_a);
+                        const std::string sys_b = render_for_msgs(sys_probe_b);
+                        std::size_t sys_lcp = 0;
+                        const std::size_t max_sys = std::min({sys_a.size(), sys_b.size(), job->req.rendered_prompt.size()});
+                        while (sys_lcp < max_sys && sys_a[sys_lcp] == sys_b[sys_lcp] &&
+                               sys_a[sys_lcp] == job->req.rendered_prompt[sys_lcp]) {
+                            ++sys_lcp;
+                        }
+                        if (sys_lcp >= marker.size()) {
+                            const auto sys_end = job->req.rendered_prompt.rfind(marker, sys_lcp - marker.size());
+                            if (sys_end != std::string::npos && sys_end + marker.size() <= sys_lcp) {
+                                job->req.rendered_system_prefix =
+                                    job->req.rendered_prompt.substr(0, sys_end + marker.size());
+                                if (job->req.rendered_prefix.empty()) {
+                                    job->req.rendered_prefix = job->req.rendered_system_prefix;
+                                }
+                            }
+                        }
+                    } catch (...) {
+                        job->req.rendered_system_prefix.clear();
                     }
                 }
             } else {

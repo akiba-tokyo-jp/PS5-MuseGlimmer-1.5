@@ -163,6 +163,32 @@ class Glimmer15Phase5FusionAndSpeculativeTest(unittest.TestCase):
         self.assertNotIn("#if !defined(GLIMMER15_NATIVE_TITLE)", fa_body)
         self.assertIn("q->ne[1] > 32", fa_body)
 
+    def test_64k_live_kv_continuation_swa_ring_and_flexible_prefix_contracts(self) -> None:
+        optim_text = (ROOT / "native/app/qwen_api_optim.h").read_text(encoding="utf-8")
+        server_text = (ROOT / "native/app/openai_server.h").read_text(encoding="utf-8")
+        tail_text = (ROOT / "native/app/qwen_api_tail.inc").read_text(encoding="utf-8")
+        build_text = (ROOT / "tools/build_glimmer15_openai_server.py").read_text(encoding="utf-8")
+
+        # 1. OpenCode Turn-1 single-message + tools and multi-turn system-anchor prefix extraction
+        self.assertIn("if (!msgs.empty())", server_text)
+        self.assertNotIn("if (msgs.size() >= 2)", server_text)
+        self.assertIn("rendered_system_prefix", server_text)
+
+        # 2. Flexible-RAM fallback safety floors (>= 272 MiB reserve, >= 268 MiB post-fault floor > 264 MiB OS floor)
+        self.assertIn("kMinFlexibleReserveBytes = (272u << 20)", optim_text)
+        self.assertIn("kHardFlexibleFloorBytes   = (268u << 20)", optim_text)
+        self.assertIn("MAP_PRIVATE | MAP_ANONYMOUS", optim_text)
+        self.assertIn("would_fit_if_replaced", optim_text)
+
+        # 3. In-place 64K live GPU KV continuation + 39-layer SWA-2048 ring boundary & snapshot restore
+        self.assertIn("live_kv_tokens_", optim_text)
+        self.assertIn("live_prompt_swa_buf_", optim_text)
+        self.assertIn("static_cast<llama_pos>(live_lcp) - 2047", optim_text)
+        self.assertIn("std::max<llama_pos>(slot.min_pos, slot.max_pos - 2047)", optim_text)
+        self.assertIn("prefix_cache.finish_request(*engine, generated_ids, stopped_cancel);", tail_text)
+        self.assertIn("qwen_context_swa_seq_restore_and_trim", build_text)
+        self.assertIn("base_kv->seq_rm(seq_id, trim_from_pos, -1);", build_text)
+
 
 if __name__ == "__main__":
     unittest.main()

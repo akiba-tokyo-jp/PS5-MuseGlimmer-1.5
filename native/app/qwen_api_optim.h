@@ -35,6 +35,7 @@
 #include <sys/stat.h>
 #else
 #include <fcntl.h>
+#include <sys/mman.h>
 #include <sys/stat.h>
 #include <unistd.h>
 #endif
@@ -61,6 +62,9 @@ extern "C" void qwen_vk_set_ext_recurrent_ckpt_active(bool) noexcept __attribute
 extern "C" void qwen_app_moe_begin_prefill_topic() noexcept __attribute__((weak));
 extern "C" std::uint32_t qwen_app_moe_handoff_prefill_topic() noexcept __attribute__((weak));
 extern "C" void qwen_context_set_full_logits_mode(llama_context *, bool) noexcept __attribute__((weak));
+extern "C" std::size_t qwen_context_swa_seq_get_size(llama_context *, llama_seq_id) noexcept __attribute__((weak));
+extern "C" std::size_t qwen_context_swa_seq_get_data(llama_context *, std::uint8_t *, std::size_t, llama_seq_id) noexcept __attribute__((weak));
+extern "C" bool qwen_context_swa_seq_restore_and_trim(llama_context *, const std::uint8_t *, std::size_t, llama_seq_id, llama_pos) noexcept __attribute__((weak));
 #endif
 extern "C" void qwen_app_protection_commit();
 
@@ -145,10 +149,15 @@ inline std::uint64_t query_available_flexible_bytes() noexcept {
 }
 
 class DirectBuffer {
+public:
+    static constexpr std::size_t kMinFlexibleReserveBytes = (272u << 20);
+    static constexpr std::size_t kHardFlexibleFloorBytes   = (268u << 20);
+private:
 #if QWEN_API_HAS_PS5_DIRECT_MEMORY
     std::uint8_t * ptr_ = nullptr;
     std::int64_t phys_ = -1;
     std::size_t capacity_ = 0;
+    bool is_flexible_ = false;
 #else
     std::vector<std::uint8_t> host_storage_;
 #endif
@@ -166,17 +175,61 @@ public:
     }
     std::size_t large_floor() const noexcept { return large_floor_; }
 
+    bool can_hold_size(std::size_t needed) const noexcept {
+        if (needed == 0 || large_floor_ == 0) return false;
+        return needed <= (64u << 20) || needed <= large_floor_;
+    }
+
+    std::size_t direct_capacity() const noexcept {
+#if QWEN_API_HAS_PS5_DIRECT_MEMORY
+        return is_flexible_ ? 0u : capacity_;
+#else
+        return host_storage_.size();
+#endif
+    }
+
+    std::size_t flexible_capacity() const noexcept {
+#if QWEN_API_HAS_PS5_DIRECT_MEMORY
+        return is_flexible_ ? capacity_ : 0u;
+#else
+        return 0u;
+#endif
+    }
+
+    bool would_fit_if_replaced(std::size_t needed, std::size_t min_direct_reserve = (1024u << 20)) const noexcept {
+        if (!can_hold_size(needed)) return false;
+#if defined(GLIMMER15_NATIVE_TITLE) && QWEN_API_HAS_PS5_DIRECT_MEMORY
+        const std::size_t gran = (2u << 20);
+        if (needed > std::numeric_limits<std::size_t>::max() - gran) return false;
+        const std::size_t aligned = ((needed + gran - 1) / gran) * gran;
+        if (ptr_ && needed <= capacity_) return true;
+        const std::uint64_t avail_dir = query_available_direct_bytes();
+        if (avail_dir + direct_capacity() >= aligned + min_direct_reserve) return true;
+        const std::uint64_t avail_flex = query_available_flexible_bytes();
+        if (avail_flex + flexible_capacity() >= aligned + kMinFlexibleReserveBytes) return true;
+        return false;
+#else
+        (void)min_direct_reserve;
+        return capacity() >= needed;
+#endif
+    }
+
     void reset() noexcept {
 #if QWEN_API_HAS_PS5_DIRECT_MEMORY
         if (ptr_ && capacity_) {
-            (void)sceKernelMunmap(ptr_, capacity_);
+            if (is_flexible_) {
+                (void)::munmap(ptr_, capacity_);
+            } else {
+                (void)sceKernelMunmap(ptr_, capacity_);
+            }
         }
-        if (phys_ >= 0 && capacity_) {
+        if (!is_flexible_ && phys_ >= 0 && capacity_) {
             (void)sceKernelReleaseDirectMemory(phys_, capacity_);
         }
         ptr_ = nullptr;
         phys_ = -1;
         capacity_ = 0;
+        is_flexible_ = false;
 #else
         std::vector<std::uint8_t>().swap(host_storage_);
 #endif
@@ -187,7 +240,7 @@ public:
         if (needed > (64u << 20) && needed > large_floor_) return false;
 #if defined(GLIMMER15_NATIVE_TITLE)
         const std::size_t target = needed;
-        const std::size_t gran = (needed > (32u << 20)) ? (32u << 20) : (2u << 20);
+        const std::size_t gran = (2u << 20);
 #else
         const std::size_t target = (needed > (64u << 20)) ? std::max<std::size_t>(needed, large_floor_) : needed;
         const std::size_t gran = (needed > (64u << 20)) ? large_gran_ : (2u << 20);
@@ -197,9 +250,49 @@ public:
 #if QWEN_API_HAS_PS5_DIRECT_MEMORY
 #if defined(GLIMMER15_NATIVE_TITLE)
         if (ptr_ && needed <= capacity_) return true;
+        const std::int64_t pool = sceKernelGetDirectMemorySize();
+        std::int64_t avail_start = -1;
+        std::size_t avail = 0;
+        const bool have_direct_avail =
+            (pool > 0 && sceKernelAvailableDirectMemorySize(0, pool, PS5_KERNEL_DIRECT_ALIGNMENT, &avail_start, &avail) == 0);
+        if (have_direct_avail && avail + direct_capacity() >= aligned + min_direct_reserve) {
+            reset();
+            std::int64_t phys = -1;
+            if (sceKernelAllocateDirectMemory(0, pool, aligned, PS5_KERNEL_DIRECT_ALIGNMENT,
+                                              PS5_KERNEL_DIRECT_TYPE_CPU, &phys) == 0 && phys >= 0) {
+                void * addr = nullptr;
+                if (sceKernelMapDirectMemory(&addr, aligned,
+                                             PS5_KERNEL_PROT_CPU_READ | PS5_KERNEL_PROT_CPU_WRITE,
+                                             0, phys, PS5_KERNEL_DIRECT_ALIGNMENT) == 0 && addr) {
+                    ptr_ = static_cast<std::uint8_t *>(addr);
+                    phys_ = phys;
+                    capacity_ = aligned;
+                    is_flexible_ = false;
+                    return true;
+                }
+                (void)sceKernelReleaseDirectMemory(phys, aligned);
+            }
+        }
+        const std::uint64_t avail_flex = query_available_flexible_bytes();
+        if (avail_flex + flexible_capacity() >= aligned + kMinFlexibleReserveBytes) {
+            reset();
+            void * faddr = ::mmap(nullptr, aligned, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+            if (faddr != MAP_FAILED && faddr != nullptr) {
+                std::memset(faddr, 0, aligned);
+                if (query_available_flexible_bytes() < kHardFlexibleFloorBytes) {
+                    (void)::munmap(faddr, aligned);
+                    return false;
+                }
+                ptr_ = static_cast<std::uint8_t *>(faddr);
+                phys_ = -1;
+                capacity_ = aligned;
+                is_flexible_ = true;
+                return true;
+            }
+        }
+        return false;
 #else
         if (ptr_) return needed <= capacity_;
-#endif
         const std::int64_t pool = sceKernelGetDirectMemorySize();
         if (pool <= 0) return false;
         std::int64_t avail_start = -1;
@@ -224,7 +317,9 @@ public:
         ptr_ = static_cast<std::uint8_t *>(addr);
         phys_ = phys;
         capacity_ = aligned;
+        is_flexible_ = false;
         return true;
+#endif
 #else
         (void)min_direct_reserve;
         if (needed <= host_storage_.size()) return true;
@@ -364,6 +459,9 @@ struct PrefixCacheStats {
     std::uint64_t ssd_indexed_entries = 0;
     double last_ssd_load_ms = 0.0;
     double last_ssd_save_ms = 0.0;
+    std::uint64_t live_kv_hits = 0;
+    std::uint64_t live_kv_reused_tokens = 0;
+    std::uint64_t live_swa_restores = 0;
 };
 
 struct BatchedDeviceCopyGuard {
@@ -1857,6 +1955,7 @@ struct PrefixCacheHelper {
     void configure_context_sizing(std::uint32_t n_ctx, bool kv_q8 = false, bool multi_branch_32k = false) noexcept {
         kv_q8_ = kv_q8;
         multi_branch_32k_ = multi_branch_32k;
+        live_prompt_swa_buf_.set_large_sizing(64u << 20, 2u << 20);
         if (n_ctx <= 4096u) {
             slots_[0].state_buf.set_large_sizing(152u << 20, 2u << 20);
             slots_[1].state_buf.set_large_sizing(112u << 20, 2u << 20);
@@ -1864,13 +1963,15 @@ struct PrefixCacheHelper {
             slots_[3].state_buf.set_large_sizing(80u << 20, 2u << 20);
         } else {
 #if defined(GLIMMER15_NATIVE_TITLE)
-            // 3:1 ISWA Q8_0 KV state: 39 SWA layers fixed (~52 MiB) + 13 Global layers (~7 KiB/tok)
+            // 3:1 ISWA Q8_0 KV state: 39 SWA layers fixed (~50 MiB) + 13 Global layers (~7 KiB/tok).
+            // slots_[0] and slots_[1] can grow dynamically across Direct RAM (>=1024 MiB floor) or
+            // Flexible RAM (>=272 MiB reserve); slots_[2] holds compact Direct-RAM prefixes (<=64 MiB).
             const std::size_t global_kv_mib =
                 (std::size_t(n_ctx) * (kv_q8 ? 8ull : 15ull) + 1023ull) / 1024ull;
-            const std::size_t slot0_mib = (60ull + global_kv_mib + 1ull) & ~std::size_t(1ull);
-            slots_[0].state_buf.set_large_sizing(slot0_mib << 20, 32u << 20);
-            slots_[1].state_buf.set_large_sizing(192u << 20, 16u << 20);
-            slots_[2].state_buf.set_large_sizing(0u, 2u << 20);
+            const std::size_t slot0_mib = std::max<std::size_t>(256ull, (60ull + global_kv_mib + 1ull) & ~std::size_t(1ull));
+            slots_[0].state_buf.set_large_sizing(slot0_mib << 20, 2u << 20);
+            slots_[1].state_buf.set_large_sizing(256u << 20, 2u << 20);
+            slots_[2].state_buf.set_large_sizing(64u << 20, 2u << 20);
             slots_[3].state_buf.set_large_sizing(0u, 2u << 20);
 #else
             const std::size_t trunk_kv_mib =
@@ -1924,9 +2025,27 @@ struct PrefixCacheHelper {
     qwen_api_opt::PrefixCacheStats stats{};
     std::vector<llama_token> tmp_prefix_tokens;
     std::vector<llama_token> tmp_turn_tokens;
+    std::vector<llama_token> live_kv_tokens_;
+    qwen_api_opt::DirectBuffer live_prompt_swa_buf_;
+    std::size_t live_prompt_swa_bytes_ = 0;
+    std::size_t live_prompt_swa_len_ = 0;
+    llama_pos live_prompt_swa_pmin_ = -1;
+    llama_pos live_prompt_swa_pmax_ = -1;
     int active_full_idx_ = -1;
     int active_turn_idx_ = -1;
     qwen_api_opt::MtpSpeculativeDecoder * mtp_ = nullptr;
+
+    void invalidate_live_kv() noexcept {
+        live_kv_tokens_.clear();
+        live_prompt_swa_bytes_ = 0;
+        live_prompt_swa_len_ = 0;
+        live_prompt_swa_pmin_ = -1;
+        live_prompt_swa_pmax_ = -1;
+    }
+
+    std::size_t live_kv_token_count() const noexcept {
+        return live_kv_tokens_.size();
+    }
 
     void bind_mtp(qwen_api_opt::MtpSpeculativeDecoder * mtp) noexcept { mtp_ = mtp; }
 
@@ -2259,6 +2378,11 @@ struct PrefixCacheHelper {
             SsdReadStream rs;
             if (!rs.open(p.c_str())) continue;
             SsdPrefixFileHeader hdr{};
+#if defined(GLIMMER15_NATIVE_TITLE)
+            constexpr std::uint64_t kMaxSsdStateHdrBytes = (224ull << 20);
+#else
+            constexpr std::uint64_t kMaxSsdStateHdrBytes = (160ull << 20);
+#endif
             if (!rs.read(&hdr, sizeof(hdr)) ||
                 std::memcmp(hdr.magic, kSsdPrefixMagic, 8) != 0 ||
                 hdr.version != 1u ||
@@ -2266,7 +2390,7 @@ struct PrefixCacheHelper {
                 hdr.n_ctx != ssd_n_ctx_ ||
                 hdr.canon_chunk != ssd_canon_chunk_ ||
                 hdr.token_count == 0u || hdr.token_count > ssd_n_ctx_ ||
-                hdr.state_size == 0u || hdr.state_size > (160ull << 20)) {
+                hdr.state_size == 0u || hdr.state_size > kMaxSsdStateHdrBytes) {
                 continue;
             }
             std::vector<llama_token> toks(hdr.token_count);
@@ -2297,7 +2421,11 @@ struct PrefixCacheHelper {
     }
 
     bool save_slot_to_ssd(qwen_api_opt::PrefixSlot & slot) noexcept {
+#if defined(GLIMMER15_NATIVE_TITLE)
+        constexpr std::size_t kMaxSsdPersistStateBytes = 224ull << 20;
+#else
         constexpr std::size_t kMaxSsdPersistStateBytes = 160ull << 20;
+#endif
         if (!ssd_enabled_ || !slot.valid || slot.ssd_persisted || slot.tokens.empty() ||
             slot.state_size == 0 || slot.state_size > kMaxSsdPersistStateBytes || !slot.state_buf.data()) {
             return false;
@@ -2434,9 +2562,15 @@ struct PrefixCacheHelper {
         if (dst_idx < 0) {
             int best_unalloc = -1;
             for (std::size_t i = 0; i < kMaxSlots; ++i) {
-                if (!slots_[i].valid && slots_[i].state_buf.capacity() == 0 &&
+#if defined(GLIMMER15_NATIVE_TITLE)
+                const bool free_growable = !slots_[i].valid &&
+                    slots_[i].state_buf.would_fit_if_replaced(total_need, kMinDirectReserveBytes);
+#else
+                const bool free_growable = !slots_[i].valid && slots_[i].state_buf.capacity() == 0 &&
                     slots_[i].state_buf.large_floor() > 0 &&
-                    (total_need <= (64u << 20) || slots_[i].state_buf.large_floor() >= total_need)) {
+                    (total_need <= (64u << 20) || slots_[i].state_buf.large_floor() >= total_need);
+#endif
+                if (free_growable) {
                     if (best_unalloc < 0 ||
                         slots_[i].state_buf.large_floor() < slots_[std::size_t(best_unalloc)].state_buf.large_floor()) {
                         best_unalloc = static_cast<int>(i);
@@ -2449,7 +2583,11 @@ struct PrefixCacheHelper {
         }
         if (dst_idx < 0) {
             for (std::size_t i = 0; i < kMaxSlots; ++i) {
+#if defined(GLIMMER15_NATIVE_TITLE)
+                if (!slots_[i].state_buf.would_fit_if_replaced(total_need, kMinDirectReserveBytes)) continue;
+#else
                 if (slots_[i].state_buf.capacity() < total_need) continue;
+#endif
                 if (dst_idx < 0 || slots_[i].last_used < slots_[std::size_t(dst_idx)].last_used) {
                     dst_idx = static_cast<int>(i);
                 }
@@ -2554,6 +2692,8 @@ struct PrefixCacheHelper {
 
     void clear() noexcept {
         for (auto & s : slots_) s.clear_all();
+        invalidate_live_kv();
+        live_prompt_swa_buf_.reset();
         lru_tick_ = 0;
         stats = {};
         active_full_idx_ = -1;
@@ -2561,9 +2701,17 @@ struct PrefixCacheHelper {
     }
 
     std::uint64_t direct_mapped_bytes() const noexcept {
-        std::uint64_t total = 0;
+        std::uint64_t total = live_prompt_swa_buf_.direct_capacity();
         for (const auto & s : slots_) {
-            total += s.state_buf.capacity() + s.logits_buf.capacity();
+            total += s.state_buf.direct_capacity() + s.logits_buf.direct_capacity();
+        }
+        return total;
+    }
+
+    std::uint64_t flexible_mapped_bytes() const noexcept {
+        std::uint64_t total = live_prompt_swa_buf_.flexible_capacity();
+        for (const auto & s : slots_) {
+            total += s.state_buf.flexible_capacity() + s.logits_buf.flexible_capacity();
         }
         return total;
     }
@@ -2759,12 +2907,18 @@ struct PrefixCacheHelper {
             }
         }
 
-        // 2. Smallest fitting unallocated slot
+        // 2. Smallest fitting unallocated (or growable free) slot
         int best_unalloc = -1;
         for (std::size_t i = 0; i < kMaxSlots; ++i) {
-            if (!slots_[i].valid && slots_[i].state_buf.capacity() == 0 &&
+#if defined(GLIMMER15_NATIVE_TITLE)
+            const bool free_ok = !slots_[i].valid &&
+                slots_[i].state_buf.would_fit_if_replaced(need_cap, kMinDirectReserveBytes);
+#else
+            const bool free_ok = !slots_[i].valid && slots_[i].state_buf.capacity() == 0 &&
                 slots_[i].state_buf.large_floor() > 0 &&
-                (need_cap <= (64u << 20) || slots_[i].state_buf.large_floor() >= need_cap)) {
+                (need_cap <= (64u << 20) || slots_[i].state_buf.large_floor() >= need_cap);
+#endif
+            if (free_ok) {
                 if (best_unalloc < 0 ||
                     slots_[i].state_buf.large_floor() < slots_[std::size_t(best_unalloc)].state_buf.large_floor()) {
                     best_unalloc = static_cast<int>(i);
@@ -2844,10 +2998,18 @@ struct PrefixCacheHelper {
             }
         }
 
+        auto slot_fits_victim = [&](std::size_t idx) noexcept -> bool {
+#if defined(GLIMMER15_NATIVE_TITLE)
+            return slots_[idx].state_buf.would_fit_if_replaced(need_cap, kMinDirectReserveBytes);
+#else
+            return slots_[idx].state_buf.capacity() >= need_cap;
+#endif
+        };
+
         int victim_idx = -1;
         for (std::size_t i = 0; i < kMaxSlots; ++i) {
             const int ii = static_cast<int>(i);
-            if (!slots_[i].valid || slots_[i].state_buf.capacity() < need_cap ||
+            if (!slots_[i].valid || !slot_fits_victim(i) ||
                 ii == avoid_idx || ii == avoid_idx2 || slots_[i].canonical_32) continue;
             if (victim_idx < 0 || slots_[i].last_used < slots_[std::size_t(victim_idx)].last_used) {
                 victim_idx = ii;
@@ -2856,7 +3018,7 @@ struct PrefixCacheHelper {
         if (victim_idx < 0 && allow_evict_canonical) {
             for (std::size_t i = 0; i < kMaxSlots; ++i) {
                 const int ii = static_cast<int>(i);
-                if (!slots_[i].valid || slots_[i].state_buf.capacity() < need_cap ||
+                if (!slots_[i].valid || !slot_fits_victim(i) ||
                     ii == avoid_idx || ii == avoid_idx2) continue;
                 if (victim_idx < 0 || slots_[i].last_used < slots_[std::size_t(victim_idx)].last_used) {
                     victim_idx = ii;
@@ -2865,7 +3027,11 @@ struct PrefixCacheHelper {
         }
         if (victim_idx < 0 && allow_evict_canonical) {
             for (std::size_t i = 0; i < kMaxSlots; ++i) {
-                if (!slots_[i].valid || slots_[i].state_buf.capacity() < need_cap) continue;
+#if defined(GLIMMER15_NATIVE_TITLE)
+                const int ii = static_cast<int>(i);
+                if (ii == avoid_idx || ii == avoid_idx2) continue;
+#endif
+                if (!slots_[i].valid || !slot_fits_victim(i)) continue;
                 if (victim_idx < 0 || slots_[i].last_used < slots_[std::size_t(victim_idx)].last_used) {
                     victim_idx = static_cast<int>(i);
                 }
@@ -2890,23 +3056,37 @@ struct PrefixCacheHelper {
         if (!slot.valid || slot.tokens.empty() || slot.state_size == 0 || !slot.state_buf.data()) {
             return false;
         }
+        invalidate_live_kv();
         const auto mem = llama_get_memory(engine.context_);
         llama_memory_clear(mem, true);
         llama_sampler_reset(engine.sampler_);
-        const std::size_t got = llama_state_seq_set_data_ext(
-            engine.context_, slot.state_buf.data(), slot.state_size, 0, LLAMA_STATE_SEQ_FLAGS_NONE);
+        std::size_t got = 0;
+        {
+            qwen_api_opt::BatchedDeviceCopyGuard bcg;
+            got = llama_state_seq_set_data_ext(
+                engine.context_, slot.state_buf.data(), slot.state_size, 0, LLAMA_STATE_SEQ_FLAGS_NONE);
+        }
         llama_synchronize(engine.context_);
         if (engine.gpu_checkpoint_) engine.gpu_checkpoint_();
         engine.guard();
-        if (got != slot.state_size ||
-            llama_memory_seq_pos_min(mem, 0) != slot.min_pos ||
-            llama_memory_seq_pos_max(mem, 0) != slot.max_pos) {
+        const llama_pos restored_pmin = llama_memory_seq_pos_min(mem, 0);
+        const llama_pos restored_pmax = llama_memory_seq_pos_max(mem, 0);
+#if defined(GLIMMER15_NATIVE_TITLE)
+        // llama_kv_cache::state_write(seq_id != -1) prunes SWA-masked cells (< max_pos - n_swa + 1 = max_pos - 2047),
+        // so restoring a >2048-token ISWA snapshot yields restored_pmin == max(slot.min_pos, slot.max_pos - 2047).
+        const llama_pos expected_max_pmin = std::max<llama_pos>(slot.min_pos, slot.max_pos - 2047);
+        const bool pmin_ok = (restored_pmin >= slot.min_pos && restored_pmin <= expected_max_pmin);
+#else
+        const bool pmin_ok = (restored_pmin == slot.min_pos);
+#endif
+        if (got != slot.state_size || !pmin_ok || restored_pmax != slot.max_pos) {
             slot.invalidate();
             llama_memory_clear(mem, true);
             llama_sampler_reset(engine.sampler_);
             return false;
         }
         slot.last_used = ++lru_tick_;
+        live_kv_tokens_ = slot.tokens;
         if (mtp_) {
             (void)mtp_->restore_slot_bytes(slot.mtp_data(), slot.mtp_bytes(), slot.mtp_pending_h, llama_pos(slot.tokens.size()));
         }
@@ -2914,7 +3094,77 @@ struct PrefixCacheHelper {
         return true;
     }
 
-    void prefill_cached(LlamaEngine & engine, std::uint32_t context_tokens, const std::string & rendered_prefix, std::uint32_t max_out = 2u) {
+    void finish_request(LlamaEngine & engine,
+                        const std::vector<llama_token> & generated_ids,
+                        bool invalidate_kv = false) {
+#if defined(GLIMMER15_NATIVE_TITLE)
+        if (invalidate_kv || engine.failed_ || engine.prompt_.empty() ||
+            engine.checkpoint_stats_.enabled || engine.speculative_stats_.enabled) {
+            invalidate_live_kv();
+            engine.finish();
+            return;
+        }
+        engine.require_healthy();
+        try {
+            engine.guard();
+            ScopedGpuBoundary boundary(engine.gpu_begin_, engine.gpu_complete_, engine.gpu_retain_);
+            engine.stage("inference_before_successful_request_reset");
+            const auto mem = llama_get_memory(engine.context_);
+            const llama_pos pmin = llama_memory_seq_pos_min(mem, 0);
+            const llama_pos pmax = llama_memory_seq_pos_max(mem, 0);
+            const std::size_t prompt_len = engine.prompt_.size();
+            bool keep_live = false;
+            if (pmin >= 0 && pmax >= pmin && pmax >= static_cast<llama_pos>(prompt_len) - 1) {
+                const std::size_t total_len = static_cast<std::size_t>(pmax) + 1u;
+                const std::size_t in_mem_gen = total_len - prompt_len;
+                if (in_mem_gen <= generated_ids.size()) {
+                    live_kv_tokens_.clear();
+                    live_kv_tokens_.reserve(total_len);
+                    live_kv_tokens_.insert(live_kv_tokens_.end(), engine.prompt_.begin(), engine.prompt_.end());
+                    if (in_mem_gen > 0u) {
+                        live_kv_tokens_.insert(
+                            live_kv_tokens_.end(),
+                            generated_ids.begin(),
+                            generated_ids.begin() + static_cast<std::ptrdiff_t>(in_mem_gen));
+                    }
+                    keep_live = true;
+                }
+            }
+            if (!keep_live) {
+                invalidate_live_kv();
+                llama_memory_clear(mem, true);
+            }
+            llama_sampler_reset(engine.sampler_);
+            engine.speculative_bonus_ready_ = false;
+            engine.speculative_bonus_logits_.clear();
+            engine.speculative_committed_tokens_.clear();
+            engine.restored_logits_active_ = false;
+            engine.restored_logits_.clear();
+            engine.checkpoint_reference_logits_.clear();
+            engine.checkpoint_candidates_.clear();
+            engine.ready_ = false;
+            engine.pending_ = LLAMA_TOKEN_NULL;
+            engine.prompt_.clear();
+            boundary.complete();
+            engine.stage("inference_request_reset_completed");
+        } catch (...) {
+            invalidate_live_kv();
+            engine.failed_ = true;
+            throw;
+        }
+#else
+        (void)generated_ids;
+        (void)invalidate_kv;
+        invalidate_live_kv();
+        engine.finish();
+#endif
+    }
+
+    void prefill_cached(LlamaEngine & engine,
+                        std::uint32_t context_tokens,
+                        const std::string & rendered_prefix,
+                        std::uint32_t max_out = 2u,
+                        const std::string & rendered_system_prefix = "") {
         engine.require_healthy();
         if (engine.speculative_stats_.enabled && (engine.ready_ || engine.speculative_bonus_ready_)) {
             throw std::invalid_argument("A speculative request cannot prefill again before cleanup");
@@ -2931,6 +3181,10 @@ struct PrefixCacheHelper {
 
             const std::size_t prompt_len = engine.prompt_.size();
             const std::size_t raw_snap_pos = compute_snap_pos(engine, rendered_prefix);
+            const std::size_t raw_sys_snap_pos =
+                (!rendered_system_prefix.empty() && rendered_system_prefix != rendered_prefix)
+                    ? compute_snap_pos(engine, rendered_system_prefix)
+                    : raw_snap_pos;
             if (lru_tick_ == 0) {
                 active_full_idx_ = -1;
                 active_turn_idx_ = -1;
@@ -2983,68 +3237,194 @@ struct PrefixCacheHelper {
                 }
             }
 
-            // 2. Check longest eligible kpool-aligned proper prefix match (< prompt_len).
-            // Cross-session slots require canonical_32 batch lineage so hybrid Gated DeltaNet state
-            // matches canonical 32-token prefill; consecutive active-session slots remain directly reusable.
+            // 2. Check in-place live GPU KV continuation first (0 B / 0.001 ms trim, or ~25 ms SWA-only ring restore),
+            // then fall back to longest eligible kpool-aligned RAM/SSD PrefixSlot (< prompt_len).
+            bool restored_partial = false;
+            bool used_live_kv = false;
+            int restored_slot_idx = -1;
             qwen_api_opt::PrefixSlot * part_cand = nullptr;
-            for (std::size_t idx = 0; idx < kMaxSlots; ++idx) {
-                auto & s = slots_[idx];
-                const int ii = static_cast<int>(idx);
-                const bool eligible = s.canonical_32 || (ii == prev_active_full) || (ii == prev_active_turn);
-                if (eligible && s.valid && !s.tokens.empty() && s.tokens.size() < prompt_len &&
-                    is_kpool_aligned(s.tokens.size())) {
-                    if (std::equal(s.tokens.begin(), s.tokens.end(), engine.prompt_.begin())) {
-                        if (!part_cand ||
-                            s.tokens.size() > part_cand->tokens.size() ||
-                            (s.tokens.size() == part_cand->tokens.size() && s.last_used > part_cand->last_used)) {
-                            part_cand = &s;
+
+#if defined(GLIMMER15_NATIVE_TITLE)
+            {
+                std::size_t live_lcp = 0u;
+                if (!live_kv_tokens_.empty() && prompt_len > 1u) {
+                    const std::size_t max_cmp = std::min<std::size_t>(live_kv_tokens_.size(), prompt_len - 1u);
+                    while (live_lcp < max_cmp && live_kv_tokens_[live_lcp] == engine.prompt_[live_lcp]) {
+                        ++live_lcp;
+                    }
+                    live_lcp = (live_lcp / kKpoolCompressRatio) * kKpoolCompressRatio;
+                }
+                if (live_lcp >= kMinSnapPrefixTokens) {
+                    const auto mem = llama_get_memory(engine.context_);
+                    const llama_pos pmin = llama_memory_seq_pos_min(mem, 0);
+                    const llama_pos pmax = llama_memory_seq_pos_max(mem, 0);
+                    const llama_pos req_swa_min =
+                        std::max<llama_pos>(0, static_cast<llama_pos>(live_lcp) - 2047);
+                    const bool mem_matches_live =
+                        (pmin >= 0 && pmax >= pmin && static_cast<std::size_t>(pmax) + 1u == live_kv_tokens_.size());
+
+                    std::size_t best_slot_len = 0u;
+                    for (std::size_t idx = 0; idx < kMaxSlots; ++idx) {
+                        const auto & s = slots_[idx];
+                        const int ii = static_cast<int>(idx);
+                        const bool eligible = s.canonical_32 || (ii == prev_active_full) || (ii == prev_active_turn);
+                        if (eligible && s.valid && s.tokens.size() < prompt_len &&
+                            s.tokens.size() > best_slot_len && is_kpool_aligned(s.tokens.size()) &&
+                            std::equal(s.tokens.begin(), s.tokens.end(), engine.prompt_.begin())) {
+                            best_slot_len = s.tokens.size();
                         }
                     }
-                }
-            }
+                    if (ssd_enabled_) {
+                        for (const auto & se : ssd_index_) {
+                            if (se.valid && se.canonical_32 && se.tokens.size() < prompt_len &&
+                                se.tokens.size() > best_slot_len && is_kpool_aligned(se.tokens.size()) &&
+                                std::equal(se.tokens.begin(), se.tokens.end(), engine.prompt_.begin())) {
+                                best_slot_len = se.tokens.size();
+                            }
+                        }
+                    }
 
-            if (ssd_enabled_) {
-                const std::size_t ram_best_len = part_cand ? part_cand->tokens.size() : 0u;
-                int best_ssd_part = -1;
-                for (std::size_t si = 0; si < kMaxSsdSlots; ++si) {
-                    const auto & se = ssd_index_[si];
-                    if (se.valid && se.canonical_32 && !se.tokens.empty() && se.tokens.size() < prompt_len &&
-                        se.tokens.size() >= ram_best_len + 32u && is_kpool_aligned(se.tokens.size())) {
-                        if (std::equal(se.tokens.begin(), se.tokens.end(), engine.prompt_.begin())) {
-                            if (best_ssd_part < 0 ||
-                                se.tokens.size() > ssd_index_[std::size_t(best_ssd_part)].tokens.size() ||
-                                (se.tokens.size() == ssd_index_[std::size_t(best_ssd_part)].tokens.size() &&
-                                 se.last_used > ssd_index_[std::size_t(best_ssd_part)].last_used)) {
-                                best_ssd_part = static_cast<int>(si);
+                    if (mem_matches_live && live_lcp + 32u >= best_slot_len) {
+                        if (pmin <= req_swa_min) {
+                            const auto t_lkv = ProfileClock::now();
+                            if (static_cast<llama_pos>(live_lcp) <= pmax) {
+                                (void)llama_memory_seq_rm(mem, 0, static_cast<llama_pos>(live_lcp), -1);
+                            }
+                            if (llama_memory_seq_pos_max(mem, 0) == static_cast<llama_pos>(live_lcp) - 1 &&
+                                llama_memory_seq_pos_min(mem, 0) <= req_swa_min) {
+                                live_kv_tokens_.resize(live_lcp);
+                                if (live_prompt_swa_len_ > live_lcp) {
+                                    live_prompt_swa_bytes_ = 0;
+                                    live_prompt_swa_len_ = 0;
+                                }
+                                llama_sampler_reset(engine.sampler_);
+                                engine.restored_logits_active_ = false;
+                                engine.position_ = static_cast<llama_pos>(live_lcp);
+                                engine.pending_ = LLAMA_TOKEN_NULL;
+                                engine.ready_ = false;
+                                ++stats.partial_hits;
+                                ++stats.turn_end_hits;
+                                ++stats.live_kv_hits;
+                                stats.total_reused_tokens += live_lcp;
+                                stats.live_kv_reused_tokens += live_lcp;
+                                stats.last_reused_tokens = std::uint32_t(live_lcp);
+                                stats.last_hit_kind = 3u;
+                                stats.last_restore_ms = double(profile_elapsed_ns(t_lkv)) / 1e6;
+                                restored_partial = true;
+                                used_live_kv = true;
+                                engine.stage("inference_live_kv_trimmed_completed");
+                            } else {
+                                invalidate_live_kv();
+                            }
+                        } else if (live_prompt_swa_bytes_ > 0 &&
+                                   live_prompt_swa_buf_.data() != nullptr &&
+                                   live_lcp <= live_prompt_swa_len_ &&
+                                   live_prompt_swa_pmin_ >= 0 &&
+                                   live_prompt_swa_pmin_ <= req_swa_min &&
+                                   qwen_context_swa_seq_restore_and_trim != nullptr) {
+                            const auto t_lkv = ProfileClock::now();
+                            bool swa_ok = false;
+                            {
+                                qwen_api_opt::BatchedDeviceCopyGuard bcg;
+                                swa_ok = qwen_context_swa_seq_restore_and_trim(
+                                    engine.context_, live_prompt_swa_buf_.data(), live_prompt_swa_bytes_,
+                                    0, static_cast<llama_pos>(live_lcp));
+                            }
+                            if (engine.gpu_checkpoint_) engine.gpu_checkpoint_();
+                            engine.guard();
+                            if (swa_ok &&
+                                llama_memory_seq_pos_max(mem, 0) == static_cast<llama_pos>(live_lcp) - 1 &&
+                                llama_memory_seq_pos_min(mem, 0) <= req_swa_min) {
+                                live_kv_tokens_.resize(live_lcp);
+                                if (live_prompt_swa_len_ > live_lcp) {
+                                    live_prompt_swa_bytes_ = 0;
+                                    live_prompt_swa_len_ = 0;
+                                }
+                                llama_sampler_reset(engine.sampler_);
+                                engine.restored_logits_active_ = false;
+                                engine.position_ = static_cast<llama_pos>(live_lcp);
+                                engine.pending_ = LLAMA_TOKEN_NULL;
+                                engine.ready_ = false;
+                                ++stats.partial_hits;
+                                ++stats.turn_end_hits;
+                                ++stats.live_kv_hits;
+                                ++stats.live_swa_restores;
+                                stats.total_reused_tokens += live_lcp;
+                                stats.live_kv_reused_tokens += live_lcp;
+                                stats.last_reused_tokens = std::uint32_t(live_lcp);
+                                stats.last_hit_kind = 3u;
+                                stats.last_restore_ms = double(profile_elapsed_ns(t_lkv)) / 1e6;
+                                restored_partial = true;
+                                used_live_kv = true;
+                                engine.stage("inference_live_kv_swa_restored_completed");
+                            } else {
+                                invalidate_live_kv();
                             }
                         }
                     }
                 }
-                if (best_ssd_part >= 0) {
-                    if (auto * promoted = promote_ssd_slot_to_ram(static_cast<std::size_t>(best_ssd_part))) {
-                        part_cand = promoted;
+            }
+#endif
+
+            if (!used_live_kv) {
+                for (std::size_t idx = 0; idx < kMaxSlots; ++idx) {
+                    auto & s = slots_[idx];
+                    const int ii = static_cast<int>(idx);
+                    const bool eligible = s.canonical_32 || (ii == prev_active_full) || (ii == prev_active_turn);
+                    if (eligible && s.valid && !s.tokens.empty() && s.tokens.size() < prompt_len &&
+                        is_kpool_aligned(s.tokens.size())) {
+                        if (std::equal(s.tokens.begin(), s.tokens.end(), engine.prompt_.begin())) {
+                            if (!part_cand ||
+                                s.tokens.size() > part_cand->tokens.size() ||
+                                (s.tokens.size() == part_cand->tokens.size() && s.last_used > part_cand->last_used)) {
+                                part_cand = &s;
+                            }
+                        }
                     }
                 }
-            }
-            bool restored_partial = false;
-            int restored_slot_idx = -1;
-            if (part_cand && restore_slot(engine, *part_cand)) {
-                restored_slot_idx = static_cast<int>(part_cand - slots_.data());
-                const std::size_t reused_len = part_cand->tokens.size();
-                engine.restored_logits_active_ = false;
-                engine.position_ = llama_pos(reused_len);
-                engine.pending_ = LLAMA_TOKEN_NULL;
-                engine.ready_ = false;
-                ++stats.partial_hits;
-                if (part_cand->kind == 3) ++stats.turn_end_hits;
-                stats.total_reused_tokens += reused_len;
-                stats.last_reused_tokens = std::uint32_t(reused_len);
-                stats.last_hit_kind = (part_cand->kind == 3) ? 3u : 1u;
-                restored_partial = true;
-                engine.stage("inference_common_prefix_restored_completed");
+
+                if (ssd_enabled_) {
+                    const std::size_t ram_best_len = part_cand ? part_cand->tokens.size() : 0u;
+                    int best_ssd_part = -1;
+                    for (std::size_t si = 0; si < kMaxSsdSlots; ++si) {
+                        const auto & se = ssd_index_[si];
+                        if (se.valid && se.canonical_32 && !se.tokens.empty() && se.tokens.size() < prompt_len &&
+                            se.tokens.size() >= ram_best_len + 32u && is_kpool_aligned(se.tokens.size())) {
+                            if (std::equal(se.tokens.begin(), se.tokens.end(), engine.prompt_.begin())) {
+                                if (best_ssd_part < 0 ||
+                                    se.tokens.size() > ssd_index_[std::size_t(best_ssd_part)].tokens.size() ||
+                                    (se.tokens.size() == ssd_index_[std::size_t(best_ssd_part)].tokens.size() &&
+                                     se.last_used > ssd_index_[std::size_t(best_ssd_part)].last_used)) {
+                                    best_ssd_part = static_cast<int>(si);
+                                }
+                            }
+                        }
+                    }
+                    if (best_ssd_part >= 0) {
+                        if (auto * promoted = promote_ssd_slot_to_ram(static_cast<std::size_t>(best_ssd_part))) {
+                            part_cand = promoted;
+                        }
+                    }
+                }
+                if (part_cand && restore_slot(engine, *part_cand)) {
+                    restored_slot_idx = static_cast<int>(part_cand - slots_.data());
+                    const std::size_t reused_len = part_cand->tokens.size();
+                    engine.restored_logits_active_ = false;
+                    engine.position_ = llama_pos(reused_len);
+                    engine.pending_ = LLAMA_TOKEN_NULL;
+                    engine.ready_ = false;
+                    ++stats.partial_hits;
+                    if (part_cand->kind == 3) ++stats.turn_end_hits;
+                    stats.total_reused_tokens += reused_len;
+                    stats.last_reused_tokens = std::uint32_t(reused_len);
+                    stats.last_hit_kind = (part_cand->kind == 3) ? 3u : 1u;
+                    restored_partial = true;
+                    engine.stage("inference_common_prefix_restored_completed");
+                }
             }
 
             if (!restored_partial) {
+                invalidate_live_kv();
                 llama_memory_clear(llama_get_memory(engine.context_), true);
                 llama_sampler_reset(engine.sampler_);
                 if (mtp_) mtp_->reset_for_fresh_prompt();
@@ -3060,19 +3440,53 @@ struct PrefixCacheHelper {
             constexpr std::size_t chunk = 32;
             const std::size_t cur_pos = std::size_t(engine.position_);
             const bool cur_canonical_32 = restored_partial
-                ? (part_cand->canonical_32 && ((part_cand->tokens.size() % chunk) == 0))
+                ? (used_live_kv
+                    ? true
+                    : (part_cand != nullptr && part_cand->canonical_32 && ((part_cand->tokens.size() % chunk) == 0)))
                 : true;
+
+            int protected_sys_slot_idx = -1;
+#if defined(GLIMMER15_NATIVE_TITLE)
+            std::size_t sys_snap_pos = 0u;
+            if (cur_canonical_32 && raw_sys_snap_pos >= kMinSnapPrefixTokens && raw_sys_snap_pos < prompt_len) {
+                const std::size_t cand_sys = (raw_sys_snap_pos / chunk) * chunk;
+                if (cand_sys >= kMinSnapPrefixTokens && cand_sys < prompt_len && is_kpool_aligned(cand_sys)) {
+                    sys_snap_pos = cand_sys;
+                    for (std::size_t i = 0; i < kMaxSlots; ++i) {
+                        auto & s = slots_[i];
+                        if (s.valid && s.canonical_32 && s.tokens.size() == sys_snap_pos &&
+                            std::equal(s.tokens.begin(), s.tokens.end(), engine.prompt_.begin())) {
+                            s.last_used = ++lru_tick_;
+                            protected_sys_slot_idx = static_cast<int>(i);
+                            break;
+                        }
+                    }
+                }
+            }
+#endif
 
             std::size_t snap_pos = 0;
             if (cur_canonical_32 && raw_snap_pos >= kMinSnapPrefixTokens && raw_snap_pos < prompt_len) {
-                const std::size_t cand_snap = (raw_snap_pos / chunk) * chunk;
+                std::size_t cand_snap = (raw_snap_pos / chunk) * chunk;
+#if defined(GLIMMER15_NATIVE_TITLE)
+                if (context_tokens > 4096u && protected_sys_slot_idx < 0 &&
+                    sys_snap_pos >= cur_pos + kMinSnapAdvanceTokens &&
+                    cand_snap > sys_snap_pos) {
+                    const std::size_t swa_cells = std::min<std::size_t>(cand_snap, 2304u);
+                    const std::size_t est_cand_bytes =
+                        (swa_cells * 39ull + cand_snap * 13ull) * (kv_q8_ ? 544ull : 1024ull) + (128u << 10);
+                    if (est_cand_bytes > (64u << 20)) {
+                        cand_snap = sys_snap_pos;
+                    }
+                }
+#endif
                 if (cand_snap >= cur_pos + kMinSnapAdvanceTokens && cand_snap >= kMinSnapPrefixTokens &&
                     cand_snap < prompt_len && is_kpool_aligned(cand_snap)) {
                     snap_pos = cand_snap;
                 }
             }
             bool want_prefix_capture = (snap_pos > 0);
-            int snap_slot_idx = restored_slot_idx;
+            int snap_slot_idx = (protected_sys_slot_idx >= 0) ? protected_sys_slot_idx : restored_slot_idx;
             if (want_prefix_capture) {
                 for (std::size_t i = 0; i < kMaxSlots; ++i) {
                     auto & s = slots_[i];
@@ -3087,7 +3501,12 @@ struct PrefixCacheHelper {
             }
 
             std::size_t tail_canon_pos = 0;
-            if (cur_canonical_32 && !rendered_prefix.empty() && prompt_len > chunk) {
+#if defined(GLIMMER15_NATIVE_TITLE)
+            const bool allow_tail_capture = (context_tokens <= 4096u);
+#else
+            const bool allow_tail_capture = true;
+#endif
+            if (allow_tail_capture && cur_canonical_32 && !rendered_prefix.empty() && prompt_len > chunk) {
                 const std::size_t cand_tail = ((prompt_len - 1) / chunk) * chunk;
                 if (cand_tail >= cur_pos + chunk && cand_tail >= kMinSnapPrefixTokens &&
                     cand_tail < prompt_len && cand_tail != snap_pos && is_kpool_aligned(cand_tail) &&
@@ -3109,6 +3528,7 @@ struct PrefixCacheHelper {
                     }
                 }
             }
+#if !defined(GLIMMER15_NATIVE_TITLE)
             // In >4K (32K) mode, only slots_[0] holds states larger than slots_[1] (116 MiB).
             // When both snap_pos and tail_canon_pos exceed slots_[1], skip the redundant intermediate
             // snap_pos capture so we save a multi-hundred-MiB state serialize and advance slots_[0] directly to tail_canon_pos!
@@ -3119,6 +3539,7 @@ struct PrefixCacheHelper {
                     want_prefix_capture = false;
                 }
             }
+#endif
 
             const bool track_prefill_topic = (max_out > 1u) && (prompt_len > cur_pos + 64u);
 #if defined(__ELF__)
@@ -3153,7 +3574,16 @@ struct PrefixCacheHelper {
                 i += count;
                 if (want_prefix_capture && std::size_t(engine.position_) == snap_pos) {
                     if (mtp_) (void)mtp_->flush_deferred_prefill();
+#if defined(GLIMMER15_NATIVE_TITLE)
+                    const int avoid2 = (protected_sys_slot_idx >= 0) ? protected_sys_slot_idx : tail_slot_idx;
+                    const bool can_evict_canon = (protected_sys_slot_idx < 0);
+                    const int got_snap = upsert_slot(
+                        engine, engine.prompt_.data(), snap_pos, false, 1, true,
+                        restored_slot_idx, avoid2, can_evict_canon);
+                    if (got_snap >= 0) snap_slot_idx = got_snap;
+#else
                     snap_slot_idx = upsert_slot(engine, engine.prompt_.data(), snap_pos, false, 1, true, restored_slot_idx, tail_slot_idx);
+#endif
                     want_prefix_capture = false;
                     engine.stage("inference_common_prefix_capture_completed");
                 }
@@ -3180,14 +3610,71 @@ struct PrefixCacheHelper {
             }
 #endif
 
+#if defined(GLIMMER15_NATIVE_TITLE)
+            live_kv_tokens_ = engine.prompt_;
+            live_prompt_swa_bytes_ = 0;
+            live_prompt_swa_len_ = 0;
+            live_prompt_swa_pmin_ = -1;
+            live_prompt_swa_pmax_ = -1;
+            if (max_out > 224u && (prompt_len + std::size_t(max_out) > 2304u) &&
+                qwen_context_swa_seq_get_size != nullptr && qwen_context_swa_seq_get_data != nullptr) {
+                const std::size_t swa_sz = qwen_context_swa_seq_get_size(engine.context_, 0);
+                if (swa_sz > 0u && swa_sz <= (64u << 20)) {
+                    if (!live_prompt_swa_buf_.ensure(swa_sz, kMinDirectReserveBytes)) {
+                        int evict_i = -1;
+                        for (std::size_t si = 0; si < kMaxSlots; ++si) {
+                            const int sii = static_cast<int>(si);
+                            if (sii == snap_slot_idx || sii == protected_sys_slot_idx) continue;
+                            if (slots_[si].state_buf.capacity() == 0) continue;
+                            if (slots_[si].valid && slots_[si].kind == 1 && slots_[si].canonical_32 &&
+                                slots_[si].tokens.size() <= prompt_len &&
+                                std::equal(slots_[si].tokens.begin(), slots_[si].tokens.end(), engine.prompt_.begin())) {
+                                continue;
+                            }
+                            if (evict_i < 0 || slots_[si].last_used < slots_[std::size_t(evict_i)].last_used) {
+                                evict_i = sii;
+                            }
+                        }
+                        if (evict_i >= 0) {
+                            if (ssd_enabled_ && slots_[std::size_t(evict_i)].valid && !slots_[std::size_t(evict_i)].ssd_persisted) {
+                                (void)save_slot_to_ssd(slots_[std::size_t(evict_i)]);
+                            }
+                            slots_[std::size_t(evict_i)].clear_all();
+                            (void)live_prompt_swa_buf_.ensure(swa_sz, kMinDirectReserveBytes);
+                        }
+                    }
+                    if (live_prompt_swa_buf_.capacity() >= swa_sz && live_prompt_swa_buf_.data() != nullptr) {
+                        const auto mem_swa = llama_get_memory(engine.context_);
+                        const llama_pos swa_pmin = llama_memory_seq_pos_min(mem_swa, 0);
+                        const llama_pos swa_pmax = llama_memory_seq_pos_max(mem_swa, 0);
+                        const std::size_t got_swa = qwen_context_swa_seq_get_data(
+                            engine.context_, live_prompt_swa_buf_.data(), swa_sz, 0);
+                        if (got_swa == swa_sz && swa_pmin >= 0 && swa_pmax == static_cast<llama_pos>(prompt_len) - 1) {
+                            live_prompt_swa_bytes_ = got_swa;
+                            live_prompt_swa_len_ = prompt_len;
+                            live_prompt_swa_pmin_ = swa_pmin;
+                            live_prompt_swa_pmax_ = swa_pmax;
+                        }
+                    }
+                }
+            }
+            if (context_tokens <= 4096u || prompt_len <= 1024u) {
+                const bool full_canon_32 = cur_canonical_32 && ((prompt_len % chunk) == 0) && is_kpool_aligned(prompt_len);
+                active_full_idx_ = upsert_slot(
+                    engine, engine.prompt_.data(), prompt_len, true, 2, full_canon_32,
+                    snap_slot_idx, protected_sys_slot_idx, false);
+            }
+#else
             const bool full_canon_32 = cur_canonical_32 && ((prompt_len % chunk) == 0) && is_kpool_aligned(prompt_len);
             active_full_idx_ = upsert_slot(
                 engine, engine.prompt_.data(), prompt_len, true, 2, full_canon_32,
                 snap_slot_idx, tail_slot_idx, full_canon_32);
+#endif
             boundary.complete();
             engine.ready_ = true;
             engine.stage("inference_prefill_completed");
         } catch (...) {
+            invalidate_live_kv();
             engine.inside_prefill_ = false;
             engine.failed_ = true;
             throw;

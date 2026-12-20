@@ -138,7 +138,7 @@
         qwen_api_opt::MtpSpeculativeDecoder mtp_decoder;
 #if defined(GLIMMER15_NATIVE_TITLE)
         prefix_cache.configure_ssd_store(
-            qwen_p3_ssd_prefix_dir, qwen_p3_ssd_prefix_enabled, n_ctx_live, configured_prefill_tokens, false, qwen4_kv_q8_0, false);
+            qwen_p3_ssd_prefix_dir, qwen_p3_ssd_prefix_enabled, n_ctx_live, configured_prefill_tokens, true, qwen4_kv_q8_0, false);
 #elif defined(QWEN4_NATIVE_TITLE)
         prefix_cache.configure_ssd_store(
             qwen_p3_ssd_prefix_dir, qwen_p3_ssd_prefix_enabled, n_ctx_live, configured_prefill_tokens, false, qwen4_kv_q8_0, qwen4_multi_slot_32k);
@@ -284,7 +284,11 @@
                 {"full_slot_tokens", prefix_cache.latest_slot_tokens_of_kind(2)},
                 {"turn_slot_tokens", prefix_cache.latest_slot_tokens_of_kind(3)},
                 {"direct_mapped_bytes", prefix_cache.direct_mapped_bytes()},
-                {"flexible_mapped_bytes", 0u},
+                {"flexible_mapped_bytes", prefix_cache.flexible_mapped_bytes()},
+                {"live_kv_hits", prefix_cache.stats.live_kv_hits},
+                {"live_kv_reused_tokens", prefix_cache.stats.live_kv_reused_tokens},
+                {"live_swa_restores", prefix_cache.stats.live_swa_restores},
+                {"live_kv_cached_tokens", prefix_cache.live_kv_token_count()},
                 {"available_direct_bytes", qwen_api_opt::query_available_direct_bytes()},
                 {"available_flexible_bytes", qwen_api_opt::query_available_flexible_bytes()}
             };
@@ -582,6 +586,7 @@
                 qwen_app_select_output_Q8_slots(qwen_app_moe_actual_slots ? qwen_app_moe_actual_slots() : 3712u);
 #endif
 #endif
+                prefix_cache.invalidate_live_kv();
                 llama_memory_clear(llama_get_memory(context), true);
 #if !defined(GLIMMER15_NATIVE_TITLE)
                 qwen_resident_cache_reset_stats reset_st{};
@@ -645,7 +650,8 @@
                 n_ctx_live - prompt_tokens);
 
             const auto t_pre = qwen_app::ProfileClock::now();
-            prefix_cache.prefill_cached(*engine, n_ctx_live, job->req.rendered_prefix, max_out);
+            prefix_cache.prefill_cached(
+                *engine, n_ctx_live, job->req.rendered_prefix, max_out, job->req.rendered_system_prefix);
             job->metrics.prefill_ms = double(qwen_app::profile_elapsed_ns(t_pre)) / 1e6;
             qwen_app_route_phase(true);
             publish_runtime_status();
@@ -730,10 +736,17 @@
                     }
                 }
             }
+#if defined(GLIMMER15_NATIVE_TITLE)
+            if (!stopped_cancel && !generated_ids.empty() && n_ctx_live <= 4096u) {
+                (void)prefix_cache.capture_turn_end(*engine, generated_ids, n_ctx_live);
+            }
+            prefix_cache.finish_request(*engine, generated_ids, stopped_cancel);
+#else
             if (!stopped_cancel && !generated_ids.empty()) {
                 (void)prefix_cache.capture_turn_end(*engine, generated_ids, n_ctx_live);
             }
             engine->finish();
+#endif
             qwen_app_complete_predictive_expert();
             request_gpu_boundary.complete();
             if (qwen_p4_prewarm_enabled && qwen_app_moe_save_residency) {
