@@ -94,7 +94,10 @@ class Glimmer15Phase4SelfAndServerTest(unittest.TestCase):
             self.assertEqual(srec["port"], 8088)
             self.assertEqual(srec["amm_va_range_gib"], 512)
             self.assertEqual(srec["gpu_page_table_bytes"], 268435456)
-            self.assertEqual((stage_dir / ".ps5-ai-title").read_text(encoding="utf-8").strip(), "PPSA99195")
+            self.assertEqual(
+                (stage_dir / ".ps5-ai-title").read_text(encoding="utf-8").strip(),
+                "ps5-ai-native-title-v1\nPPSA99195",
+            )
 
             staged_dev = json.loads((stage_dir / "glimmer15-runtime/development.json").read_text(encoding="utf-8"))
             self.assertIs(staged_dev["console_operations_enabled"], False)

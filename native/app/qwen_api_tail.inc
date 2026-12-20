@@ -166,19 +166,25 @@
             qwen_app_configure_predictive_cache(false);
 
             qwen_native_driver_begin();
+#if !defined(GLIMMER15_NATIVE_TITLE)
             qwen_app_select_Q2_probation(true);
             qwen_app_select_Q2_temporal(0);
+#endif
             if (qwen_app_small_rows_select) qwen_app_small_rows_select(true);
             qwen_app_row_cache_select(true, true);
             qwen_app_protection_begin(true, true);
+#if !defined(GLIMMER15_NATIVE_TITLE)
 #if defined(QWEN4_NATIVE_TITLE)
             qwen_app_select_output_Q8_slots(qwen_app_moe_actual_slots ? qwen_app_moe_actual_slots() : 3456u);
 #else
             qwen_app_select_output_Q8_slots(qwen_app_moe_actual_slots ? qwen_app_moe_actual_slots() : 3712u);
 #endif
+#endif
             llama_memory_clear(llama_get_memory(context), true);
+#if !defined(GLIMMER15_NATIVE_TITLE)
             qwen_resident_cache_reset_stats reset_st{};
             qwen_app_reset_resident_expert_cache(&reset_st);
+#endif
 #if defined(GLIMMER15_NATIVE_TITLE)
             qwen_app_route_begin(0u);
 #elif defined(QWEN4_NATIVE_TITLE)
@@ -205,7 +211,7 @@
             if (qwen_vk_prewarm_persistent_descriptors) {
                 qwen_vk_prewarm_persistent_descriptors();
             }
-#if defined(QWEN4_NATIVE_TITLE)
+#if defined(QWEN4_NATIVE_TITLE) || defined(GLIMMER15_NATIVE_TITLE)
             if (mtp_decoder.init(model, context, configured_n_ctx, configured_prefill_tokens, qwen4_mtp_speculative_enabled, qwen4_kv_q8_0)) {
                 prefix_cache.bind_mtp(&mtp_decoder);
             }
@@ -469,7 +475,12 @@
                 }
                 ex["mtp_speculative"] = {
                     {"configured", mtp_decoder.stats_.configured},
+#if defined(GLIMMER15_NATIVE_TITLE)
+                    {"active", mtp_decoder.stats_.configured},
+                    {"mode", "pld_ngram_width4_0vram"},
+#else
                     {"active", mtp_decoder.active()},
+#endif
                     {"model_nextn_layers", model ? llama_model_n_layer_nextn(model) : 0},
                     {"drafts", mtp_decoder.stats_.drafts},
                     {"accepted", mtp_decoder.stats_.accepted},
@@ -539,20 +550,28 @@
                 qwen_app_configure_predictive_cache(false);
 
                 qwen_native_driver_begin();
+#if !defined(GLIMMER15_NATIVE_TITLE)
                 qwen_app_select_Q2_probation(true);
                 qwen_app_select_Q2_temporal(0);
+#endif
                 if (qwen_app_small_rows_select) qwen_app_small_rows_select(true);
                 qwen_app_row_cache_select(true, true);
                 qwen_app_protection_begin(true, true);
+#if !defined(GLIMMER15_NATIVE_TITLE)
 #if defined(QWEN4_NATIVE_TITLE)
                 qwen_app_select_output_Q8_slots(qwen_app_moe_actual_slots ? qwen_app_moe_actual_slots() : 3456u);
 #else
                 qwen_app_select_output_Q8_slots(qwen_app_moe_actual_slots ? qwen_app_moe_actual_slots() : 3712u);
 #endif
+#endif
                 llama_memory_clear(llama_get_memory(context), true);
+#if !defined(GLIMMER15_NATIVE_TITLE)
                 qwen_resident_cache_reset_stats reset_st{};
                 qwen_app_reset_resident_expert_cache(&reset_st);
-#if defined(QWEN4_NATIVE_TITLE)
+#endif
+#if defined(GLIMMER15_NATIVE_TITLE)
+                qwen_app_route_begin(0u);
+#elif defined(QWEN4_NATIVE_TITLE)
                 qwen_app_route_begin(5u);
 #else
                 qwen_app_route_begin(14);
@@ -639,7 +658,7 @@
                 };
 
                 bool ran_mtp = false;
-                if (mtp_decoder.is_synced_at(llama_pos(prompt_tokens))) {
+                if (job->req.gbnf_grammar.empty() && mtp_decoder.is_synced_at(llama_pos(prompt_tokens))) {
                     ran_mtp = qwen_app::PrefixCacheHelper::generate_with_mtp(
                         *engine,
                         mtp_decoder,
@@ -667,7 +686,8 @@
                         },
                         stopped_eos,
                         stopped_cancel,
-                        job->req.gbnf_grammar);
+                        job->req.gbnf_grammar,
+                        &mtp_decoder.stats_);
                     if (!ran_target_greedy) {
                         for (std::uint32_t step = 0; step < max_out; ++step) {
                             if (job->cancelled.load() || job->disconnected.load()) {

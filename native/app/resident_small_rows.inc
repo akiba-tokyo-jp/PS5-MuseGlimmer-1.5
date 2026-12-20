@@ -177,7 +177,7 @@ bool prewarm_small_rows_wide(
         std::array<std::uint64_t,5>&counters){
     require_completed_window();
     if(!row_cache_selected_||!execute||!row_indices||n_indices<=32||n_indices>8192||
-       !(bytes==256||bytes==320||bytes==4096||bytes==5120)||row_stride<bytes)return false;
+       !(bytes==256||bytes==320||bytes==4096||bytes==5120||bytes==7072||bytes==7168||bytes==13312)||row_stride<bytes)return false;
     const auto first_it=candidate_range([&](const auto&r){return base_at>=r.at&&base_at<r.at+r.bytes;});
     if(first_it==ranges_.cend())return false;
     const std::size_t first_idx=static_cast<std::size_t>(first_it-ranges_.cbegin());

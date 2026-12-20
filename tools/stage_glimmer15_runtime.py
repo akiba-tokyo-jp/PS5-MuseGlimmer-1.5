@@ -23,7 +23,9 @@ import os
 from pathlib import Path
 import secrets
 import shutil
+import struct
 import sys
+import zlib
 
 ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT / "tools") not in sys.path:
@@ -216,13 +218,6 @@ def _build_live_console_development_policy(
             "all_prompt_outputs_requested": True,
             "generated_token_batch_tokens": 1,
         },
-        "native_expert_routes": {
-            "schema": "ps5-qwen-completed-expert-routes-policy-v1",
-            "enabled": False,
-            "maximum_records": 4608,
-            "require_complete_52_layer_processes": True,
-            "additional_GPU_downloads": 0,
-        },
         "native_direct_frame_evidence": {
             "schema": "ps5-qwen-direct-frame-evidence-v2",
             "enabled": True,
@@ -298,11 +293,85 @@ def _build_live_console_development_policy(
             "sampled_Direct_metadata_pages": 17,
             "sampled_idle_pages": 2,
             "per_operation_extra_pages": 20,
-            "GPU_floor_unchanged": True,
-            "universal_peak_bound_established": False,
+            "all_original_SHA256_required": True,
+            "GPU_before_complete": False,
+        },
+        "native_resident_main_SELF": {
+            "schema": "ps5-qwen-main-SELF-small-window-v1",
+            "enabled": True,
+            "window_bytes": 65536,
+            "sampled_Direct_metadata_pages": 17,
+            "sampled_idle_pages": 2,
+            "selected_extra_pages": 2,
+            "CPU_floor": "kernel_minimum_plus_21",
+            "GPU_and_ordinary_floor_unchanged": True,
+            "whole_SHA_bound_to_current_launch": True,
             "automatic_retries": 0,
         },
+        "native_resident_CPU_table_pricing": {
+            "schema": "ps5-qwen-CPU-table-metadata-v1",
+            "enabled": True,
+            "CPU_base_extra_pages": 21,
+            "output_extra_pages": 20,
+            "new_scratch_extra_pages": 19,
+            "original_GPU_floor_changes": 0,
+            "all_original_tables_and_SHA256_required": True,
+            "original_readonly_protection_required": True,
+            "backing_retained_until_ordinary_OS_close": True,
+            "automatic_retries": 0,
+        },
+        "native_resident_GPU_load_copy": {
+            "schema": "ps5-qwen-resident-GPU-load-copy-v1",
+            "enabled": True,
+            "maximum_staging_bytes": 67108864,
+            "fixture_must_pass_before_model": True,
+            "original_fence_wait_reset_and_cleanup": True,
+            "disabled_after_model_load": True,
+            "automatic_retries": 0,
+        },
+        "native_indexed_vector_fixture": {
+            "schema": "ps5-qwen-indexed-fixture-admission-v1",
+            "enabled": True,
+            "require_non_dyadic_F32": True,
+            "post_fixture_kernel_target_pages": 2974,
+        },
+        "native_bf16_indexed_vector": {
+            "schema": "ps5-qwen-BF16-indexed-vector-v1",
+            "enabled": True,
+            "decode_only": True,
+            "maximum_tokens": 1,
+            "original_shape_fixture_required": True,
+            "weights_BF16": True,
+            "activations_F32": True,
+            "accumulation_F32": True,
+        },
     }
+
+
+def _generate_glimmer15_icon0_png(width: int = 512, height: int = 512) -> bytes:
+    """Generate a distinct cobalt/violet 512x512 24-bit RGB PNG icon for Title PPSA99195."""
+    rows = bytearray()
+    cx, cy = width * 0.5, height * 0.5
+    for y in range(height):
+        rows.append(0)  # filter type 0
+        ny = (y - cy) / height
+        for x in range(width):
+            nx = (x - cx) / width
+            r2 = nx * nx + ny * ny
+            glow = max(0.0, 1.0 - r2 * 2.8)
+            ring = 1.0 if 0.10 <= r2 <= 0.135 else 0.0
+            r = min(255, int(18 + 110 * glow + 110 * ring))
+            g = min(255, int(26 + 150 * glow + 90 * ring))
+            b = min(255, int(58 + 190 * glow))
+            rows.extend((r, g, b))
+
+    def _chunk(tag: bytes, payload: bytes) -> bytes:
+        crc = zlib.crc32(tag + payload) & 0xFFFFFFFF
+        return struct.pack(">I", len(payload)) + tag + payload + struct.pack(">I", crc)
+
+    ihdr = struct.pack(">IIBBBBB", width, height, 8, 2, 0, 0, 0)
+    idat = zlib.compress(bytes(rows), level=6)
+    return b"\x89PNG\r\n\x1a\n" + _chunk(b"IHDR", ihdr) + _chunk(b"IDAT", idat) + _chunk(b"IEND", b"")
 
 
 def stage_glimmer15_runtime(
@@ -311,6 +380,8 @@ def stage_glimmer15_runtime(
     eboot_path: Path,
     model_dir: Path | None = None,
     shader_storage_path: Path | None = None,
+    libc_prx_path: Path | None = None,
+    icon0_path: Path | None = None,
     context_tokens: int | None = None,
     enable_live_console_policy: bool = False,
     run_id: str | None = None,
@@ -335,9 +406,28 @@ def stage_glimmer15_runtime(
     sce_sys_dir.mkdir(parents=True, exist_ok=True)
     web_dst.mkdir(parents=True, exist_ok=True)
 
-    (stage_dir / ".ps5-ai-title").write_text(f"{base.GLIMMER15_TITLE_ID}\n", encoding="utf-8", newline="\n")
+    (stage_dir / ".ps5-ai-title").write_text(
+        f"ps5-ai-native-title-v1\n{base.GLIMMER15_TITLE_ID}\n", encoding="utf-8", newline="\n"
+    )
     param_json = _build_glimmer15_param_json()
     (sce_sys_dir / "param.json").write_text(json.dumps(param_json, indent=2) + "\n", encoding="utf-8", newline="\n")
+    if icon0_path is not None:
+        ip = icon0_path.resolve()
+        if not ip.is_file():
+            raise FileNotFoundError(f"icon0.png not found: {ip}")
+        _link_or_copy(ip, sce_sys_dir / "icon0.png")
+    else:
+        (sce_sys_dir / "icon0.png").write_bytes(_generate_glimmer15_icon0_png())
+
+    staged_libc_prx = False
+    if libc_prx_path is not None:
+        lp = libc_prx_path.resolve()
+        if not lp.is_file():
+            raise FileNotFoundError(f"sce_module/libc.prx not found: {lp}")
+        sce_mod_dir = stage_dir / "sce_module"
+        sce_mod_dir.mkdir(parents=True, exist_ok=True)
+        _link_or_copy(lp, sce_mod_dir / "libc.prx")
+        staged_libc_prx = True
 
     eboot_dst = stage_dir / "eboot.bin"
     _link_or_copy(eboot_src, eboot_dst)
@@ -425,6 +515,7 @@ def stage_glimmer15_runtime(
         "live_console_policy_enabled": enable_live_console_policy,
         "staged_model_files": staged_model_files,
         "staged_shader_storage": staged_shader_file,
+        "staged_libc_prx": staged_libc_prx,
         "amm_va_range_gib": param_json["amm"]["vaRangeInGib"],
         "gpu_page_table_bytes": param_json["kernel"]["gpuPageTableSize"],
         "PS5_operations": 0,
@@ -441,6 +532,8 @@ def main() -> None:
     parser.add_argument("--eboot", type=Path, required=True, help="Signed PS5 eboot.bin SELF path")
     parser.add_argument("--model-dir", type=Path, default=None, help="Optional packed Profile B model directory")
     parser.add_argument("--shader-storage", type=Path, default=None, help="Optional external shader-storage-*.bin")
+    parser.add_argument("--libc-prx", type=Path, default=None, help="Optional Prospero sce_module/libc.prx path")
+    parser.add_argument("--icon0", type=Path, default=None, help="Optional custom sce_sys/icon0.png path")
     parser.add_argument("--context-tokens", type=int, default=None, help="Optional context_tokens override [256..65536]")
     parser.add_argument(
         "--enable-live-console-policy",
@@ -455,6 +548,8 @@ def main() -> None:
         eboot_path=args.eboot,
         model_dir=args.model_dir,
         shader_storage_path=args.shader_storage,
+        libc_prx_path=args.libc_prx,
+        icon0_path=args.icon0,
         context_tokens=args.context_tokens,
         enable_live_console_policy=args.enable_live_console_policy,
         run_id=args.run_id,

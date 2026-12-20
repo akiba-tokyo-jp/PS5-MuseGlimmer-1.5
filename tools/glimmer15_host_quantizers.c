@@ -13,6 +13,10 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#if !defined(_WIN32)
+#include <pthread.h>
+#include <unistd.h>
+#endif
 
 #if defined(_WIN32)
 #define GLIMMER15_EXPORT __declspec(dllexport)
@@ -188,6 +192,59 @@ GLIMMER15_EXPORT size_t glimmer15_quantize_f32_rows(
     }
 }
 
+#if !defined(_WIN32)
+typedef struct {
+    int ggml_type_id;
+    const uint16_t * bf16_src;
+    uint8_t * dst_bytes;
+    int64_t row_begin;
+    int64_t row_end;
+    int64_t n_per_row;
+    size_t out_row_bytes;
+    const float * imatrix;
+    size_t written;
+    int failed;
+} glimmer15_mt_worker_t;
+
+static void * glimmer15_quantize_bf16_worker(void * arg) {
+    glimmer15_mt_worker_t * w = (glimmer15_mt_worker_t *)arg;
+    const int64_t total_rows = w->row_end - w->row_begin;
+    if (total_rows <= 0) {
+        w->written = 0;
+        return NULL;
+    }
+    const int64_t chunk_cap = total_rows < 64 ? total_rows : 64;
+    float * tmp = (float *)malloc((size_t)chunk_cap * (size_t)w->n_per_row * sizeof(float));
+    if (!tmp) {
+        w->failed = 1;
+        return NULL;
+    }
+    size_t acc = 0;
+    for (int64_t r = w->row_begin; r < w->row_end; r += chunk_cap) {
+        const int64_t cur = (w->row_end - r) < chunk_cap ? (w->row_end - r) : chunk_cap;
+        const size_t n_elems = (size_t)cur * (size_t)w->n_per_row;
+        const uint16_t * s = w->bf16_src + (size_t)r * (size_t)w->n_per_row;
+        for (size_t i = 0; i < n_elems; ++i) {
+            const uint32_t bits = ((uint32_t)s[i]) << 16;
+            float val = 0.0f;
+            memcpy(&val, &bits, sizeof(float));
+            tmp[i] = val;
+        }
+        uint8_t * d = w->dst_bytes + (size_t)r * w->out_row_bytes;
+        const size_t got = glimmer15_quantize_f32_rows(
+            w->ggml_type_id, tmp, d, cur, w->n_per_row, w->imatrix);
+        if (got != (size_t)cur * w->out_row_bytes) {
+            w->failed = 1;
+            break;
+        }
+        acc += got;
+    }
+    free(tmp);
+    w->written = acc;
+    return NULL;
+}
+#endif
+
 GLIMMER15_EXPORT size_t glimmer15_quantize_bf16_rows(
     int ggml_type_id,
     const uint16_t * bf16_src,
@@ -199,6 +256,64 @@ GLIMMER15_EXPORT size_t glimmer15_quantize_bf16_rows(
     if (!bf16_src || !dst || nrows <= 0 || n_per_row <= 0) {
         return 0;
     }
+    glimmer15_quantizers_init();
+    const size_t out_row_bytes = ggml_row_size((enum ggml_type)ggml_type_id, n_per_row);
+    if (out_row_bytes == 0) {
+        return 0;
+    }
+#if !defined(_WIN32)
+    if (nrows >= 16) {
+        long ncpu = sysconf(_SC_NPROCESSORS_ONLN);
+        if (ncpu < 1) ncpu = 4;
+        if (ncpu > 16) ncpu = 16;
+        if ((int64_t)ncpu > nrows) ncpu = (long)nrows;
+
+        float * unit_imatrix = NULL;
+        const float * eff_imatrix = imatrix;
+        if ((enum ggml_type)ggml_type_id == GGML_TYPE_IQ2_XS && !eff_imatrix) {
+            unit_imatrix = (float *)malloc((size_t)n_per_row * sizeof(float));
+            if (!unit_imatrix) return 0;
+            for (int64_t j = 0; j < n_per_row; ++j) unit_imatrix[j] = 1.0f;
+            eff_imatrix = unit_imatrix;
+        }
+
+        pthread_t threads[16];
+        glimmer15_mt_worker_t workers[16];
+        const int64_t base_rows = nrows / (int64_t)ncpu;
+        const int64_t rem_rows = nrows % (int64_t)ncpu;
+        int64_t cursor = 0;
+        int spawned = 0;
+        for (long t = 0; t < ncpu; ++t) {
+            const int64_t cnt = base_rows + (t < rem_rows ? 1 : 0);
+            memset(&workers[t], 0, sizeof(workers[t]));
+            workers[t].ggml_type_id = ggml_type_id;
+            workers[t].bf16_src = bf16_src;
+            workers[t].dst_bytes = (uint8_t *)dst;
+            workers[t].row_begin = cursor;
+            workers[t].row_end = cursor + cnt;
+            workers[t].n_per_row = n_per_row;
+            workers[t].out_row_bytes = out_row_bytes;
+            workers[t].imatrix = eff_imatrix;
+            cursor += cnt;
+            if (pthread_create(&threads[t], NULL, glimmer15_quantize_bf16_worker, &workers[t]) != 0) {
+                workers[t].failed = 1;
+                break;
+            }
+            ++spawned;
+        }
+        size_t total_written = 0;
+        int any_failed = (spawned != (int)ncpu);
+        for (int t = 0; t < spawned; ++t) {
+            pthread_join(threads[t], NULL);
+            if (workers[t].failed) any_failed = 1;
+            total_written += workers[t].written;
+        }
+        free(unit_imatrix);
+        if (!any_failed && total_written == (size_t)nrows * out_row_bytes) {
+            return total_written;
+        }
+    }
+#endif
     const size_t total = (size_t)nrows * (size_t)n_per_row;
     float * tmp = (float *)malloc(total * sizeof(float));
     if (!tmp) {

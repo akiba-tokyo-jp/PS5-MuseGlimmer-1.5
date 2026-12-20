@@ -540,7 +540,7 @@ public:
             llama_token cand = (tlen >= 16u) ? tab16_.get(tail + (tlen - 16u)) : -1;
             if (cand < 0 && tlen >= 12u) cand = tab12_.get(tail + (tlen - 12u));
             if (cand < 0 && tlen >= 8u)  cand = tab8_.get(tail + (tlen - 8u));
-            if (cand < 0 && tlen >= 4u && count == 0u) cand = tab4_.get(tail + (tlen - 4u));
+            if (cand < 0 && tlen >= 4u)  cand = tab4_.get(tail + (tlen - 4u));
             if (cand < 0) break;
             out_draft[count++] = cand;
             tail[tlen++] = cand;
@@ -3016,7 +3016,8 @@ struct PrefixCacheHelper {
         ResetFlopsFn && reset_flops_cap,
         bool & stopped_eos,
         bool & stopped_cancel,
-        const std::string & gbnf_grammar = "")
+        const std::string & gbnf_grammar = "",
+        qwen_api_opt::MtpSpeculativeStats * pld_stats = nullptr)
     {
 #if __has_include("llama-ext.h")
         engine.require_healthy();
@@ -3098,7 +3099,12 @@ struct PrefixCacheHelper {
                         ? std::min<std::uint32_t>({3u, rem_out - 1u, rem_ctx - 1u})
                         : 0u;
                     llama_token drafts[3]{};
-                    const std::uint32_t m = pld.draft_standalone(max_draft, drafts);
+                    std::uint32_t raw_m = pld.draft_standalone(max_draft, drafts);
+                    std::uint32_t m = 0u;
+                    while (m < raw_m && drafts[m] >= 0 && drafts[m] < n_vocab &&
+                           !llama_vocab_is_eog(engine.vocabulary_, drafts[m])) {
+                        ++m;
+                    }
                     if (m == 0u) {
                         reset_flops_cap();
                         engine.process(pending_tok, cur_pos, true);
@@ -3137,8 +3143,16 @@ struct PrefixCacheHelper {
                         const float * lg_k = llama_get_logits_ith(engine.context_, static_cast<int32_t>(k));
                         if (!lg_k) throw std::runtime_error("Missing PLD verification logits");
                         const llama_token tgt_k = qwen_api_opt::MtpSpeculativeDecoder::greedy_argmax(lg_k, n_vocab);
+                        if (k < m && pld_stats) {
+                            ++pld_stats->drafts;
+                            ++pld_stats->ngram_drafts;
+                        }
                         if (k < m && tgt_k == drafts[k]) {
                             ++n_acc;
+                            if (pld_stats) {
+                                ++pld_stats->accepted;
+                                ++pld_stats->ngram_accepted;
+                            }
                             if (!emit_checked(tgt_k)) {
                                 (void)llama_memory_seq_rm(
                                     llama_get_memory(engine.context_), 0,
@@ -3149,6 +3163,9 @@ struct PrefixCacheHelper {
                                 break;
                             }
                         } else {
+                            if (k < m && pld_stats) {
+                                ++pld_stats->rejected;
+                            }
                             if (k < m) {
                                 (void)llama_memory_seq_rm(
                                     llama_get_memory(engine.context_), 0,
@@ -3163,6 +3180,10 @@ struct PrefixCacheHelper {
                             break;
                         }
                     }
+                    if (pld_stats) {
+                        if (n_acc >= 2u) ++pld_stats->multi_accept_steps;
+                        if (n_acc >= 3u) ++pld_stats->width4_accept_steps;
+                    }
                     if (done_loop) break;
                     pending_tok = next_pending;
                 }
@@ -3176,21 +3197,81 @@ struct PrefixCacheHelper {
 #endif
 
         try {
+            std::vector<llama_token_data> gram_candidates;
+            if (gram_guard.chain) {
+                gram_candidates.resize(static_cast<std::size_t>(n_vocab));
+            }
             for (std::uint32_t step = 0; step < max_out; ++step) {
                 if (is_cancelled()) {
                     stopped_cancel = true;
                     break;
                 }
                 llama_token tok_id = LLAMA_TOKEN_NULL;
-                if (gram_guard.chain && (!engine.restored_logits_active_ || step > 0)) {
-                    tok_id = llama_sampler_sample(gram_guard.chain, engine.context_, 0);
+                if (gram_guard.chain) {
+                    // Exact Top-64 greedy shortlist: llama_grammar_apply_impl is read-only (const),
+                    // so if any of the 64 highest-logit tokens satisfies the grammar, the selected
+                    // greedy winner is mathematically guaranteed to be the global argmax over all n_vocab tokens,
+                    // avoiding 202,048-token CPU UTF-8/NFA evaluation on >99% of decode steps.
+                    constexpr std::size_t kShortlistK = 64u;
+                    if (static_cast<std::size_t>(n_vocab) > kShortlistK) {
+                        llama_token_data topk[kShortlistK];
+                        std::size_t min_pos = 0u;
+                        float min_val = cur_logits[0];
+                        for (std::size_t j = 0u; j < kShortlistK; ++j) {
+                            const float v = cur_logits[j];
+                            topk[j] = llama_token_data{ static_cast<llama_token>(j), v, 0.0f };
+                            if (v < min_val) {
+                                min_val = v;
+                                min_pos = j;
+                            }
+                        }
+                        for (int vi = static_cast<int>(kShortlistK); vi < n_vocab; ++vi) {
+                            const float v = cur_logits[vi];
+                            if (v > min_val) {
+                                topk[min_pos] = llama_token_data{ static_cast<llama_token>(vi), v, 0.0f };
+                                min_val = topk[0].logit;
+                                min_pos = 0u;
+                                for (std::size_t j = 1u; j < kShortlistK; ++j) {
+                                    if (topk[j].logit < min_val) {
+                                        min_val = topk[j].logit;
+                                        min_pos = j;
+                                    }
+                                }
+                            }
+                        }
+                        std::sort(topk, topk + kShortlistK, [](const llama_token_data & a, const llama_token_data & b) {
+                            return a.id < b.id;
+                        });
+                        llama_token_data_array top_p = { topk, kShortlistK, -1, false };
+                        llama_sampler_apply(gram_guard.chain, &top_p);
+                        if (top_p.selected >= 0 && static_cast<std::size_t>(top_p.selected) < kShortlistK &&
+                            std::isfinite(top_p.data[top_p.selected].logit)) {
+                            tok_id = top_p.data[top_p.selected].id;
+                        }
+                    }
+                    if (tok_id == LLAMA_TOKEN_NULL) {
+                        for (int vi = 0; vi < n_vocab; ++vi) {
+                            gram_candidates[static_cast<std::size_t>(vi)] = llama_token_data{
+                                static_cast<llama_token>(vi), cur_logits[vi], 0.0f
+                            };
+                        }
+                        llama_token_data_array cur_p = {
+                            gram_candidates.data(),
+                            gram_candidates.size(),
+                            -1,
+                            false,
+                        };
+                        llama_sampler_apply(gram_guard.chain, &cur_p);
+                        if (cur_p.selected < 0 || static_cast<std::size_t>(cur_p.selected) >= cur_p.size) {
+                            throw std::runtime_error("GBNF grammar sampler selected out-of-range token");
+                        }
+                        tok_id = cur_p.data[cur_p.selected].id;
+                    }
                     llama_sampler_accept(gram_guard.chain, tok_id);
                 } else {
                     tok_id = qwen_api_opt::MtpSpeculativeDecoder::greedy_argmax(cur_logits, n_vocab);
-                    if (gram_guard.chain) {
-                        llama_sampler_accept(gram_guard.chain, tok_id);
-                    }
                 }
+                engine.restored_logits_active_ = false;
                 if (llama_vocab_is_eog(engine.vocabulary_, tok_id)) {
                     stopped_eos = true;
                     break;
@@ -3208,7 +3289,10 @@ struct PrefixCacheHelper {
                 engine.process(tok_id, engine.position_, true);
                 engine.position_ += 1;
                 qwen_app_protection_commit();
-                cur_logits = llama_get_logits_ith(engine.context_, 0);
+                cur_logits = llama_get_logits_ith(engine.context_, -1);
+                if (!cur_logits) {
+                    cur_logits = llama_get_logits_ith(engine.context_, 0);
+                }
                 if (!cur_logits) {
                     throw std::runtime_error("Missing target decode logits");
                 }
@@ -3222,7 +3306,7 @@ struct PrefixCacheHelper {
 #else
         (void)engine; (void)max_out; (void)n_ctx_live;
         (void)is_cancelled; (void)emit_token; (void)reset_flops_cap;
-        (void)stopped_eos; (void)stopped_cancel; (void)gbnf_grammar;
+        (void)stopped_eos; (void)stopped_cancel; (void)gbnf_grammar; (void)pld_stats;
         return false;
 #endif
     }

@@ -551,6 +551,13 @@ def build_glimmer15_selfs(
         vocab_src_text = base._require_replace(
             vocab_src_text, old_gpt4o_vocab, new_inkling2_vocab, "glimmer15_inkling2_vocab_pre_tokenizer"
         )
+    if 't.first == "<|eom|>"' not in vocab_src_text:
+        vocab_src_text = base._require_replace(
+            vocab_src_text,
+            'if (t.first == "<|channel|>" || t.first == "<|message|>" || t.first == "<|start|>" || t.first == "<|constrain|>") {',
+            'if (t.first == "<|channel|>" || t.first == "<|message|>" || t.first == "<|start|>" || t.first == "<|constrain|>" || t.first == "<|eom|>") {',
+            "glimmer15_eom_user_defined_for_gbnf",
+        )
     patched_vocab_cpp = vocab_work_dir / "glimmer15_llama_vocab.private.cpp"
     patched_vocab_cpp.write_text(vocab_src_text, encoding="utf-8", newline="\n")
     patched_vocab_obj = vocab_work_dir / "llama-vocab.cpp.o"
@@ -644,6 +651,214 @@ def build_glimmer15_selfs(
         raise RuntimeError(
             f"Glimmer 1.5 muse-glimmer.cpp compile failed ({res_muse.returncode}):\n{res_muse.stderr[-3000:]}"
         )
+
+    # Compile Muse Glimmer 1.5 scoped llama-model.cpp factory (replaces legacy llama-model-qwen-only.o)
+    model_factory_text = (llama_src / "src/llama-model.cpp").read_text(encoding="utf-8")
+    mf_start = model_factory_text.index("static llama_model * llama_model_mapping(")
+    mf_end = model_factory_text.index("\n}\n", mf_start) + 3
+    if "return new llama_model_muse_glimmer(params);" not in model_factory_text[mf_start:mf_end]:
+        raise RuntimeError("Upstream llama-model.cpp is missing llama_model_muse_glimmer factory case")
+    mf_replacement = (
+        "static llama_model * llama_model_mapping(llm_arch arch, const llama_model_params & params) {\n"
+        '    if (arch != LLM_ARCH_MUSE_GLIMMER) throw std::runtime_error("This PS5-MuseGlimmer-1.5 title admits only Muse Glimmer");\n'
+        "    return new llama_model_muse_glimmer(params);\n"
+        "}\n"
+    )
+    patched_model_factory_cpp = vocab_work_dir / "glimmer15_llama_model_factory.private.cpp"
+    patched_model_factory_cpp.write_text(
+        model_factory_text[:mf_start] + mf_replacement + model_factory_text[mf_end:],
+        encoding="utf-8",
+        newline="\n",
+    )
+    glimmer15_llama_model_factory_obj = out_dir / "glimmer15_llama_model_factory.o"
+    res_mf = subprocess.run(
+        [
+            *cc_llama_unit_base,
+            "-I",
+            str(llama_src / "src/models"),
+            "-ffunction-sections",
+            "-fdata-sections",
+            "-c",
+            str(patched_model_factory_cpp),
+            "-o",
+            str(glimmer15_llama_model_factory_obj),
+        ],
+        env=env,
+        capture_output=True,
+        text=True,
+        stdin=subprocess.DEVNULL,
+        timeout=240,
+    )
+    if res_mf.returncode != 0:
+        raise RuntimeError(
+            f"Glimmer 1.5 llama-model.cpp factory compile failed ({res_mf.returncode}):\n{res_mf.stderr[-3000:]}"
+        )
+    orig_mf_path = Path(
+        next(
+            v
+            for k, v in remap.items()
+            if "1443b5727f753de9-llama-model-qwen-only.o" in v
+            or "1443b5727f753de9-llama-model-qwen-only.o" in k
+            or "llama-model-qwen-only.o" in k
+        )
+    )
+    miss_mf = base._defined_external_symbols(nm_exe, orig_mf_path, env) - base._defined_external_symbols(
+        nm_exe, glimmer15_llama_model_factory_obj, env
+    )
+    if miss_mf:
+        raise RuntimeError(f"Glimmer 1.5 llama-model factory missing required symbols: {sorted(miss_mf)}")
+
+    # Compile bounded CPU small-row GET_ROWS kernel supporting Q8_0/BF16/F32 mapped token_embd.weight rows
+    ops_src_text = (llama_src / "ggml/src/ggml-cpu/ops.cpp").read_text(encoding="utf-8")
+    ops_header_prefix = (
+        "#include <array>\n"
+        "#include <algorithm>\n"
+        "#include <cstddef>\n"
+        '#include "mapped_source_bridge.h"\n'
+        'extern "C" bool qwen_app_small_rows(const void*const*,unsigned,std::size_t,void*,void(*)(void*,unsigned,const void*));\n'
+    )
+    ops_get_rows_anchor = (
+        "void ggml_compute_forward_get_rows(\n"
+        "        const ggml_compute_params * params,\n"
+        "        ggml_tensor * dst) {\n\n"
+        "    const ggml_tensor * src0 = dst->src[0];"
+    )
+    ops_get_rows_replacement = (
+        ops_get_rows_anchor
+        + "\n"
+        + """    if (qwen_app_model_source_range_metadata(src0->data, ggml_nbytes(src0))) {
+        if (params->ith != 0) return;
+        const auto * ids = dst->src[1];
+        GGML_ASSERT((src0->type == GGML_TYPE_BF16 || src0->type == GGML_TYPE_F32 || src0->type == GGML_TYPE_Q8_0) &&
+            ids->type == GGML_TYPE_I32 && dst->type == GGML_TYPE_F32);
+        GGML_ASSERT(src0->nb[0] == ggml_type_size(src0->type) && dst->nb[0] == 4 &&
+            src0->ne[0] == dst->ne[0] && src0->ne[2] == ids->ne[1] && src0->ne[3] == ids->ne[2]);
+        GGML_ASSERT(!qwen_app_model_source_range_metadata(ids->data, ggml_nbytes(ids)) &&
+            !qwen_app_model_source_range_metadata(dst->data, ggml_nbytes(dst)));
+        const size_t bytes = ggml_row_size(src0->type, src0->ne[0]);
+        GGML_ASSERT(bytes && bytes <= (1u << 20));
+        ggml_to_float_t const to_float_fn = (src0->type == GGML_TYPE_Q8_0) ? ggml_get_type_traits(src0->type)->to_float : nullptr;
+        GGML_ASSERT(src0->type != GGML_TYPE_Q8_0 || to_float_fn != nullptr);
+        for (int64_t first = 0; first < ggml_nelements(ids); first += 8) {
+            const unsigned n = unsigned(std::min<int64_t>(8, ggml_nelements(ids) - first));
+            std::array<const void *, 8> keys{};
+            std::array<float *, 8> outputs{};
+            for (unsigned i = 0; i < n; ++i) {
+                const int64_t row = first + i;
+                const int64_t z = row / (ids->ne[0] * ids->ne[1]);
+                const int64_t y = (row - z * ids->ne[0] * ids->ne[1]) / ids->ne[0];
+                const int64_t x = row - z * ids->ne[0] * ids->ne[1] - y * ids->ne[0];
+                const int32_t index = *(const int32_t *) ((const char *) ids->data + x*ids->nb[0] + y*ids->nb[1] + z*ids->nb[2]);
+                GGML_ASSERT(index >= 0 && index < src0->ne[1]);
+                keys[i] = (const char *) src0->data + index*src0->nb[1] + y*src0->nb[2] + z*src0->nb[3];
+                outputs[i] = (float *) ((char *) dst->data + x*dst->nb[1] + y*dst->nb[2] + z*dst->nb[3]);
+            }
+            struct Batch {
+                std::array<float *, 8> * outputs;
+                ggml_type type;
+                int64_t columns;
+                std::size_t bytes;
+                ggml_to_float_t to_float_fn;
+            };
+            Batch batch{&outputs, src0->type, src0->ne[0], bytes, to_float_fn};
+            const auto consume = [](void * opaque, unsigned i, const void * window) {
+                auto & b = *static_cast<Batch *>(opaque);
+                if (b.type == GGML_TYPE_Q8_0) b.to_float_fn(window, (*b.outputs)[i], b.columns);
+                else if (b.type == GGML_TYPE_BF16) ggml_cpu_bf16_to_fp32(static_cast<const ggml_bf16_t *>(window), (*b.outputs)[i], b.columns);
+                else memcpy((*b.outputs)[i], window, b.bytes);
+            };
+            if (qwen_app_small_rows(keys.data(), n, bytes, &batch, consume)) continue;
+            for (unsigned i = 0; i < n; ++i) {
+                std::size_t copied = 0;
+                const void * window = qwen_app_model_source_chunk(keys[i], bytes, &copied);
+                GGML_ASSERT(copied == bytes);
+                consume(&batch, i, window);
+                qwen_app_model_source_chunk_completed();
+            }
+        }
+        return;
+    }"""
+    )
+    ops_patched_text = (
+        ops_header_prefix
+        + base._require_replace(ops_src_text, ops_get_rows_anchor, ops_get_rows_replacement, "glimmer15_q8_small_rows_ops")
+        + '\nextern "C" bool ggml_app_bounded_cpu_rows_hooks() { return true; }\n'
+    )
+    patched_ops_cpp = vocab_work_dir / "glimmer15_small_rows_ops.private.cpp"
+    patched_ops_cpp.write_text(ops_patched_text, encoding="utf-8", newline="\n")
+    glimmer15_small_rows_ops_obj = out_dir / "glimmer15_small_rows_ops.o"
+    cc_ops = [
+        str(llvm_bin / "clang++.exe"),
+        "--no-default-config",
+        "--target=x86_64-sie-ps5",
+        "-DGGML_AVX",
+        "-DGGML_AVX2",
+        "-DGGML_BMI2",
+        "-DGGML_F16C",
+        "-DGGML_FMA",
+        "-DGGML_SCHED_MAX_COPIES=4",
+        "-DGGML_USE_CPU_REPACK",
+        "-DGGML_USE_LLAMAFILE",
+        "-D_XOPEN_SOURCE=600",
+        "-D__BSD_VISIBLE",
+        "-fno-stack-protector",
+        "-fno-plt",
+        "-femulated-tls",
+        "-fdenormal-fp-math=ieee",
+        "-fvisibility-nodllstorageclass=default",
+        "-isysroot",
+        str(sdk_root),
+        "-nostdinc++",
+        "-isystem",
+        str(sdk_inc / "c++/v1"),
+        "-isystem",
+        str(sdk_inc),
+        "-std=gnu++17",
+        "-fexceptions",
+        "-fcxx-exceptions",
+        "-frtti",
+        "-O3",
+        "-DNDEBUG",
+        "-fPIC",
+        "-mf16c",
+        "-mfma",
+        "-mbmi2",
+        "-mavx",
+        "-mavx2",
+        "-I",
+        str(app_inc),
+        "-I",
+        str(llama_src / "ggml"),
+        "-I",
+        str(llama_src / "ggml/src"),
+        "-I",
+        str(llama_src / "ggml/src/ggml-cpu"),
+        "-I",
+        str(llama_src / "ggml/include"),
+        "-c",
+        str(patched_ops_cpp),
+        "-o",
+        str(glimmer15_small_rows_ops_obj),
+    ]
+    res_ops = subprocess.run(cc_ops, env=env, capture_output=True, text=True, stdin=subprocess.DEVNULL, timeout=240)
+    if res_ops.returncode != 0:
+        raise RuntimeError(
+            f"Glimmer 1.5 small_rows_ops compile failed ({res_ops.returncode}):\n{res_ops.stderr[-3000:]}"
+        )
+    orig_ops_path = Path(
+        next(
+            v
+            for k, v in remap.items()
+            if "fb5b9d0520cb8e7e-small_rows_ops.o" in v
+            or "fb5b9d0520cb8e7e-small_rows_ops.o" in k
+            or "small_rows_ops.o" in k
+        )
+    )
+    miss_ops = base._defined_external_symbols(nm_exe, orig_ops_path, env) - base._defined_external_symbols(
+        nm_exe, glimmer15_small_rows_ops_obj, env
+    )
+    if miss_ops:
+        raise RuntimeError(f"Glimmer 1.5 small_rows_ops missing required symbols: {sorted(miss_ops)}")
 
     unity6_extract = vocab_work_dir / "unity_6_cxx.cxx.o"
     res_u6 = subprocess.run(
@@ -1104,6 +1319,8 @@ def build_glimmer15_selfs(
             shader_session_obj=shader_session_obj,
             shader_assets_obj=shader_assets_obj,
             llama_context_obj=llama_context_obj,
+            llama_model_factory_obj=glimmer15_llama_model_factory_obj,
+            small_rows_ops_obj=glimmer15_small_rows_ops_obj,
             llama_archive=glimmer_libllama,
             extra_model_objs=[glimmer15_muse_model_obj],
         )
@@ -1113,6 +1330,7 @@ def build_glimmer15_selfs(
         pie_raw = pie_elf.read_bytes()
         for req_bytes, req_lbl in (
             (b"inkling2\x00", "inkling2 BPE pre-tokenizer"),
+            (b"This PS5-MuseGlimmer-1.5 title admits only Muse Glimmer", "glimmer15 llama-model factory"),
             (b"/app0/glimmer15-runtime/entry-b", "glimmer15 preinit bootstrap journal path"),
             (b"/app0/glimmer15-runtime/shader-storage-", "glimmer15 external shader storage path"),
             (b"ps5-glimmer15-first-generation-v1", "glimmer15 first-generation policy schema"),
@@ -1122,6 +1340,8 @@ def build_glimmer15_selfs(
         ):
             if req_bytes not in pie_raw:
                 raise RuntimeError(f"Linked PIE ELF for {profile_name} missing required {req_lbl}")
+        if b"This original-precision title admits only Qwen4Exp" in pie_raw:
+            raise RuntimeError("Legacy Qwen4Exp-only model factory remained linked in Glimmer 1.5 PIE ELF")
         del pie_raw
 
         drv_geom = audit_linked_storage(pie_elf, orig_link_rec["lossless_driver_tables"])

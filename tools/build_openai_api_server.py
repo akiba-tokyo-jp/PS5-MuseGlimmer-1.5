@@ -903,8 +903,14 @@ def transform_glimmer15_candidate_entry(
         out,
         "        auto ctx_params = qwen_app::streaming_context_params(\n"
         "            configured_n_ctx, cache_bytes, prefill_tokens);",
-        "        auto ctx_params = qwen_app::streaming_context_params(\n"
-        "            configured_n_ctx, 0ull, prefill_tokens);",
+        "        auto ctx_params = llama_context_default_params();\n"
+        "        ctx_params.n_ctx = configured_n_ctx;\n"
+        "        ctx_params.n_seq_max = 1u;\n"
+        "        ctx_params.n_threads = ctx_params.n_threads_batch = 6;\n"
+        "        ctx_params.offload_kqv = true;\n"
+        "        ctx_params.op_offload = true;\n"
+        "        ctx_params.moe_cache_size = 0ull;\n"
+        "        ctx_params.no_perf = false;",
         "glimmer15_streaming_context_params_zero_moe",
     )
     out = _require_replace(
@@ -1303,6 +1309,8 @@ def build_link_command(
     shader_session_obj: Path | None = None,
     shader_assets_obj: Path | None = None,
     llama_context_obj: Path | None = None,
+    llama_model_factory_obj: Path | None = None,
+    small_rows_ops_obj: Path | None = None,
     llama_archive: Path | None = None,
     extra_model_objs: list[Path] | None = None,
 ) -> list[str]:
@@ -1369,6 +1377,22 @@ def build_link_command(
             continue
         if llama_context_obj is not None and ("308f364d82dca861-context.o" in arg or "308f364d82dca861-context.o" in resolved):
             ld.append(str(llama_context_obj))
+            continue
+        if llama_model_factory_obj is not None and (
+            "1443b5727f753de9-llama-model-qwen-only.o" in arg
+            or "1443b5727f753de9-llama-model-qwen-only.o" in resolved
+            or "llama-model-qwen-only.o" in arg
+            or "llama-model-qwen-only.o" in resolved
+        ):
+            ld.append(str(llama_model_factory_obj))
+            continue
+        if small_rows_ops_obj is not None and (
+            "fb5b9d0520cb8e7e-small_rows_ops.o" in arg
+            or "fb5b9d0520cb8e7e-small_rows_ops.o" in resolved
+            or "small_rows_ops.o" in arg
+            or "small_rows_ops.o" in resolved
+        ):
+            ld.append(str(small_rows_ops_obj))
             continue
         if llama_archive is not None and ("5068d29839697c48-libllama.a" in arg or "5068d29839697c48-libllama.a" in resolved):
             if extra_model_objs:

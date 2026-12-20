@@ -116,10 +116,31 @@ class Glimmer15Phase3AtemAndCacheTest(unittest.TestCase):
                     assert(parsed_txt.content == "Your PS5 is running at 51C.");
 
                     // 4. Deterministic GBNF grammar generation for forced & auto tool_choice
-                    const std::string gbnf_forced = build_atem_tool_gbnf_grammar(tools, true);
-                    assert(gbnf_forced.find("root ::=") != std::string::npos);
+                    assert(map_atem_reasoning_strength("low") == "8");
+                    assert(map_atem_reasoning_strength("medium") == "32");
+                    assert(map_atem_reasoning_strength("high") == "256");
+                    assert(map_atem_reasoning_strength("xhigh") == "512");
+                    assert(rendered.find("Reasoning strength: 256.") != std::string::npos);
+
+                    const std::string rendered_direct = render_atem_chat_prompt(
+                        messages, Json::array(), "low", "", "2026-12-20", true);
+                    assert(rendered_direct.find("Reasoning strength: 8.") != std::string::npos);
+                    const std::string kDirectTail = "<|start|>assistant to=user<|message|>";
+                    assert(rendered_direct.rfind(kDirectTail) == rendered_direct.size() - kDirectTail.size());
+
+                    // Ensure partial SSE tool recipient stream before <atem:function_calls> never leaks into content
+                    const auto partial_tc = parse_atem_assistant_output(
+                        " to=get_ps5_telemetry<|message|><atem:func", tools, 9);
+                    assert(partial_tc.content.empty());
+                    assert(!partial_tc.has_tool_calls);
+
+                    const std::string gbnf_forced = build_atem_tool_gbnf_grammar(tools, true, true);
+                    assert(gbnf_forced.find("root ::= analysis? tool-turn") != std::string::npos);
                     assert(gbnf_forced.find("<atem:function_calls>") != std::string::npos);
                     assert(gbnf_forced.find("get_ps5_telemetry") != std::string::npos);
+
+                    const std::string gbnf_direct_tool = build_atem_tool_gbnf_grammar(tools, true, false);
+                    assert(gbnf_direct_tool.find("root ::= tool-turn") != std::string::npos);
 
                     // 5. ImmutableRowCache 7,072 B (Q8_0) and 13,312 B (BF16) 6656-dim token_embd row hit/miss verification
                     qwen_app::ImmutableRowCache cache;

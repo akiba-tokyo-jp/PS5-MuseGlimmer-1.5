@@ -49,6 +49,25 @@ inline std::string normalize_reasoning_directive(std::string sys_text) {
     return sys_text;
 }
 
+// Official Muse-Glimmer-1.5-30B tokenizer.chat_template reasoning_effort_map:
+// {'low': 8, 'medium': 32, 'high': 256, 'xhigh': 512}
+inline std::string map_atem_reasoning_strength(std::string_view level) {
+    if (level.empty()) return "256";
+    if (level == "none" || level == "low") return "8";
+    if (level == "medium") return "32";
+    if (level == "high") return "256";
+    if (level == "xhigh") return "512";
+    bool all_digits = true;
+    for (unsigned char c : level) {
+        if (!std::isdigit(c)) {
+            all_digits = false;
+            break;
+        }
+    }
+    if (all_digits) return std::string(level);
+    return "256";
+}
+
 inline bool contains_ascii_icase(std::string_view haystack, std::string_view needle) noexcept {
     if (needle.empty()) return true;
     if (haystack.size() < needle.size()) return false;
@@ -166,24 +185,27 @@ inline std::string render_atem_tool_defs(const Json & tools) {
 }
 
 inline std::string render_atem_system_meta(const Json & tools) {
-    std::vector<std::string> recipients = {"\"self\""};
+    std::string out =
+        "Use the appropriate recipient for each message:\n\n"
+        "- \"self\": private reasoning and tool planning.\n"
+        "- \"commentary\": user-visible intermediate updates while the assistant will continue working, including messages sent to the user before or between tool calls.\n";
+    std::vector<std::string> recipients = {"\"self\"", "\"commentary\""};
     if (tools.is_array() && !tools.empty()) {
-        std::vector<std::string> ns_list;
+        std::string first_fn;
         for (const auto & tool : tools) {
             const auto & fn = unwrap_tool_fn(tool);
-            const std::string name = fn.at("name").get<std::string>();
-            const auto dot = name.find('.');
-            const std::string tns = dot == std::string::npos ? name : name.substr(0, dot);
-            if (std::find(ns_list.begin(), ns_list.end(), tns) == ns_list.end()) {
-                ns_list.push_back(tns);
+            if (fn.is_object() && fn.contains("name") && fn["name"].is_string()) {
+                first_fn = fn["name"].get<std::string>();
+                break;
             }
         }
-        for (const auto & tns : ns_list) {
-            recipients.push_back("\"" + tns + ".*\"");
+        if (!first_fn.empty()) {
+            recipients.push_back("\"[func_name] (e.g., " + first_fn + ")\"");
         }
+        out += "- \"tool\" or \"[tool name]\": the name of the tool to call.\n";
     }
     recipients.push_back("\"user\"");
-    std::string out = "# Valid recipients: ";
+    out += "- \"user\": messages that end the assistant turn, such as a completed response or clarification question that waits for the user's reply; do not use for pre-tool updates or partial responses.\n\n# Valid recipients: ";
     for (std::size_t i = 0; i < recipients.size(); ++i) {
         if (i > 0) out += ", ";
         out += recipients[i];
@@ -192,53 +214,54 @@ inline std::string render_atem_system_meta(const Json & tools) {
     return out;
 }
 
-// Exact C++ equivalent of models/templates/muse-glimmer.jinja (including bos_token_str if supplied)
+// Exact C++ equivalent of Muse-Glimmer-1.5-30B tokenizer.chat_template (including bos_token_str if supplied)
 inline std::string render_atem_chat_prompt(
     const Json & messages,
     const Json & tools = Json::array(),
     const std::string & reasoning_strength = "high",
     const std::string & bos_token_str = "<|begin_of_text|>",
-    const std::string & current_date = "2026-12-20")
+    const std::string & current_date = "2026-12-20",
+    bool direct_user_prefill = false)
 {
     const bool has_tools = tools.is_array() && !tools.empty();
-    const std::string rs = reasoning_strength.empty() ? "high" : reasoning_strength;
-    bool has_system = false;
-    for (const auto & m : messages) {
-        if (m.value("role", "") == "system") {
-            has_system = true;
-            break;
+    const std::string rs = map_atem_reasoning_strength(reasoning_strength);
+
+    std::size_t rest_start = 0;
+    std::string first_instructions;
+    bool has_leading_system = false;
+    if (messages.is_array() && !messages.empty() && messages[0].is_object()) {
+        const std::string r0 = messages[0].value("role", "");
+        if (r0 == "system" || r0 == "developer") {
+            has_leading_system = true;
+            first_instructions = normalize_reasoning_directive(messages[0].value("content", ""));
+            rest_start = 1;
         }
     }
 
     std::string out = bos_token_str;
-    if (!has_system) {
-        out += "<|start|>system<|message|>You are a helpful AI assistant.\nKnowledge cutoff: 2026-01-04.";
-        if (!current_date.empty()) {
-            out += "\nCurrent date: " + current_date + ".";
-        }
-        out += "\n\nReasoning strength: " + rs + ".";
-        if (has_tools) {
-            out += "\n\n" + render_atem_tool_defs(tools);
-        }
-        out += "\n\n" + render_atem_system_meta(tools) + "<|eot|>";
+    out += "<|start|>system<|message|>You are an open source large language model trained by Meta Superintelligence Labs\n\nKnowledge cutoff: 2026-02-28.";
+    if (!current_date.empty()) {
+        out += "\n\nCurrent date: " + current_date + ".";
     }
+    if (has_leading_system && !first_instructions.empty()) {
+        out += "\n\n" + first_instructions;
+    }
+    if (has_tools) {
+        out += "\n\n" + render_atem_tool_defs(tools);
+    }
+    if (!contains_ascii_icase(first_instructions, "reasoning strength:")) {
+        out += "\n\nReasoning strength: " + rs + ".";
+    }
+    out += "\n\n" + render_atem_system_meta(tools) + "<|eot|>";
 
-    for (std::size_t i = 0; i < messages.size(); ++i) {
+    for (std::size_t i = rest_start; i < messages.size(); ++i) {
         const auto & msg = messages[i];
         const std::string role = msg.value("role", "");
         const bool same_next_role = (i + 1 < messages.size() && messages[i + 1].value("role", "") == role);
         const std::string end_token = same_next_role ? "<|eom|>" : "<|eot|>";
 
-        if (role == "system") {
-            std::string sys_text = normalize_reasoning_directive(msg.value("content", ""));
-            out += "<|start|>system<|message|>" + sys_text;
-            if (!contains_ascii_icase(sys_text, "reasoning strength")) {
-                out += "\n\nReasoning strength: " + rs + ".";
-            }
-            if (has_tools) {
-                out += "\n\n" + render_atem_tool_defs(tools);
-            }
-            out += "\n\n" + render_atem_system_meta(tools) + "<|eot|>";
+        if (role == "system" || role == "developer") {
+            out += "<|start|>" + role + "<|message|>" + msg.value("content", "") + "<|eot|>";
         } else if (role == "user") {
             out += "<|start|>user<|message|>" + msg.value("content", "") + "<|eot|>";
         } else if (role == "tool") {
@@ -280,7 +303,11 @@ inline std::string render_atem_chat_prompt(
             }
         }
     }
-    out += "<|start|>assistant";
+    if (direct_user_prefill) {
+        out += "<|start|>assistant to=user<|message|>";
+    } else {
+        out += "<|start|>assistant";
+    }
     return out;
 }
 
@@ -444,7 +471,7 @@ inline ParsedAtemTurn parse_atem_assistant_output(
                 if (inv_close == std::string_view::npos) break;
                 inv_search = inv_close + 14u;
             }
-        } else {
+        } else if (recipient == "user" || recipient == "commentary" || recipient.empty()) {
             if (!res.content.empty()) res.content += "\n";
             res.content.append(body.data(), body.size());
         }
@@ -474,7 +501,11 @@ inline std::string gbnf_escape_literal(std::string_view s) {
 
 // Build a deterministic llama.cpp GBNF grammar enforcing valid ATEM recipient headers,
 // exact registered tool names, and valid parameter names/JSON scalar types when tools are active.
-inline std::string build_atem_tool_gbnf_grammar(const Json & tools, bool require_tool_call = false) {
+inline std::string build_atem_tool_gbnf_grammar(
+    const Json & tools,
+    bool require_tool_call = false,
+    bool allow_analysis = true)
+{
     if (!tools.is_array() || tools.empty()) return "";
 
     std::string g;
@@ -546,11 +577,11 @@ inline std::string build_atem_tool_gbnf_grammar(const Json & tools, bool require
         any_tool += tool_rule_names[i];
     }
     any_tool += ")";
-    g += "tool-turn ::= " + any_tool + "\n";
+    g += "tool-turn ::= " + any_tool + " (\"<|eom|>\" \"<|start|>assistant\" " + any_tool + ")*\n";
     if (require_tool_call) {
-        g += "root ::= analysis? tool-turn\n";
+        g += allow_analysis ? "root ::= analysis? tool-turn\n" : "root ::= tool-turn\n";
     } else {
-        g += "root ::= analysis? (tool-turn | final-user)\n";
+        g += allow_analysis ? "root ::= analysis? (tool-turn | final-user)\n" : "root ::= (tool-turn | final-user)\n";
     }
     return g;
 }

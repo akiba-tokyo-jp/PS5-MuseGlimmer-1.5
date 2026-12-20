@@ -91,6 +91,7 @@ struct ApiRequest {
     std::string gbnf_grammar;
     Json tools = Json::array();
     bool uses_atem_protocol = false;
+    bool atem_direct_user_prefill = false;
     std::uint64_t seq_num = 0;
     std::uint32_t max_tokens = 128;
     bool stream = false;
@@ -574,7 +575,9 @@ inline void serve_openai_api(
 #else
                     false;
 #endif
-                std::string reasoning_strength = enable_thinking ? "high" : "high";
+                std::string reasoning_strength = enable_thinking
+                    ? (job->req.max_tokens <= 512u ? "medium" : "high")
+                    : "low";
                 if (body.contains("reasoning_effort") && body["reasoning_effort"].is_string()) {
                     reasoning_strength = body["reasoning_effort"].get<std::string>();
                 } else if (body.contains("reasoning_strength") && body["reasoning_strength"].is_string()) {
@@ -595,11 +598,16 @@ inline void serve_openai_api(
                         tool_choice_required = true;
                     }
                 }
+                const bool direct_user_prefill =
+                    is_atem && body.contains("direct_user_prefill") &&
+                    body["direct_user_prefill"].is_boolean() &&
+                    body["direct_user_prefill"].get<bool>();
 
                 auto render_for_msgs = [&](const Json & mlist) -> std::string {
 #if QWEN_HAS_GLIMMER15_ATEM
                     if (is_atem) {
-                        return glimmer15::render_atem_chat_prompt(mlist, req_tools, reasoning_strength, "");
+                        return glimmer15::render_atem_chat_prompt(
+                            mlist, req_tools, reasoning_strength, "", "2026-12-20", direct_user_prefill);
                     }
 #endif
 #if !defined(GLIMMER15_NATIVE_TITLE)
@@ -610,6 +618,7 @@ inline void serve_openai_api(
                 };
 
                 job->req.uses_atem_protocol = is_atem;
+                job->req.atem_direct_user_prefill = direct_user_prefill;
                 job->req.tools = req_tools;
 #if QWEN_HAS_GLIMMER15_ATEM
                 if (is_atem && !req_tools.empty() && !tool_choice_none) {
@@ -617,7 +626,9 @@ inline void serve_openai_api(
                                              !body["grammar_constrained_tools"].is_boolean() ||
                                              body["grammar_constrained_tools"].get<bool>();
                     if (use_grammar) {
-                        job->req.gbnf_grammar = glimmer15::build_atem_tool_gbnf_grammar(req_tools, tool_choice_required);
+                        const bool allow_analysis = enable_thinking || !tool_choice_required;
+                        job->req.gbnf_grammar = glimmer15::build_atem_tool_gbnf_grammar(
+                            req_tools, tool_choice_required, allow_analysis);
                     }
                 }
 #endif
@@ -878,9 +889,20 @@ inline void serve_openai_api(
             if (!final_flush && !view.empty()) {
                 // Hold back any incomplete '<|...>' or '<atem:...>' control tag at the tail
                 const std::size_t lt = view.rfind('<');
-                if (lt != std::string_view::npos && (view.size() - lt) < 40u &&
+                if (lt != std::string_view::npos && (view.size() - lt) < 48u &&
                     view.find('>', lt) == std::string_view::npos) {
                     view = view.substr(0, lt);
+                }
+                // Hold back any incomplete recipient header (" to=self<|message|>", "<|start|>assistant to=...<|message|>")
+                // so recipient routing bytes never leak into delta.content before "<|message|>" arrives.
+                if (!view.empty()) {
+                    const std::size_t last_eom = view.rfind("<|eom|>");
+                    const std::size_t seg_start = (last_eom == std::string_view::npos) ? 0u : (last_eom + 7u);
+                    const std::string_view tail_seg = view.substr(seg_start);
+                    const bool expects_header = (seg_start > 0u) || !job->req.atem_direct_user_prefill;
+                    if (expects_header && tail_seg.find("<|message|>") == std::string_view::npos) {
+                        view = view.substr(0, seg_start);
+                    }
                 }
             }
             if (view.empty()) return;

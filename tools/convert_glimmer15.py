@@ -302,6 +302,7 @@ def compile_encoders(
         str(bridge_c),
         str(quants_c),
         "-lm",
+        *([] if os.name == "nt" else ["-lpthread"]),
         "-o",
         str(dll_path),
     ]
@@ -698,7 +699,8 @@ def pack_profile(
         for field in first_reader.fields.values():
             if field.name.startswith("GGUF.") or field.name.startswith("split."):
                 continue
-            kv_entries.append((field.name, field.types, field.parts, field.data))
+            copied_parts = [np.array(part, copy=True) for part in field.parts]
+            kv_entries.append((field.name, list(field.types), copied_parts, list(field.data)))
 
         for rdr in readers:
             for t in rdr.tensors:
@@ -708,7 +710,7 @@ def pack_profile(
                 nrows = math.prod(int(x) for x in ggml_shape[1:]) if len(ggml_shape) > 1 else 1
                 expected_bytes = tensor_byte_size(ggml_shape, qtype)
 
-                raw_arr = np.ascontiguousarray(t.data)
+                raw_arr = np.array(t.data, copy=True, order="C")
                 if qtype == "F32":
                     if int(t.tensor_type) == GGML_TYPE_IDS["F32"]:
                         f32_arr = np.ascontiguousarray(raw_arr.view(np.float32).reshape(-1))
@@ -850,14 +852,17 @@ def pack_profile(
             writer.add_int32("split.tensors.count", total_tensors_count)
 
         for tname, ggml_shape, qtype, q_arr in group:
-            # GGUFWriter.add_tensor expects numpy-order raw_shape (reversed ggml_shape) for raw quantized bytes
-            np_byte_view = q_arr.reshape((math.prod(ggml_shape[1:]) if len(ggml_shape) > 1 else 1, -1))
-            writer.add_tensor(
-                tname,
-                np_byte_view,
-                raw_shape=tuple(reversed(ggml_shape)),
-                raw_dtype=gguf_qtype_enum[qtype],
-            )
+            if qtype == "F32":
+                f32_view = q_arr.view(np.float32).reshape(tuple(reversed(ggml_shape)))
+                writer.add_tensor(tname, f32_view)
+            else:
+                outer_dims = tuple(reversed(ggml_shape[1:]))
+                np_byte_view = q_arr.reshape((*outer_dims, -1)) if outer_dims else q_arr.reshape((-1,))
+                writer.add_tensor(
+                    tname,
+                    np_byte_view,
+                    raw_dtype=gguf_qtype_enum[qtype],
+                )
             manifest_tensors.append({
                 "name": tname,
                 "type": qtype,
