@@ -119,6 +119,7 @@ def transform_candidate_entry(
         'extern "C" __attribute__((weak)) void qwen_gdn_conv_l2_stats(std::uint64_t * out2) noexcept;',
         'extern "C" __attribute__((weak)) std::uint64_t qwen_argmax_margin_dispatch_count() noexcept;',
         'extern "C" __attribute__((weak)) std::uint64_t qwen_mtp_shortlist_dispatch_count() noexcept;',
+        'extern "C" __attribute__((weak)) void qwen_glim_fused_stats(std::uint64_t * out3) noexcept;',
         'extern "C" __attribute__((weak)) void qwen_app_small_rows_select(bool);',
         'extern "C" __attribute__((weak)) void qwen_app_small_rows_stats(std::uint64_t *);',
         'extern "C" __attribute__((weak)) void qwen_app_row_cache_stats(std::uint64_t *);',
@@ -127,6 +128,9 @@ def transform_candidate_entry(
         'extern "C" __attribute__((weak)) void qwen_vk_begin_batched_buffer_copy() noexcept;',
         'extern "C" __attribute__((weak)) void qwen_vk_flush_batched_buffer_copy() noexcept;',
         'extern "C" __attribute__((weak)) std::uint64_t qwen_app_moe_topic_handoff_count() noexcept;',
+        'extern "C" __attribute__((weak)) ggml_backend_t qwen_context_get_vk_backend(llama_context *) noexcept;',
+        'extern "C" __attribute__((weak)) void qwen_register_vk_backend_for_uma_read(ggml_backend_t) noexcept;',
+        'extern "C" __attribute__((weak)) void qwen_context_set_full_logits_mode(llama_context *, bool) noexcept;',
         "int main(int argc, char ** argv) {",
         "    const auto qwen_d2_t_main_entry = std::chrono::steady_clock::now();",
         "    bool qwen_d2_shader_cache_enabled = true;",
@@ -2101,28 +2105,47 @@ def build_ps5_gdn_fused_spv_header(
     app_inc: Path,
     out_dir: Path,
     env: dict[str, str],
+    llama_src: Path | None = None,
 ) -> Path:
-    """Compile and SPIR-V-validate the 5 fused PS5 gfx1013 Wave64 GDN compute shaders into qwen_gdn_fused_spv.h."""
+    """Compile and SPIR-V-validate the PS5 gfx1013 Wave64 GDN & Muse-Glimmer-1.5 4-Wave64 fused compute shaders into qwen_gdn_fused_spv.h."""
     glslc = workspace / "toolchain/shaderc-clang64/clang64/bin/glslc.exe"
     spirv_val = workspace / "toolchain/msys-clang64/clang64/bin/spirv-val.exe"
     spv_dir = out_dir / "ps5_gdn_shaders"
     spv_dir.mkdir(parents=True, exist_ok=True)
 
-    fused_kernels = (
-        ("qwen_ps5_gdn_gates_spv", "ps5_gdn_gates.comp"),
-        ("qwen_ps5_gdn_inplace_spv", "ps5_gdn_inplace.comp"),
-        ("qwen_ps5_rms_norm_gated128_spv", "ps5_rms_norm_gated128.comp"),
-        ("qwen_ps5_gdn_conv_silu_l2_spv", "ps5_gdn_conv_silu_l2.comp"),
-        ("qwen_ps5_gdn_conv_silu_l2_dec1_spv", "ps5_gdn_conv_silu_l2_dec1.comp"),
-        ("qwen_ps5_argmax_margin_spv", "ps5_argmax_margin.comp"),
-        ("qwen_ps5_mtp_shortlist_q8_0_spv", "ps5_mtp_shortlist_q8_0.comp"),
-    )
+    fused_kernels: list[tuple[str, str, list[str]]] = [
+        ("qwen_ps5_gdn_gates_spv", "ps5_gdn_gates.comp", []),
+        ("qwen_ps5_gdn_inplace_spv", "ps5_gdn_inplace.comp", []),
+        ("qwen_ps5_rms_norm_gated128_spv", "ps5_rms_norm_gated128.comp", []),
+        ("qwen_ps5_gdn_conv_silu_l2_spv", "ps5_gdn_conv_silu_l2.comp", []),
+        ("qwen_ps5_gdn_conv_silu_l2_dec1_spv", "ps5_gdn_conv_silu_l2_dec1.comp", []),
+        ("qwen_ps5_argmax_margin_spv", "ps5_argmax_margin.comp", []),
+        ("qwen_ps5_mtp_shortlist_q8_0_spv", "ps5_mtp_shortlist_q8_0.comp", []),
+    ]
+    if llama_src is not None and (app_inc / "ps5_glim_ffn_gu.comp").is_file():
+        vk_inc = f"-I{(llama_src / 'ggml/src/ggml-vulkan/vulkan-shaders').as_posix()}"
+        fused_kernels.extend([
+            ("qwen_ps5_glim_ffn_gu_iq2_xs_c1_spv", "ps5_glim_ffn_gu.comp", [vk_inc, "-DDATA_A_IQ2_XS=1", "-DMAX_COLS=1"]),
+            ("qwen_ps5_glim_ffn_gu_iq2_xs_c5_spv", "ps5_glim_ffn_gu.comp", [vk_inc, "-DDATA_A_IQ2_XS=1", "-DMAX_COLS=5"]),
+            ("qwen_ps5_glim_ffn_gu_iq2_s_c1_spv",  "ps5_glim_ffn_gu.comp", [vk_inc, "-DDATA_A_IQ2_S=1",  "-DMAX_COLS=1"]),
+            ("qwen_ps5_glim_ffn_gu_iq2_s_c5_spv",  "ps5_glim_ffn_gu.comp", [vk_inc, "-DDATA_A_IQ2_S=1",  "-DMAX_COLS=5"]),
+            ("qwen_ps5_glim_qkvg_iq3_xxs_c1_spv",  "ps5_glim_qkvg.comp",   [vk_inc, "-DDATA_A_IQ3_XXS=1", "-DMAX_COLS=1"]),
+            ("qwen_ps5_glim_qkvg_iq3_xxs_c5_spv",  "ps5_glim_qkvg.comp",   [vk_inc, "-DDATA_A_IQ3_XXS=1", "-DMAX_COLS=5"]),
+            ("qwen_ps5_glim_qkvg_iq4_xs_c1_spv",   "ps5_glim_qkvg.comp",   [vk_inc, "-DDATA_A_IQ4_XS=1",  "-DMAX_COLS=1"]),
+            ("qwen_ps5_glim_qkvg_iq4_xs_c5_spv",   "ps5_glim_qkvg.comp",   [vk_inc, "-DDATA_A_IQ4_XS=1",  "-DMAX_COLS=5"]),
+            ("qwen_ps5_glim_mmv_iq2_xs_c1_spv",    "ps5_glim_mmv.comp",    [vk_inc, "-DDATA_A_IQ2_XS=1",  "-DMAX_COLS=1"]),
+            ("qwen_ps5_glim_mmv_iq2_xs_c5_spv",    "ps5_glim_mmv.comp",    [vk_inc, "-DDATA_A_IQ2_XS=1",  "-DMAX_COLS=5"]),
+            ("qwen_ps5_glim_mmv_iq3_xxs_c1_spv",   "ps5_glim_mmv.comp",    [vk_inc, "-DDATA_A_IQ3_XXS=1", "-DMAX_COLS=1"]),
+            ("qwen_ps5_glim_mmv_iq3_xxs_c5_spv",   "ps5_glim_mmv.comp",    [vk_inc, "-DDATA_A_IQ3_XXS=1", "-DMAX_COLS=5"]),
+            ("qwen_ps5_glim_mmv_iq4_xs_c1_spv",    "ps5_glim_mmv.comp",    [vk_inc, "-DDATA_A_IQ4_XS=1",  "-DMAX_COLS=1"]),
+            ("qwen_ps5_glim_mmv_iq4_xs_c5_spv",    "ps5_glim_mmv.comp",    [vk_inc, "-DDATA_A_IQ4_XS=1",  "-DMAX_COLS=5"]),
+        ])
     lines = ["#pragma once", "#include <cstddef>", "#include <cstdint>", ""]
-    for sym, fname in fused_kernels:
+    for sym, fname, extra_args in fused_kernels:
         src_path = app_inc / fname
-        spv_path = spv_dir / f"{fname}.spv"
+        spv_path = spv_dir / f"{sym}.spv"
         rc = subprocess.run(
-            [str(glslc), "-fshader-stage=compute", "--target-env=vulkan1.2", "-O", str(src_path), "-o", str(spv_path)],
+            [str(glslc), "-fshader-stage=compute", "--target-env=vulkan1.2", "-O", *extra_args, str(src_path), "-o", str(spv_path)],
             env=env,
             capture_output=True,
             text=True,
@@ -2130,7 +2153,7 @@ def build_ps5_gdn_fused_spv_header(
             timeout=60,
         )
         if rc.returncode != 0 or rc.stderr.strip():
-            raise RuntimeError(f"glslc failed for {fname}: rc={rc.returncode}\n{rc.stderr}")
+            raise RuntimeError(f"glslc failed for {sym} ({fname}): rc={rc.returncode}\n{rc.stderr}")
         rv = subprocess.run(
             [str(spirv_val), "--target-env", "vulkan1.2", str(spv_path)],
             env=env,
@@ -2140,10 +2163,10 @@ def build_ps5_gdn_fused_spv_header(
             timeout=30,
         )
         if rv.returncode != 0:
-            raise RuntimeError(f"spirv-val failed for {fname}:\n{rv.stderr}")
+            raise RuntimeError(f"spirv-val failed for {sym} ({fname}):\n{rv.stderr}")
         raw = spv_path.read_bytes()
-        if len(raw) == 0 or len(raw) % 4 != 0:
-            raise RuntimeError(f"Invalid SPIR-V word alignment for {fname}: {len(raw)}")
+        if len(raw) == 0 or len(raw) % 4 != 0 or len(raw) > 32768:
+            raise RuntimeError(f"Invalid SPIR-V size/alignment for {sym} ({fname}): {len(raw)} bytes (must be <= 32768)")
         words = [int.from_bytes(raw[i : i + 4], "little") for i in range(0, len(raw), 4)]
         word_str = ", ".join(f"0x{w:08x}u" for w in words)
         lines.append(f"static const uint32_t {sym}[{len(words)}] = {{ {word_str} }};")
@@ -4292,6 +4315,7 @@ def transform_vk_buffers_uma_stream_read(vk_buffers_text: str) -> str:
     helper_block = "\n".join([
         '#include "uma_stream_read.h"',
         "",
+        "static std::atomic<ggml_backend_t> g_qwen_registered_vk_backend{nullptr};",
         "static std::atomic<ggml_backend_vk_context *> g_qwen_registered_vk_ctx{nullptr};",
         "static std::atomic<ggml_backend_vk_context *> g_qwen_aux_vk_ctxs[4]{};",
         "static std::atomic<uint64_t> g_qwen_uma_read_fast_calls{0};",
@@ -4410,6 +4434,7 @@ def transform_vk_buffers_uma_stream_read(vk_buffers_text: str) -> str:
         "    const char * nm = ggml_backend_name(backend);",
         '    if (nm && strncmp(nm, "Vulkan", 6) == 0) {',
         "        auto * c = static_cast<ggml_backend_vk_context *>(backend->context);",
+        "        g_qwen_registered_vk_backend.store(backend, std::memory_order_release);",
         "        g_qwen_registered_vk_ctx.store(c, std::memory_order_release);",
         "        qwen_note_vk_ctx(c);",
         "    }",
@@ -4571,16 +4596,23 @@ def transform_vk_buffers_uma_stream_read(vk_buffers_text: str) -> str:
         "",
         'extern "C" __attribute__((visibility("default"))) void qwen_vk_prewarm_persistent_descriptors() noexcept {',
         "    auto * owner = qwen_app::scheduler_slot_map_owner;",
-        "    if (!owner || !owner->backend()) return;",
-        "    auto * vk_ctx = static_cast<ggml_backend_vk_context *>(owner->backend()->context);",
+        "    ggml_backend_t primary_be = (owner && owner->backend()) ? owner->backend() : g_qwen_registered_vk_backend.load(std::memory_order_acquire);",
+        "    if (!primary_be) return;",
+        "    auto * vk_ctx = static_cast<ggml_backend_vk_context *>(primary_be->context);",
         "    if (!vk_ctx) return;",
-        "    ggml_backend_synchronize(owner->backend());",
+        "    ggml_backend_synchronize(primary_be);",
         "    vk_ctx->pipeline_descriptor_set_requirements = kQwenTotalPrewarmedDescSets;",
         "    _Z38ggml_pipeline_allocate_descriptor_setsP23ggml_backend_vk_context(vk_ctx);",
         "    vk_ctx->pipeline_descriptor_set_requirements = 0u;",
         "    vk_ctx->descriptor_set_idx = 0u;",
         "    g_qwen_vk_prewarmed_sets.store(vk_ctx->descriptor_sets.size(), std::memory_order_relaxed);",
+        "#if defined(GLIMMER15_NATIVE_TITLE)",
+        "    if (vk_ctx->prealloc_size_add_rms_partials < 16384u) {",
+        "        vk_ctx->prealloc_size_add_rms_partials = 16384u;",
+        "    }",
+        "#else",
         "    qwen_vk_init_continuous_decode_buffers(false);",
+        "#endif",
         "}",
         "",
         'extern "C" __attribute__((visibility("default"))) void qwen_vk_desc_cache_stats(uint64_t * out4) noexcept {',
@@ -4608,9 +4640,17 @@ def transform_vk_buffers_uma_stream_read(vk_buffers_text: str) -> str:
         'extern "C" enum ggml_status __wrap_ggml_backend_sched_graph_compute_async(',
         "    ggml_backend_sched_t sched, struct ggml_cgraph * graph) {",
         "    auto * owner = qwen_app::scheduler_slot_map_owner;",
-        "    if (owner && owner->backend()) {",
-        "        if (!qwen_sched_uses_backend(sched, owner->backend())) {",
-        "            ggml_backend_synchronize(owner->backend());",
+        "    ggml_backend_t primary_be = (owner && owner->backend()) ? owner->backend() : g_qwen_registered_vk_backend.load(std::memory_order_acquire);",
+        "    if (!primary_be) {",
+        "        ggml_backend_t disc_be = nullptr;",
+        "        if (qwen_sched_find_vk_ctx(sched, &disc_be) && disc_be) {",
+        "            qwen_register_vk_backend_for_uma_read(disc_be);",
+        "            primary_be = disc_be;",
+        "        }",
+        "    }",
+        "    if (primary_be) {",
+        "        if (!qwen_sched_uses_backend(sched, primary_be)) {",
+        "            ggml_backend_synchronize(primary_be);",
         "            ggml_backend_t aux_vk_backend = nullptr;",
         "            if (auto * aux_vk_ctx = qwen_sched_find_vk_ctx(sched, &aux_vk_backend)) {",
         "                qwen_note_vk_ctx(aux_vk_ctx);",
@@ -4629,9 +4669,14 @@ def transform_vk_buffers_uma_stream_read(vk_buffers_text: str) -> str:
         "            QwenVkPreserveDescGuard guard(false);",
         "            return __real_ggml_backend_sched_graph_compute_async(sched, graph);",
         "        }",
-        "        auto * vk_ctx = static_cast<ggml_backend_vk_context *>(owner->backend()->context);",
+        "        auto * vk_ctx = static_cast<ggml_backend_vk_context *>(primary_be->context);",
         "        if (vk_ctx) {",
-        "            ggml_backend_synchronize(owner->backend());",
+        "            ggml_backend_synchronize(primary_be);",
+        "            if (vk_ctx->descriptor_sets.size() < kQwenTotalPrewarmedDescSets) {",
+        "                vk_ctx->pipeline_descriptor_set_requirements = kQwenTotalPrewarmedDescSets;",
+        "                _Z38ggml_pipeline_allocate_descriptor_setsP23ggml_backend_vk_context(vk_ctx);",
+        "                g_qwen_vk_prewarmed_sets.store(vk_ctx->descriptor_sets.size(), std::memory_order_relaxed);",
+        "            }",
         "            const bool is_dec = qwen_app_route_is_decode();",
         "            const uint32_t base = is_dec ? 0u : kQwenPrefillDescBase;",
         "            vk_ctx->last_total_flops = 0;",
@@ -4643,9 +4688,9 @@ def transform_vk_buffers_uma_stream_read(vk_buffers_text: str) -> str:
         "                g_qwen_vk_decode_passes.fetch_add(1, std::memory_order_relaxed);",
         "            }",
         "            QwenVkPreserveDescGuard guard(true);",
-        "            if (is_dec) {",
+        "            if (is_dec && owner && owner->backend() == primary_be) {",
         "                enum ggml_status cont_status = GGML_STATUS_SUCCESS;",
-        "                if (qwen_try_run_continuous_decode_sched(sched, graph, owner->backend(), vk_ctx, &cont_status)) {",
+        "                if (qwen_try_run_continuous_decode_sched(sched, graph, primary_be, vk_ctx, &cont_status)) {",
         "                    return cont_status;",
         "                }",
         "            }",

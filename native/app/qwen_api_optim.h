@@ -60,6 +60,7 @@ extern "C" bool qwen_vk_mtp_shortlist_ready() noexcept __attribute__((weak));
 extern "C" void qwen_vk_set_ext_recurrent_ckpt_active(bool) noexcept __attribute__((weak));
 extern "C" void qwen_app_moe_begin_prefill_topic() noexcept __attribute__((weak));
 extern "C" std::uint32_t qwen_app_moe_handoff_prefill_topic() noexcept __attribute__((weak));
+extern "C" void qwen_context_set_full_logits_mode(llama_context *, bool) noexcept __attribute__((weak));
 #endif
 extern "C" void qwen_app_protection_commit();
 
@@ -642,6 +643,274 @@ public:
         return d_3;
     }
 };
+
+#if defined(GLIMMER15_NATIVE_TITLE)
+// Phase 3-B: Zero-VRAM Session-Wide Suffix Automaton / Jump-Chain Drafter + Pre-Seeded ATEM/Agent Boilerplate + Width-5
+class GlimmerSessionSuffixDrafter {
+    static constexpr std::size_t kCorpusCap = 65536u;
+    static constexpr llama_token kSepToken  = -1;
+
+    mutable std::mutex mtx_;
+    std::vector<llama_token> corpus_;
+    std::vector<std::int32_t> prev_;
+    std::vector<std::int32_t> head_;
+    std::vector<llama_token> last_turn_stream_;
+    std::vector<llama_token> cur_stream_;
+    std::size_t boilerplate_end_ = 0u;
+    bool boilerplate_seeded_ = false;
+    std::uint32_t consec_zero_ = 0u;
+    std::uint32_t cooldown_ = 0u;
+    std::atomic<std::uint64_t> corpus_size_atomic_{0u};
+
+    static inline std::size_t hash3(llama_token a, llama_token b, llama_token c) noexcept {
+        std::uint64_t h = 14695981039346656037ULL;
+        h = (h ^ (static_cast<std::uint64_t>(static_cast<std::uint32_t>(a)) + 1ULL)) * 1099511628211ULL;
+        h = (h ^ (static_cast<std::uint64_t>(static_cast<std::uint32_t>(b)) + 1ULL)) * 1099511628211ULL;
+        h = (h ^ (static_cast<std::uint64_t>(static_cast<std::uint32_t>(c)) + 1ULL)) * 1099511628211ULL;
+        h ^= (h >> 33);
+        h *= 0xff51afd7ed558ccdULL;
+        h ^= (h >> 33);
+        return static_cast<std::size_t>(h & 65535ULL);
+    }
+
+    void push_token_unlocked(llama_token t) {
+        const std::size_t pos = corpus_.size();
+        corpus_.push_back(t);
+        prev_.push_back(-1);
+        if (t >= 0 && pos >= 2u && corpus_[pos - 1u] >= 0 && corpus_[pos - 2u] >= 0) {
+            const std::size_t h = hash3(corpus_[pos - 2u], corpus_[pos - 1u], t);
+            prev_[pos] = head_[h];
+            head_[h] = static_cast<std::int32_t>(pos);
+        }
+        corpus_size_atomic_.store(corpus_.size(), std::memory_order_relaxed);
+    }
+
+    void compact_if_needed_unlocked(std::size_t incoming) {
+        if (corpus_.size() + incoming + 32u <= kCorpusCap) return;
+        const std::size_t session_len = (corpus_.size() > boilerplate_end_) ? (corpus_.size() - boilerplate_end_) : 0u;
+        const std::size_t keep_tail = std::min<std::size_t>(session_len, 32768u);
+        std::vector<llama_token> kept;
+        kept.reserve(kCorpusCap);
+        kept.insert(kept.end(), corpus_.begin(), corpus_.begin() + static_cast<std::ptrdiff_t>(boilerplate_end_));
+        if (keep_tail > 0u) {
+            kept.push_back(kSepToken);
+            kept.insert(
+                kept.end(),
+                corpus_.end() - static_cast<std::ptrdiff_t>(keep_tail),
+                corpus_.end());
+        }
+        corpus_.clear();
+        prev_.clear();
+        head_.assign(65536u, -1);
+        for (llama_token t : kept) {
+            push_token_unlocked(t);
+        }
+    }
+
+    void ensure_boilerplate_unlocked(const llama_vocab * vocab) {
+        if (boilerplate_seeded_ || !vocab) return;
+        head_.assign(65536u, -1);
+        corpus_.reserve(kCorpusCap);
+        prev_.reserve(kCorpusCap);
+        static const char * const kSnippets[] = {
+            "<|eom|><|start|>assistant to=user<|message|>",
+            "<|eom|><|start|>assistant to=final<|message|>",
+            "<|message|><atem:function_calls>\n<atem:invoke name=\"",
+            "<|eom|><|start|>assistant to=functions<|message|><atem:function_calls>\n<atem:invoke name=\"",
+            "\">\n<atem:parameter name=\"",
+            "</atem:parameter>\n<atem:parameter name=\"",
+            "</atem:parameter>\n</atem:invoke>\n</atem:function_calls>",
+            "</atem:parameter>\n</atem:invoke>\n<atem:invoke name=\"",
+            "<|start|>assistant to=self<|message|>",
+            "<|start|>assistant to=self<|channel|>thought\n",
+            "{\n  \"",
+            "\",\n  \"",
+            "\": true,\n  \"",
+            "\": false,\n  \"",
+            "\n```python\n",
+            "\n```cpp\n",
+            "\n```json\n",
+            "\n```\n",
+        };
+        llama_token tmp[128];
+        for (const char * s : kSnippets) {
+            const int n = llama_tokenize(vocab, s, static_cast<int32_t>(std::strlen(s)), tmp, 128, false, true);
+            if (n >= 3) {
+                for (int i = 0; i < n; ++i) {
+                    push_token_unlocked(tmp[i]);
+                }
+                push_token_unlocked(kSepToken);
+            }
+        }
+        boilerplate_end_ = corpus_.size();
+        boilerplate_seeded_ = true;
+    }
+
+public:
+    void begin_request(const llama_vocab * vocab, const llama_token * prompt, std::size_t len, std::size_t reserve_extra = 256u) {
+        consec_zero_ = 0u;
+        cooldown_ = 0u;
+        cur_stream_.clear();
+        if (prompt && len > 0u) {
+            cur_stream_.reserve(len + reserve_extra);
+            cur_stream_.assign(prompt, prompt + len);
+        }
+        std::lock_guard<std::mutex> lk(mtx_);
+        ensure_boilerplate_unlocked(vocab);
+        if (!prompt || len == 0u) return;
+        std::size_t lcp = 0u;
+        const std::size_t max_lcp = std::min<std::size_t>(len, last_turn_stream_.size());
+        while (lcp < max_lcp && prompt[lcp] == last_turn_stream_[lcp]) {
+            ++lcp;
+        }
+        const std::size_t delta_start = (lcp >= 8u) ? (lcp - 4u) : 0u;
+        compact_if_needed_unlocked((len - delta_start) + reserve_extra + 4u);
+        if (delta_start == 0u && !corpus_.empty() && corpus_.back() != kSepToken) {
+            push_token_unlocked(kSepToken);
+        }
+        for (std::size_t i = delta_start; i < len; ++i) {
+            push_token_unlocked(prompt[i]);
+        }
+        last_turn_stream_.assign(prompt, prompt + len);
+    }
+
+    void on_emitted(llama_token tok) {
+        cur_stream_.push_back(tok);
+        std::lock_guard<std::mutex> lk(mtx_);
+        if (head_.size() != 65536u) return;
+        compact_if_needed_unlocked(2u);
+        push_token_unlocked(tok);
+        last_turn_stream_.push_back(tok);
+    }
+
+    void on_verify_result(std::uint32_t drafted, std::uint32_t accepted) noexcept {
+        if (drafted == 0u) return;
+        if (accepted == 0u) {
+            ++consec_zero_;
+            if (consec_zero_ >= 3u) {
+                cooldown_ = 8u;
+            }
+        } else {
+            consec_zero_ = 0u;
+            cooldown_ = 0u;
+        }
+    }
+
+    std::uint64_t corpus_size() const noexcept {
+        return corpus_size_atomic_.load(std::memory_order_relaxed);
+    }
+
+    std::uint32_t draft_standalone(std::uint32_t max_draft, llama_token * out_draft) noexcept {
+        if (max_draft == 0u || !out_draft || cur_stream_.size() < 3u) return 0u;
+        const bool in_cooldown = (cooldown_ > 0u);
+        if (cooldown_ > 0u) --cooldown_;
+
+        std::lock_guard<std::mutex> lk(mtx_);
+        if (head_.size() != 65536u || corpus_.size() < 4u) return 0u;
+
+        const std::size_t csz = cur_stream_.size();
+        const std::size_t keep = std::min<std::size_t>(32u, csz);
+        llama_token vtail[40]{};
+        std::memcpy(vtail, cur_stream_.data() + (csz - keep), keep * sizeof(llama_token));
+        std::size_t vtlen = keep;
+
+        const std::uint32_t cap = std::min<std::uint32_t>(max_draft, 4u);
+        std::uint32_t drafted = 0u;
+        const std::int32_t corpus_limit = static_cast<std::int32_t>(corpus_.size()) - 1;
+
+        for (int seg = 0; seg < 2 && drafted < cap; ++seg) {
+            if (vtlen < 3u) break;
+            const std::size_t h = hash3(vtail[vtlen - 3u], vtail[vtlen - 2u], vtail[vtlen - 1u]);
+            std::int32_t pos = head_[h];
+            std::int32_t best_pos = -1;
+            std::uint32_t best_len = 0u;
+            bool best_is_bp = false;
+            bool best_recent = false;
+            std::uint32_t agree = 0u;
+            std::uint32_t disagree = 0u;
+            std::uint32_t hops = 0u;
+
+            while (pos >= 2 && hops < 32u) {
+                const std::int32_t next_pos = prev_[static_cast<std::size_t>(pos)];
+                if (pos < corpus_limit &&
+                    corpus_[static_cast<std::size_t>(pos + 1)] >= 0 &&
+                    corpus_[static_cast<std::size_t>(pos)]     == vtail[vtlen - 1u] &&
+                    corpus_[static_cast<std::size_t>(pos - 1)] == vtail[vtlen - 2u] &&
+                    corpus_[static_cast<std::size_t>(pos - 2)] == vtail[vtlen - 3u]) {
+                    ++hops;
+                    const std::uint32_t max_back = static_cast<std::uint32_t>(
+                        std::min<std::size_t>({32u, vtlen, static_cast<std::size_t>(pos + 1)}));
+                    std::uint32_t mlen = 3u;
+                    while (mlen < max_back &&
+                           corpus_[static_cast<std::size_t>(pos) - mlen] >= 0 &&
+                           corpus_[static_cast<std::size_t>(pos) - mlen] == vtail[vtlen - 1u - mlen]) {
+                        ++mlen;
+                    }
+                    const bool is_bp = (static_cast<std::size_t>(pos) < boilerplate_end_);
+                    const bool is_recent = (!is_bp && (corpus_.size() - static_cast<std::size_t>(pos) <= 4096u));
+                    if (best_pos < 0 ||
+                        (mlen > best_len && !(best_len >= 8u && best_recent && !is_recent))) {
+                        best_pos = pos;
+                        best_len = mlen;
+                        best_is_bp = is_bp;
+                        best_recent = is_recent;
+                        agree = 1u;
+                        disagree = 0u;
+                    } else if (mlen >= std::min<std::uint32_t>(best_len, 4u)) {
+                        if (corpus_[static_cast<std::size_t>(pos + 1)] ==
+                            corpus_[static_cast<std::size_t>(best_pos + 1)]) {
+                            ++agree;
+                        } else {
+                            ++disagree;
+                        }
+                    }
+                }
+                pos = next_pos;
+            }
+
+            if (best_pos < 0) break;
+            bool qualified = false;
+            if (seg == 0) {
+                if (best_is_bp && best_len >= 3u) {
+                    qualified = true;
+                } else if (!in_cooldown && best_len >= 4u && !(best_len == 4u && disagree > agree)) {
+                    qualified = true;
+                } else if (in_cooldown && best_len >= 6u) {
+                    qualified = true;
+                } else if (!in_cooldown && best_len == 3u && agree >= 3u && disagree == 0u) {
+                    qualified = true;
+                }
+            } else {
+                qualified = (best_len >= 4u && disagree == 0u);
+            }
+            if (!qualified) break;
+
+            const std::uint32_t seg_cap =
+                (best_len >= 6u || best_is_bp || (best_len >= 4u && agree >= 2u))
+                    ? cap
+                    : std::min<std::uint32_t>(cap, 3u);
+            std::size_t k = 0u;
+            while (drafted < seg_cap &&
+                   static_cast<std::size_t>(best_pos + 1) + k < corpus_.size()) {
+                const llama_token cand = corpus_[static_cast<std::size_t>(best_pos + 1) + k];
+                if (cand < 0) break;
+                out_draft[drafted++] = cand;
+                if (vtlen < 40u) {
+                    vtail[vtlen++] = cand;
+                }
+                ++k;
+            }
+            if (drafted >= seg_cap) break;
+        }
+        return drafted;
+    }
+};
+
+inline GlimmerSessionSuffixDrafter & glimmer15_session_drafter() {
+    static GlimmerSessionSuffixDrafter s_inst;
+    return s_inst;
+}
+#endif
 
 struct ScopedExtRecurrentCkptGuard {
     bool active_ = false;
@@ -3083,10 +3352,85 @@ struct PrefixCacheHelper {
         }
 
 #if defined(GLIMMER15_NATIVE_TITLE)
-        if (!gram_guard.chain && engine.batch_) {
+#if defined(__ELF__)
+        if (qwen_context_set_full_logits_mode) {
+            qwen_context_set_full_logits_mode(engine.context_, gram_guard.chain != nullptr);
+        }
+#endif
+        if (engine.batch_) {
             try {
-                qwen_api_opt::NgramModDrafter pld;
-                pld.seed(engine.prompt_.data(), engine.prompt_.size(), max_out + 8u);
+                std::vector<llama_token_data> gram_candidates;
+                if (gram_guard.chain) {
+                    gram_candidates.resize(static_cast<std::size_t>(n_vocab));
+                }
+                constexpr llama_token kGlimmerEomTokenId = 200007;
+
+                auto sample_and_accept_exact = [&](const float * lg) -> llama_token {
+                    if (!gram_guard.chain) {
+                        return qwen_api_opt::MtpSpeculativeDecoder::greedy_argmax(lg, n_vocab);
+                    }
+                    llama_token tok_id = LLAMA_TOKEN_NULL;
+                    constexpr std::size_t kShortlistK = 64u;
+                    if (static_cast<std::size_t>(n_vocab) > kShortlistK) {
+                        llama_token_data topk[kShortlistK];
+                        std::size_t min_pos = 0u;
+                        float min_val = lg[0];
+                        for (std::size_t j = 0u; j < kShortlistK; ++j) {
+                            const float v = lg[j];
+                            topk[j] = llama_token_data{ static_cast<llama_token>(j), v, 0.0f };
+                            if (v < min_val) {
+                                min_val = v;
+                                min_pos = j;
+                            }
+                        }
+                        for (int vi = static_cast<int>(kShortlistK); vi < n_vocab; ++vi) {
+                            const float v = lg[vi];
+                            if (v > min_val) {
+                                topk[min_pos] = llama_token_data{ static_cast<llama_token>(vi), v, 0.0f };
+                                min_val = topk[0].logit;
+                                min_pos = 0u;
+                                for (std::size_t j = 1u; j < kShortlistK; ++j) {
+                                    if (topk[j].logit < min_val) {
+                                        min_val = topk[j].logit;
+                                        min_pos = j;
+                                    }
+                                }
+                            }
+                        }
+                        std::sort(topk, topk + kShortlistK, [](const llama_token_data & a, const llama_token_data & b) {
+                            return a.id < b.id;
+                        });
+                        llama_token_data_array top_p = { topk, kShortlistK, -1, false };
+                        llama_sampler_apply(gram_guard.chain, &top_p);
+                        if (top_p.selected >= 0 && static_cast<std::size_t>(top_p.selected) < kShortlistK &&
+                            std::isfinite(top_p.data[top_p.selected].logit)) {
+                            tok_id = top_p.data[top_p.selected].id;
+                        }
+                    }
+                    if (tok_id == LLAMA_TOKEN_NULL) {
+                        for (int vi = 0; vi < n_vocab; ++vi) {
+                            gram_candidates[static_cast<std::size_t>(vi)] = llama_token_data{
+                                static_cast<llama_token>(vi), lg[vi], 0.0f
+                            };
+                        }
+                        llama_token_data_array cur_p = {
+                            gram_candidates.data(),
+                            gram_candidates.size(),
+                            -1,
+                            false,
+                        };
+                        llama_sampler_apply(gram_guard.chain, &cur_p);
+                        if (cur_p.selected < 0 || static_cast<std::size_t>(cur_p.selected) >= cur_p.size) {
+                            throw std::runtime_error("GBNF grammar sampler selected out-of-range token");
+                        }
+                        tok_id = cur_p.data[cur_p.selected].id;
+                    }
+                    llama_sampler_accept(gram_guard.chain, tok_id);
+                    return tok_id;
+                };
+
+                auto & pld = qwen_api_opt::glimmer15_session_drafter();
+                pld.begin_request(engine.vocabulary_, engine.prompt_.data(), engine.prompt_.size(), max_out + 8u);
                 std::uint32_t generated = 0u;
                 auto emit_checked = [&](llama_token tid) -> bool {
                     if (llama_vocab_is_eog(engine.vocabulary_, tid)) {
@@ -3104,7 +3448,7 @@ struct PrefixCacheHelper {
                     return generated < max_out;
                 };
 
-                llama_token pending_tok = qwen_api_opt::MtpSpeculativeDecoder::greedy_argmax(cur_logits, n_vocab);
+                llama_token pending_tok = sample_and_accept_exact(cur_logits);
                 engine.restored_logits_active_ = false;
                 engine.pending_ = LLAMA_TOKEN_NULL;
                 llama_pos cur_pos = engine.position_;
@@ -3116,13 +3460,16 @@ struct PrefixCacheHelper {
                     const std::uint32_t rem_out = max_out - generated;
                     const std::uint32_t rem_ctx = static_cast<std::uint32_t>(n_ctx_live - std::uint32_t(cur_pos));
                     const std::uint32_t max_draft = (rem_out > 1u && rem_ctx > 1u)
-                        ? std::min<std::uint32_t>({3u, rem_out - 1u, rem_ctx - 1u})
+                        ? std::min<std::uint32_t>({4u, rem_out - 1u, rem_ctx - 1u})
                         : 0u;
-                    llama_token drafts[3]{};
-                    std::uint32_t raw_m = pld.draft_standalone(max_draft, drafts);
+                    llama_token drafts[4]{};
+                    std::uint32_t raw_m = (gram_guard.chain && pending_tok == kGlimmerEomTokenId)
+                        ? 0u
+                        : pld.draft_standalone(max_draft, drafts);
                     std::uint32_t m = 0u;
                     while (m < raw_m && drafts[m] >= 0 && drafts[m] < n_vocab &&
-                           !llama_vocab_is_eog(engine.vocabulary_, drafts[m])) {
+                           !llama_vocab_is_eog(engine.vocabulary_, drafts[m]) &&
+                           (!gram_guard.chain || drafts[m] != kGlimmerEomTokenId)) {
                         ++m;
                     }
                     if (m == 0u) {
@@ -3133,25 +3480,25 @@ struct PrefixCacheHelper {
                         qwen_app_protection_commit();
                         const float * lg = llama_get_logits_ith(engine.context_, 0);
                         if (!lg) throw std::runtime_error("Missing target decode logits");
-                        pending_tok = qwen_api_opt::MtpSpeculativeDecoder::greedy_argmax(lg, n_vocab);
+                        pending_tok = sample_and_accept_exact(lg);
                         if (!emit_checked(pending_tok)) break;
                         continue;
                     }
 
                     reset_flops_cap();
                     llama_batch_ext_clear(engine.batch_);
-                    llama_token verify_toks[4]{ pending_tok, drafts[0], drafts[1], drafts[2] };
+                    llama_token verify_toks[5]{ pending_tok, drafts[0], drafts[1], drafts[2], drafts[3] };
                     for (std::uint32_t j = 0u; j <= m; ++j) {
                         const int32_t bidx = llama_batch_ext_add_token(engine.batch_, 0, verify_toks[j]);
                         const llama_pos bpos = cur_pos + static_cast<llama_pos>(j);
                         if (bidx < 0 ||
                             !llama_batch_ext_set_pos(engine.batch_, bidx, &bpos) ||
                             !llama_batch_ext_set_output_logits(engine.batch_, bidx, true)) {
-                            throw std::runtime_error("Failed to build Width-4 PLD verification batch");
+                            throw std::runtime_error("Failed to build Width-5 PLD verification batch");
                         }
                     }
                     if (llama_process(engine.context_, LLAMA_PROCESS_TYPE_DECODE, engine.batch_) != 0) {
-                        throw std::runtime_error("Width-4 PLD verification decode failed");
+                        throw std::runtime_error("Width-5 PLD verification decode failed");
                     }
                     llama_synchronize(engine.context_);
                     qwen_app_protection_commit();
@@ -3162,7 +3509,7 @@ struct PrefixCacheHelper {
                     for (std::uint32_t k = 0u; k <= m; ++k) {
                         const float * lg_k = llama_get_logits_ith(engine.context_, static_cast<int32_t>(k));
                         if (!lg_k) throw std::runtime_error("Missing PLD verification logits");
-                        const llama_token tgt_k = qwen_api_opt::MtpSpeculativeDecoder::greedy_argmax(lg_k, n_vocab);
+                        const llama_token tgt_k = sample_and_accept_exact(lg_k);
                         if (k < m && pld_stats) {
                             ++pld_stats->drafts;
                             ++pld_stats->ngram_drafts;
@@ -3200,6 +3547,7 @@ struct PrefixCacheHelper {
                             break;
                         }
                     }
+                    pld.on_verify_result(m, n_acc);
                     if (pld_stats) {
                         if (n_acc >= 2u) ++pld_stats->multi_accept_steps;
                         if (n_acc >= 3u) ++pld_stats->width4_accept_steps;

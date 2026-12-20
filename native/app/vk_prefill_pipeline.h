@@ -23,7 +23,9 @@ inline void try_bind_vk_serialize_flag(const void * vulkan_backend) noexcept {
     constexpr std::size_t kVkDeviceSuballocBlockOffset = 0x390;
     constexpr std::size_t kVkDeviceMaxNodesOffset = 0x3f4;
     constexpr std::size_t kVkDeviceSerializeOffset = 0x448;
-    constexpr std::uint64_t kExpectedSuballocBytes = 2147483648ULL;
+    constexpr std::uint64_t kMinSuballocBytes = 512ULL << 20;
+    constexpr std::uint64_t kMaxSuballocBytes = 4096ULL << 20;
+    constexpr std::uint64_t kSuballocAlignMask = (1ULL << 20) - 1ULL;
 
     std::uint8_t * ctx = nullptr;
     std::memcpy(&ctx, reinterpret_cast<const std::uint8_t *>(vulkan_backend) + kVkBackendContextOffset, sizeof(ctx));
@@ -41,7 +43,8 @@ inline void try_bind_vk_serialize_flag(const void * vulkan_backend) noexcept {
     std::memcpy(&suballoc, vk_dev + kVkDeviceSuballocBlockOffset, sizeof(suballoc));
     std::memcpy(&max_nodes, vk_dev + kVkDeviceMaxNodesOffset, sizeof(max_nodes));
     std::memcpy(&ser_val, vk_dev + kVkDeviceSerializeOffset, sizeof(ser_val));
-    if (suballoc == kExpectedSuballocBytes && max_nodes == 1u && ser_val == 1u) {
+    if (suballoc >= kMinSuballocBytes && suballoc <= kMaxSuballocBytes &&
+        (suballoc & kSuballocAlignMask) == 0ULL && max_nodes == 1u && ser_val == 1u) {
         g_vk_serialize_submissions_ptr.store(vk_dev + kVkDeviceSerializeOffset, std::memory_order_release);
     }
 }

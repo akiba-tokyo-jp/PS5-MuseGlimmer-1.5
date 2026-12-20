@@ -33,36 +33,35 @@ Unlike sparse MoE titles that stream cold routed experts from NVMe during token 
 
 ### Key PS5 `gfx1013` & Autonomous-Agent Engineering Features
 
-1. **10 New/Specialized RDNA 2 `gfx1013` Wave64 Compute Shaders (`38` Custom Shaders Total, All Custom Decode Kernels `< 32 KiB` SQC I-Cache)**:
-   * **`ps5_rms_norm.comp` (`rms_norm_eq6656`)**: `13 x 512` VGPR-cached two-pass Wave64 subgroup reduction for `hidden_size = 6656` (`27,540 B` / `31,120 B` SPIR-V), eliminating second-pass GDDR6 re-reads across all `209` RMSNorms per token.
-   * **`ps5_iq4_xs_vec.comp`**: 0-LDS, 0-barrier SGPR bitfield `kvalues_iq4nl` LUT + hoisted multi-column `B` vector loads (`10,872 B` / `11,832 B` SPIR-V).
-   * **`ps5_iq2_s_vec.comp`**: Lossless 2-bit ternary-packed `uint ps5_iq2s_packed32[512]` LUT decoding `{0x08, 0x19, 0x2b}` via `8 + 17*t + (t >> 1)` (`23,820 B` / `24,764 B` SPIR-V, cutting upstream's `44.1 KiB` `uvec2[1024]` table overflow below the `32 KiB` RDNA 2 SQC I-cache ceiling).
-   * **`ps5_iq3_xxs_vec.comp` & `ps5_iq2_xs_vec.comp`**: Hoisted multi-column `B` loads across `NUM_ROWS = 2` for single-token decode and Width-4 PLD batch verification (`15,980 B`–`24,908 B` SPIR-V).
+1. **14 Custom 4-Wave64 Multi-Matrix Fused Decode Shaders + 38 RDNA 2 `gfx1013` Wave64 Compute Shaders (All `< 32 KiB` SQC I-Cache)**:
+   * **`ps5_glim_qkvg.comp` (`IQ3_XXS` & `IQ4_XS`, `_c1` / `_c5`)**: 4-Wave64 (`256`-thread, `16`-row/WG) fused `attn_q + attn_k + attn_v + wqkv_gate` projection (`8,704` rows = `544` exact workgroups; `18.7–26.4 KiB` SPIR-V) writing 4 contiguous slabs for downstream `RMS_NORM_MUL_ROPE` and `SIGMOID_MUL` fusions.
+   * **`ps5_glim_ffn_gu.comp` (`IQ2_XS` & `IQ2_S`, `_c1` / `_c5`)**: 4-Wave64 fused `ffn_gate + ffn_up + SwiGLU` kernel (`19,968` rows = `1,248` exact workgroups; `20.4–30.5 KiB` SPIR-V) with 8-row VMEM preload unrolling, 1 shared LDS 2-bit ternary LUT init across 4 Wave64 subgroups, `0%` superblock lane tail waste, and in-register `silu(gate) * up` (freeing `+78.7 MiB` Direct RAM).
+   * **`ps5_glim_mmv.comp` (`IQ2_XS`, `IQ3_XXS`, `IQ4_XS`, `_c1` / `_c5`) & `ps5_rms_norm.comp` (`rms_norm_eq6656`)**: 4-Wave64 VMEM-preloaded `wo` / `ffn_down` / `output.weight` projection (`10.3–20.7 KiB` SPIR-V) plus `13 x 512` VGPR-cached single-read `rms_norm_eq6656`, paired with `16,384` persistent `VkDescriptorSet`s, dual-flight `N = 256` GEMM prefill (`32`-token `flash_attn` sub-chunking), monotonic softcap elision, and GPU Top-2 `qwen_argmax_m` (`4 KiB/tok` zero-submit `VMOVNTDQA` UMA readback).
 2. **3:1 ISWA (`39` SWA `W = 2048` + `13` Global NoPE) `Q8_0` Flash-Attention KV Cache (`272.80 MiB` at `32K`, `493.80 MiB` at `64K`)**:
    * `16:1` GQA (`2` KV heads x `128` dim = `544 B/tok/layer` in `Q8_0` with `LLAMA_ATTN_ROT_DISABLE=1`) caps all `39` sliding-window layers at `2,560` ring slots (`51.80 MiB` fixed), requiring only **`272.80 MiB` total KV Direct RAM at `32,768` context** (`493.80 MiB` at `65,536` context) while preserving **`>= 1,024 MiB` Direct RAM** and **`>= 264 MiB` Flexible RAM** OS reserve floors.
-3. **Native ATEM (`<atem:function_calls>`) + Deterministic GBNF Grammar-Constrained Tool-Calling & `<|eot|>` Multi-Turn Prefix Reuse**:
-   * Exact C++ implementation ([`glimmer15_atem_protocol.h`](native/glimmer15/glimmer15_atem_protocol.h)) of `models/templates/muse-glimmer.jinja` and `common/parsers/muse-glimmer.cpp`: renders OpenAI `tools` into ATEM schemas, separates `<|start|>assistant to=self<|message|>` reasoning into `reasoning_content`, parses `<atem:function_calls><atem:invoke ...>` into OpenAI `tool_calls` (both non-streaming JSON and SSE streaming deltas), enforces schema-valid tool invocations via `llama_sampler_init_grammar`, crops final-layer (`il == 51`) prefill `wqkv_gate`/`wo`/`ffn`/`output` to `inp_out_ids`, persists KV prefix checkpoints to NVMe `O_DIRECT` (`"MGPXSSD1"`), and accelerates repetitive code/JSON spans via 0-VRAM 2-Way `131K` `8/12/16-gram` Width-4 PLD batch verification.
+3. **Native ATEM (`<atem:function_calls>`) + Deterministic GBNF Tool-Calling & 0-VRAM Width-5 Session Suffix Automaton (`GlimmerSessionSuffixDrafter`)**:
+   * Exact C++ implementation ([`glimmer15_atem_protocol.h`](native/glimmer15/glimmer15_atem_protocol.h)) of `models/templates/muse-glimmer.jinja` and `common/parsers/muse-glimmer.cpp`: renders OpenAI `tools` into ATEM schemas, separates `<|start|>assistant to=self<|message|>` reasoning into `reasoning_content`, parses `<atem:function_calls><atem:invoke ...>` into OpenAI `tool_calls` (JSON & SSE), enforces schema-valid tool invocations via `llama_sampler_init_grammar`, persists KV prefix checkpoints to NVMe `O_DIRECT` (`"MGPXSSD1"`), and accelerates both greedy and GBNF tool-calling decode via a cross-turn `64K`-token jump-indexed **Session Suffix Automaton + ATEM/code boilerplate dictionary with Width-5 parallel verification** (`< 1 MiB` Flexible RAM, `0 B` Direct RAM).
 
 ### Measured PlayStation 5 Hardware Throughput (`Title PPSA99195`, `:8088`, `65,536` (`64K`) Context)
 
-* **Live PS5 Console Qualification Receipt**: [`docs/qualification-profile-b-resident.json`](docs/qualification-profile-b-resident.json) (`eboot-glimmer15_iq_hybrid_q8kv_swa2048_ub512_wave64.bin`, `18,326,810 B`, `sha256: a6046078d5a1559e3b9d8d32d99b2eca25de63aa0705506de6d335dbad80335c`, `673` lossless RADV driver tables `f5f3af5d64acb451f3eafafa42ae934eb93975bb4d7e75fb33bac4c2c6c83f01`, registered as an independent PS5 Home Screen application **`PS5 Muse Glimmer 1.5 (30B)`** alongside `PPSA99194` without overlap, and verified end-to-end as a local **OpenCode** coding agent backend).
+* **Live PS5 Console Qualification Receipt**: [`docs/qualification-profile-b-resident.json`](docs/qualification-profile-b-resident.json) (`eboot-glimmer15_iq_hybrid_q8kv_swa2048_ub512_wave64.bin`, `18,644,282 B`, `sha256: a0ce2540135c0c18219f7e83f398a4385f3f01b8db659955e770e541bc0bb370`, `673` lossless RADV driver tables `f5f3af5d64acb451f3eafafa42ae934eb93975bb4d7e75fb33bac4c2c6c83f01`, registered as an independent PS5 Home Screen application **`PS5 Muse Glimmer 1.5 (30B)`** alongside `PPSA99194` without overlap, and verified end-to-end as a local **OpenCode** coding agent backend).
 * **Startup & Live PS5 Memory Headroom (`n_ctx = 65,536`, `n_ubatch = 256`, `kv_type = q8_0`, `0 B/token` runtime SSD trunk streaming)**:
-  * **Vulkan/RADV init**: `85.45 ms` | **5-Bank GDDR6 model upload (`7.9537 GiB`)**: `10,312.94 ms` (`10.31 s`) | **64K ISWA `Q8_0` context init**: `1,269.62 ms`
-  * **Effective Direct RAM Headroom**: **`1,165.94 MiB` at boot (`1,041.44 MiB` including reclaimable `34.0 MiB` prefix slots during active serving; `1,804.94 MiB` at `32K`)** — satisfies the `>= 1,024 MiB` OS safety floor
-  * **Free Flexible RAM**: **`395.00 – 423.00 MiB`** — well above the `264 MiB` OS safety floor
-  * **`token_embd.weight` `Q8_0` `ImmutableRowCache` (`7,072 B/row`)**: **`91.51% – 96.69%` hit rate**
+  * **Vulkan/RADV init**: `84.34 ms` | **5-Bank GDDR6 model upload (`7.9537 GiB`)**: `10,264.09 ms` (`10.26 s`) | **64K ISWA `Q8_0` context init**: `1,277.43 ms`
+  * **Effective Direct RAM Headroom**: **`1,120.12 MiB` during active `64K` serving (`1,104.12 MiB` free + `16.0 MiB` reclaimable prefix slot; `1,804.94 MiB` at `32K`)** — exceeds the `>= 1,024 MiB` OS safety floor by `+96.12 MiB`
+  * **Free Flexible RAM**: **`395.00 MiB`** — well above the `264 MiB` OS safety floor
+  * **`token_embd.weight` `Q8_0` `ImmutableRowCache` (`7,072 B/row`)**: **`93.77%` hit rate** (`20,795 / 22,177` rows)
 
 | Live PS5 Benchmark (`temperature = 0.0`, `n_ctx = 65,536` (`64K`)) | Measured Throughput | Details (`docs/qualification-profile-b-resident.json`) |
 | --- | :---: | --- |
-| **Cold Prompt Prefill (`1,388` / `4,998` / `10,183` tokens, `n_ubatch = 256`)** | **`121.78` / `121.54` / `116.62 tok/s`** | `100%` needle-in-a-haystack accuracy up to `10,183` tokens (`1323`, `2309`, `3737`) |
-| **`"MGPXSSD1"` NVMe SSD & Direct-RAM Prefix Cache Reuse** | **`53.26 ms` restore** (`576` tok reused) | `3.39x` faster multi-turn tool synthesis prefill (`458.31 ms` cross-boot SSD TTFT) |
-| **Japanese SSE Streaming Sustained Decode (`320` tokens)** | **`23.60 tok/s`** | Turn 2 multi-turn Direct-RAM prefix reuse (`256` tok): **`21.53 tok/s`** |
-| **English Distinct Technical Analysis Decode (`640` tokens)** | **`20.73 – 22.97 tok/s`** | `20.73 tok/s` (`640` tok with `to=self` plan) / `22.97 tok/s` (`256` tok direct decode) |
-| **Native ATEM `to=self` Deep Reasoning Decode (`896` tokens)** | **`21.80 tok/s`** | Dedicated `reasoning_content` channel separation (`enable_thinking: true`) |
-| **Structured JSON / Code Editing (0-VRAM 2-Way `131K` Width-4 PLD)** | **`33.81 – 38.32 tok/s`** | **`97.07%` draft acceptance** (`232 / 239` accepted, `76` full Width-4 single-pass steps) |
-| **ATEM + GBNF Grammar-Constrained Agent Tool Loop (OpenCode & SSE)** | **`20.56` / `20.35 tok/s`** | Exact Top-64 greedy GBNF shortlist + `to=commentary` live progress + `tool_calls` |
+| **Cold Prompt Prefill (`1,388` / `4,998` / `10,183` tokens, `n_ubatch = 256`)** | **`150.56` / `152.45` / `145.22 tok/s`** | **`+23.6% – +25.4%`** faster prefill; `100%` needle accuracy up to `10,183` tokens (`1323`, `2309`, `3737`) |
+| **Multi-Turn Prefix Cache Reuse (`256`–`576` tokens reused)** | **`682.54 ms` TTFT (`52.19 ms` restore)** | **`4.23x` faster** multi-turn TTFT + `"MGPXSSD1"` `O_DIRECT` SSD persistence |
+| **Japanese SSE Streaming Decode (Turn 1 `320` tok / Turn 2 Multi-turn)** | **`21.47` / `22.39 tok/s`** | Clean ATEM SSE recipient stripping + cross-turn session suffix retention |
+| **English Distinct Technical Analysis Decode (`640` tokens)** | **`21.26 – 23.88 tok/s`** | `21.26 tok/s` (`640` tok sustained) / `23.88 – 26.89 tok/s` (post-prefill decode) |
+| **Native ATEM `to=self` Deep Reasoning Decode (`896` tokens)** | **`22.50 tok/s`** | Dedicated `reasoning_content` channel separation (`enable_thinking: true`) |
+| **Structured JSON / Code Editing (0-VRAM Width-5 Session Suffix Automaton)** | **`41.35 tok/s`** | **`+22.3%` speedup** (`97.67%` draft acceptance: `252 / 258` accepted across `62` Width-5 steps) |
+| **ATEM + GBNF Grammar-Constrained Agent Tool Loop (OpenCode & SSE)** | **`25.71` / `20.98 tok/s`** | **`+25.0%` faster** GBNF tool-calling via unified GBNF + Width-5 Session Suffix Automaton |
 
-### Offline Host Verification (7 Suites, Zero PS5 Traffic)
+### Offline Host Verification (8 Suites, Zero PS5 Traffic)
 
 ```bash
 python3 -B -m unittest -v \
@@ -72,7 +71,8 @@ python3 -B -m unittest -v \
   tests/test_glimmer15_phase1.py \
   tests/test_glimmer15_phase2_shaders.py \
   tests/test_glimmer15_phase3_atem_and_cache.py \
-  tests/test_glimmer15_phase4_self_and_server.py
+  tests/test_glimmer15_phase4_self_and_server.py \
+  tests/test_glimmer15_phase5_fusion_and_speculative.py
 ```
 
 ### Repository Map & License
@@ -111,27 +111,27 @@ Project-authored code is [MIT licensed](LICENSE); `meta-models/Muse-Glimmer-1.5-
   * 入力トークン埋め込みのみをSSD配置＋Flexible RAMキャッシュ（`28.2 MiB`, `4,096` 行）とすることで、GPU Direct RAMを `1.33 GiB` 節約し、32K〜64Kコンテキスト時もOS安全マージン（`Direct >= 1,024 MiB` / `Flexible >= 264 MiB`）を厳守します。
 * **3:1 ISWA `Q8_0` Flash-Attention KVキャッシュ（32K時 `272.80 MiB` ／ 64K時 `493.80 MiB`）**：
   * 39層のSWA層KVがリングバッファ（`2,560` スロット = `51.80 MiB` 固定）で頭打ちになるため、32Kコンテキストでも合計 `272.80 MiB` という極小メモリで動作します。
-* **PS5 `gfx1013` Wave64 専用シェーダ（計38本、全カスタムDecodeシェーダ `< 32 KiB` SQC I-cache収容）＆ ATEM / GBNF Tool-Calling サーバー**：
-  * `rms_norm_eq6656`（13×512 VGPRキャッシュ2パス縮約）、0-LDS SGPRビットフィールド `ps5_iq4_xs_vec.comp`、2-bit三値圧縮LUT `ps5_iq2_s_vec.comp`（`44.1 KiB → 23.8 KiB`）、Bベクトル事前ロード済み `ps5_iq3_xxs_vec.comp` / `ps5_iq2_xs_vec.comp` を実装。
-  * Muse Glimmer 1.5 標準の **ATEMプロトコル**（`to=self` 思考分離 `reasoning_content` ＋ `<atem:function_calls>` → OpenAI `tool_calls` 変換）および **GBNF文法制約サンプリング**、最終層Prefillロジットクロップ、`O_DIRECT` SSD Prefixキャッシュ（`"MGPXSSD1"`）、0-VRAM 2-Way `131K` `8/12/16-gram` Width-4 PLD一括検証を統合しています。
+* **PS5 `gfx1013` 4-Wave64 融合シェーダ（新規14変種＋既存38本、全カスタムDecodeシェーダ `< 32 KiB` SQC I-cache収容）＆ セッション横断 Width-5 Suffix Automaton**：
+  * **`ps5_glim_qkvg.comp`（4行列融合 `wq+wk+wv+wqkv_gate`）**、**`ps5_glim_ffn_gu.comp`（8行VMEM先読みアンロール＋`ffn_gate+ffn_up+SwiGLU` レジスタ内融合、中間バッファ削減で Direct RAM `+78.7 MiB` 解放）**、**`ps5_glim_mmv.comp`（4-Wave64 高占有率 `wo`/`ffn_down`/`output`）** を実装し、`16,384` 個の永続 `VkDescriptorSet` キャッシュ・`N = 256` 非同期2バッチPrefillパイプライン（`flash_attn` 32トークン分割で Direct RAM 膨張を防止）・単調 `tanh` ソフトキャップ省略・GPU Top-2 `qwen_argmax_m`（`4 KiB/tok` UMA `VMOVNTDQA` ゼロサブミット読出し）を有効化。
+  * Muse Glimmer 1.5 標準の **ATEMプロトコル** および **GBNF文法制約サンプリング** に加え、Flexible RAM `< 1 MiB`（Direct RAM `0 B`）でターンを跨いで文脈・ATEMタグ・コード構文を索引化する **セッション横断 Suffix Automaton（Width-5 5トークン並列検証、GBNF併用対応）** を統合しています。
 
 ### PS5 実機ベンチマーク実測結果（専用Title `PPSA99195`、`:8088`、`65,536`（`64K`）コンテキスト）
 
-* **PS5実機Qualificationレシート**：[`docs/qualification-profile-b-resident.json`](docs/qualification-profile-b-resident.json)（署名済みSELF `eboot.bin` `18,326,810 B`, `sha256: a6046078d5a1559e3b9d8d32d99b2eca25de63aa0705506de6d335dbad80335c`、673個のロスレスRADVドライバテーブル監査パス、全7系統・27項目のオフライン単体テストスイートパス、PC版 **OpenCode** からの `Thinking`・`commentary`・ローカルファイルツール実行連携検証済み）。
+* **PS5実機Qualificationレシート**：[`docs/qualification-profile-b-resident.json`](docs/qualification-profile-b-resident.json)（署名済みSELF `eboot.bin` `18,644,282 B`, `sha256: a0ce2540135c0c18219f7e83f398a4385f3f01b8db659955e770e541bc0bb370`、673個のロスレスRADVドライバテーブル監査パス、全8系統・31項目のオフライン単体テストスイートパス、PC版 **OpenCode** からの `Thinking`・`commentary`・ローカルファイルツール実行連携検証済み）。
 * **起動時間 ＆ PS5実機メモリヘッドルーム（30Bモデル常駐＋64K ISWA `Q8_0` KV稼働時）**：
-  * **Vulkan初期化**：`85.45 ms` ／ **5バンクGDDR6重み転送（`7.9537 GiB`）**：`10.31 秒`（`10,312.94 ms`） ／ **64Kコンテキスト初期化**：`1.27 秒`（`1,269.62 ms`）
-  * **Direct RAM 実効ヘッドルーム**：**起動時 `1,165.94 MiB`（推論・Prefixキャッシュ保持中も回収可能スロット込み `1,041.44 MiB` ＞ OS安全下限 `1,024 MiB`、32K時は `1,804.94 MiB`）**
-  * **Flexible RAM 空き容量**：**`395.00 〜 423.00 MiB`**（OS安全下限 `264 MiB` に対し `131 MiB` 以上の余裕）
-  * **`token_embd.weight` `Q8_0` `ImmutableRowCache`（`7,072 B/行`）**：**ヒット率 `91.51% 〜 96.69%`**
+  * **Vulkan初期化**：`84.34 ms` ／ **5バンクGDDR6重み転送（`7.9537 GiB`）**：`10.26 秒`（`10,264.09 ms`） ／ **64Kコンテキスト初期化**：`1.28 秒`（`1,277.43 ms`）
+  * **Direct RAM 実効ヘッドルーム**：**64K推論・Prefixキャッシュ保持中で `1,120.12 MiB`（空き `1,104.12 MiB` ＋ 回収可能Prefixスロット `16.0 MiB` ＞ OS安全下限 `1,024 MiB`、32K時は `1,804.94 MiB`）**
+  * **Flexible RAM 空き容量**：**`395.00 MiB`**（OS安全下限 `264 MiB` に対し `131 MiB` 以上の余裕）
+  * **`token_embd.weight` `Q8_0` `ImmutableRowCache`（`7,072 B/行`）**：**ヒット率 `93.77%`**
 
 | PS5実機ベンチマーク項目（`temperature = 0.0`, `n_ctx = 65,536` (`64K`)） | 実測スループット | 実測詳細（[`docs/qualification-profile-b-resident.json`](docs/qualification-profile-b-resident.json)） |
 | --- | :---: | --- |
-| **未キャッシュ長文Prefill（`1,388` / `4,998` / `10,183` tok, `n_ubatch = 256`）** | **`121.78` / `121.54` / `116.62 tok/s`** | `10,183` トークンまで最終チェックポイント数値抽出 3/3 全問正解 |
-| **`"MGPXSSD1"` SSD ＆ Direct-RAM Prefixキャッシュ再利用** | **`53.26 ms` で `576` tok 復元** | マルチターンエージェント2ターン目のPrefill時間を `3.39倍` 短縮（SSD復元 TTFT `0.46秒`） |
-| **日本語SSEストリーミング連続生成（`320` tok / マルチターンTurn 2）** | **`23.60 tok/s` ／ `21.53 tok/s`** | Turn 2でDirect-RAM Prefix `256` トークン再利用 |
-| **英語技術解説 連続生成（`640` tok / ダイレクト `256` tok）** | **`20.73 〜 22.97 tok/s`** | SSD重みストリーミング `0 B/token` による64K時でも劣化ゼロの連続デコード |
-| **ATEM `to=self` 推論モード（`enable_thinking: true`, `896` tok）** | **`21.80 tok/s`** | `reasoning_content` への思考ストリーム完全分離 |
-| **構造化JSON・コード編集（0-VRAM 2-Way `131K` Width-4 PLD有効時）** | **`33.81 〜 38.32 tok/s`** | **ドラフト採択率 `97.07%`**（`232 / 239` 採択、4トークン一括検証 `76` ステップ） |
-| **ATEM + GBNF 厳密文法制約エージェント Tool-Calling（OpenCode / SSE）** | **`20.56` ／ `20.35 tok/s`** | 厳密Top-64 GBNFショートリスト＋`to=commentary` 進捗通知＋`tool_calls` 発火 |
+| **未キャッシュ長文Prefill（`1,388` / `4,998` / `10,183` tok, `n_ubatch = 256`）** | **`150.56` / `152.45` / `145.22 tok/s`** | **ベースライン比 `+23.6% 〜 +25.4%` 高速化**、`10,183` tok まで数値抽出 3/3 全問正解 |
+| **マルチターン Prefixキャッシュ再利用（`256`〜`576` tok 再利用）** | **`TTFT 682.54 ms`（復元 `52.19 ms`）** | **マルチターン TTFT `4.23倍` 高速化** ＋ `"MGPXSSD1"` SSD永続化 |
+| **日本語SSEストリーミング連続生成（`320` tok / マルチターンTurn 2）** | **`21.47 tok/s` ／ `22.39 tok/s`** | Turn 2でDirect-RAM Prefix `256` トークン＋セッションSuffix再利用 |
+| **英語技術解説 連続生成（`640` tok / Prefill直後短文）** | **`21.26 〜 26.89 tok/s`** | SSD重みストリーミング `0 B/token` による64K時でも劣化ゼロの連続デコード |
+| **ATEM `to=self` 推論モード（`enable_thinking: true`, `896` tok）** | **`22.50 tok/s`** | `reasoning_content` への思考ストリーム完全分離 |
+| **構造化JSON・コード編集（0-VRAM Width-5 セッション Suffix Automaton）** | **`41.35 tok/s`** | **ベースライン比 `+22.3%` 高速化**（**採択率 `97.67%`**：`252 / 258` 採択、Width-5 `62` ステップ） |
+| **ATEM + GBNF 厳密文法制約エージェント Tool-Calling（OpenCode / SSE）** | **`25.71` ／ `20.98 tok/s`** | **Tool-Call生成 `+25.0%` 高速化**（GBNF＋Width-5 Suffix Automaton統合） |
 
 * **既存タイトルとの完全分離**：PS5ホーム画面上の独立ネイティブアプリ **`PS5 Muse Glimmer 1.5 (30B)`**（Title `PPSA99195`・ポート `8088`・`/data/ai/ps5-muse-glimmer-1.5`・`/app0/glimmer15-runtime`・マジック `"MGPXSSD1"` / `"MGEMQ801"`）として登録・稼働し、`PS5-Qwen4`（`PPSA99194`, `:8087`）および `PS5-Qwen-Flash-Next`（`PPSA99191`, `:8086`）と一切干渉せず共存します。

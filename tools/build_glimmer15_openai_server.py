@@ -183,15 +183,118 @@ def validate_glimmer15_repo_isolation_contracts() -> tuple[dict, dict, dict]:
 
 
 def _patch_muse_glimmer_final_layer_crop(muse_src_text: str) -> str:
-    """Apply final-layer (il == n_layer - 1) pre-wqkv_gate/wo inp_out_ids logit cropping."""
+    """Apply PS5 Muse Glimmer 1.5 graph optimizations:
+    1) Final-layer (il == n_layer - 1) pre-wqkv_gate/wo inp_out_ids logit cropping
+    2) Consecutive Q-norm+RoPE then K-norm+RoPE ordering so ggml-vulkan triggers RMS_NORM_MUL_ROPE fusion
+    3) Monotonic post-lm_head scale/tanh softcap elision + GPU Top-2 Argmax+Margin (qwen_argmax_m) reduction
+    """
     if "attn_inp = ggml_get_rows(ctx0, attn_inp, inp_out_ids);" in muse_src_text:
         return muse_src_text
-    old_early_gate = (
+    out = base._require_replace(
+        muse_src_text,
+        '#include "models.h"\n',
+        '#include "models.h"\n'
+        'extern "C" bool qwen_app_route_is_decode();\n'
+        'extern "C" bool glimmer15_decode_needs_full_logits() noexcept;\n',
+        "glimmer15_muse_extern_decls",
+    )
+    old_qk_norm_rope = (
+        "            Qcur = build_norm(Qcur, model.layers[il].attn_q_norm, NULL, LLM_NORM_RMS, il);\n"
+        "            Kcur = build_norm(Kcur, model.layers[il].attn_k_norm, NULL, LLM_NORM_RMS, il);\n"
+        '            cb(Qcur, "Qcur_normed", il);\n'
+        '            cb(Kcur, "Kcur_normed", il);\n\n'
+        "            if (use_rope) {\n"
+        "                Qcur = ggml_rope_ext(\n"
+        "                        ctx0, Qcur, inp_pos, nullptr,\n"
+        "                        n_rot, rope_type, n_ctx_orig, freq_base_l, freq_scale_l,\n"
+        "                        ext_factor, attn_factor, beta_fast, beta_slow);\n"
+        '                cb(Qcur, "Qcur_rope", il);\n\n'
+        "                Kcur = ggml_rope_ext(\n"
+        "                        ctx0, Kcur, inp_pos, nullptr,\n"
+        "                        n_rot, rope_type, n_ctx_orig, freq_base_l, freq_scale_l,\n"
+        "                        ext_factor, attn_factor, beta_fast, beta_slow);\n"
+        '                cb(Kcur, "Kcur_rope", il);\n'
+        "            }"
+    )
+    new_qk_norm_rope = (
+        "            Qcur = build_norm(Qcur, model.layers[il].attn_q_norm, NULL, LLM_NORM_RMS, il);\n"
+        '            cb(Qcur, "Qcur_normed", il);\n'
+        "            if (use_rope) {\n"
+        "                Qcur = ggml_rope_ext(\n"
+        "                        ctx0, Qcur, inp_pos, nullptr,\n"
+        "                        n_rot, rope_type, n_ctx_orig, freq_base_l, freq_scale_l,\n"
+        "                        ext_factor, attn_factor, beta_fast, beta_slow);\n"
+        '                cb(Qcur, "Qcur_rope", il);\n'
+        "            }\n\n"
+        "            Kcur = build_norm(Kcur, model.layers[il].attn_k_norm, NULL, LLM_NORM_RMS, il);\n"
+        '            cb(Kcur, "Kcur_normed", il);\n'
+        "            if (use_rope) {\n"
+        "                Kcur = ggml_rope_ext(\n"
+        "                        ctx0, Kcur, inp_pos, nullptr,\n"
+        "                        n_rot, rope_type, n_ctx_orig, freq_base_l, freq_scale_l,\n"
+        "                        ext_factor, attn_factor, beta_fast, beta_slow);\n"
+        '                cb(Kcur, "Kcur_rope", il);\n'
+        "            }"
+    )
+    out = base._require_replace(out, old_qk_norm_rope, new_qk_norm_rope, "glimmer15_fuse_qk_norm_rope_order")
+
+    old_qkv_and_gate = (
+        "            auto [Qcur, Kcur, Vcur] = build_qkv(model.layers[il], cur,\n"
+        "                    n_embd_head, n_head, n_head_kv, il);\n\n"
         "            // gate = wqkv_gate @ attn_inp (from pre-attn hidden state)\n"
         "            ggml_tensor * gate = build_lora_mm(model.layers[il].wqkv_gate, attn_inp);\n"
         '            cb(gate, "attn_gate_proj", il);\n\n'
     )
-    out = base._require_replace(muse_src_text, old_early_gate, "", "glimmer15_remove_uncropped_early_gate")
+    new_qkv_and_gate = (
+        "            ggml_tensor * Qcur = nullptr;\n"
+        "            ggml_tensor * Kcur = nullptr;\n"
+        "            ggml_tensor * Vcur = nullptr;\n"
+        "            ggml_tensor * gate = nullptr;\n"
+        "            const bool can_fuse_qkvg =\n"
+        "                loras->empty() &&\n"
+        "                (il < n_layer - 1 || !inp_out_ids || cur->ne[1] == n_outputs) &&\n"
+        "                cur->type == GGML_TYPE_F32 && ggml_is_contiguous(cur) &&\n"
+        "                cur->ne[0] == 6656 && cur->ne[1] >= 1 && cur->ne[1] <= 5 && cur->ne[2] == 1 && cur->ne[3] == 1 &&\n"
+        "                !model.layers[il].wqkv &&\n"
+        "                model.layers[il].wq && model.layers[il].wk && model.layers[il].wv && model.layers[il].wqkv_gate &&\n"
+        "                !model.layers[il].wq_b && !model.layers[il].wk_b && !model.layers[il].wv_b &&\n"
+        "                !model.layers[il].wq_s && !model.layers[il].wk_s && !model.layers[il].wv_s &&\n"
+        "                (model.layers[il].wq->type == GGML_TYPE_IQ3_XXS || model.layers[il].wq->type == GGML_TYPE_IQ4_XS) &&\n"
+        "                model.layers[il].wk->type == model.layers[il].wq->type &&\n"
+        "                model.layers[il].wv->type == model.layers[il].wq->type &&\n"
+        "                model.layers[il].wqkv_gate->type == model.layers[il].wq->type &&\n"
+        "                model.layers[il].wq->ne[0] == 6656 && model.layers[il].wq->ne[1] == 4096 &&\n"
+        "                model.layers[il].wk->ne[0] == 6656 && model.layers[il].wk->ne[1] == 256 &&\n"
+        "                model.layers[il].wv->ne[0] == 6656 && model.layers[il].wv->ne[1] == 256 &&\n"
+        "                model.layers[il].wqkv_gate->ne[0] == 6656 && model.layers[il].wqkv_gate->ne[1] == 4096;\n"
+        "            if (can_fuse_qkvg) {\n"
+        "                const int64_t n_tok_qkvg = cur->ne[1];\n"
+        "                ggml_tensor * qkvg = ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, 8704, n_tok_qkvg);\n"
+        "                qkvg->op = GGML_OP_UPSCALE;\n"
+        "                qkvg->op_params[0] = 0;\n"
+        "                qkvg->src[0] = cur;\n"
+        "                qkvg->src[1] = model.layers[il].wq;\n"
+        "                qkvg->src[2] = model.layers[il].wk;\n"
+        "                qkvg->src[3] = model.layers[il].wv;\n"
+        "                qkvg->src[4] = model.layers[il].wqkv_gate;\n"
+        '                ggml_format_name(qkvg, "qwen_glim_qkvg_%d", il);\n'
+        "                Qcur = ggml_view_3d(ctx0, qkvg, n_embd_head, n_head, n_tok_qkvg,\n"
+        "                        n_embd_head * sizeof(float), 4096 * sizeof(float), 0);\n"
+        "                Kcur = ggml_view_3d(ctx0, qkvg, n_embd_head, n_head_kv, n_tok_qkvg,\n"
+        "                        n_embd_head * sizeof(float), 256 * sizeof(float), 4096 * n_tok_qkvg * sizeof(float));\n"
+        "                Vcur = ggml_view_3d(ctx0, qkvg, n_embd_head, n_head_kv, n_tok_qkvg,\n"
+        "                        n_embd_head * sizeof(float), 256 * sizeof(float), 4352 * n_tok_qkvg * sizeof(float));\n"
+        "                gate = ggml_view_2d(ctx0, qkvg, 4096, n_tok_qkvg,\n"
+        "                        4096 * sizeof(float), 4608 * n_tok_qkvg * sizeof(float));\n"
+        "            } else {\n"
+        "                auto [q_sep, k_sep, v_sep] = build_qkv(model.layers[il], cur,\n"
+        "                        n_embd_head, n_head, n_head_kv, il);\n"
+        "                Qcur = q_sep;\n"
+        "                Kcur = k_sep;\n"
+        "                Vcur = v_sep;\n"
+        "            }\n\n"
+    )
+    out = base._require_replace(out, old_qkv_and_gate, new_qkv_and_gate, "glimmer15_fused_qkvg_dispatch")
 
     old_after_attn = (
         '            cb(cur, "attn_out", il);\n\n'
@@ -200,16 +303,65 @@ def _patch_muse_glimmer_final_layer_crop(muse_src_text: str) -> str:
     new_after_attn = (
         '            cb(cur, "attn_out", il);\n\n'
         "            if (il == n_layer - 1 && inp_out_ids) {\n"
-        "                cur      = ggml_get_rows(ctx0, cur,      inp_out_ids);\n"
-        "                attn_inp = ggml_get_rows(ctx0, attn_inp, inp_out_ids);\n"
-        "                inpSA    = ggml_get_rows(ctx0, inpSA,    inp_out_ids);\n"
+        "                cur   = ggml_get_rows(ctx0, cur,   inp_out_ids);\n"
+        "                inpSA = ggml_get_rows(ctx0, inpSA, inp_out_ids);\n"
+        "                if (gate) {\n"
+        "                    gate = ggml_get_rows(ctx0, gate, inp_out_ids);\n"
+        "                } else {\n"
+        "                    attn_inp = ggml_get_rows(ctx0, attn_inp, inp_out_ids);\n"
+        "                }\n"
         "            }\n\n"
-        "            // gate = wqkv_gate @ attn_inp (cropped to output rows on final layer)\n"
-        "            ggml_tensor * gate = build_lora_mm(model.layers[il].wqkv_gate, attn_inp);\n"
-        '            cb(gate, "attn_gate_proj", il);\n\n'
+        "            if (!gate) {\n"
+        "                gate = build_lora_mm(model.layers[il].wqkv_gate, attn_inp);\n"
+        '                cb(gate, "attn_gate_proj", il);\n'
+        "            }\n\n"
         "            gate = ggml_sigmoid(ctx0, gate);"
     )
     out = base._require_replace(out, old_after_attn, new_after_attn, "glimmer15_insert_cropped_gate")
+
+    old_ffn_block = (
+        "        // pre-FFN norm\n"
+        "        cur = build_norm(ffn_inp, model.layers[il].ffn_norm, NULL, LLM_NORM_RMS, il);\n"
+        '        cb(cur, "ffn_norm", il);\n\n'
+        "        // SwiGLU dense FFN\n"
+        "        cur = build_ffn(cur,\n"
+        "                model.layers[il].ffn_up,   NULL, NULL,\n"
+        "                model.layers[il].ffn_gate, NULL, NULL,\n"
+        "                model.layers[il].ffn_down, NULL, NULL,\n"
+        "                NULL,\n"
+        "                LLM_FFN_SILU, LLM_FFN_PAR, il);"
+    )
+    new_ffn_block = (
+        "        // pre-FFN norm\n"
+        "        cur = build_norm(ffn_inp, model.layers[il].ffn_norm, NULL, LLM_NORM_RMS, il);\n"
+        '        cb(cur, "ffn_norm", il);\n\n'
+        "        // SwiGLU dense FFN (PS5 4-Wave64 fused ffn_gate + ffn_up + SwiGLU for N=1..5)\n"
+        "        if (loras->empty() &&\n"
+        "            cur->type == GGML_TYPE_F32 && ggml_is_contiguous(cur) &&\n"
+        "            cur->ne[0] == 6656 && cur->ne[1] >= 1 && cur->ne[1] <= 5 && cur->ne[2] == 1 && cur->ne[3] == 1 &&\n"
+        "            model.layers[il].ffn_gate && model.layers[il].ffn_up && model.layers[il].ffn_down &&\n"
+        "            (model.layers[il].ffn_gate->type == GGML_TYPE_IQ2_XS || model.layers[il].ffn_gate->type == GGML_TYPE_IQ2_S) &&\n"
+        "            model.layers[il].ffn_up->type == model.layers[il].ffn_gate->type &&\n"
+        "            model.layers[il].ffn_gate->ne[0] == 6656 && model.layers[il].ffn_gate->ne[1] == 19968 &&\n"
+        "            model.layers[il].ffn_up->ne[0] == 6656 && model.layers[il].ffn_up->ne[1] == 19968) {\n"
+        "            ggml_tensor * gu = ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, 19968, cur->ne[1]);\n"
+        "            gu->op = GGML_OP_UPSCALE;\n"
+        "            gu->op_params[0] = 0;\n"
+        "            gu->src[0] = cur;\n"
+        "            gu->src[1] = model.layers[il].ffn_gate;\n"
+        "            gu->src[2] = model.layers[il].ffn_up;\n"
+        '            ggml_format_name(gu, "qwen_glim_fgu_%d", il);\n'
+        "            cur = build_lora_mm(model.layers[il].ffn_down, gu);\n"
+        "        } else {\n"
+        "            cur = build_ffn(cur,\n"
+        "                    model.layers[il].ffn_up,   NULL, NULL,\n"
+        "                    model.layers[il].ffn_gate, NULL, NULL,\n"
+        "                    model.layers[il].ffn_down, NULL, NULL,\n"
+        "                    NULL,\n"
+        "                    LLM_FFN_SILU, LLM_FFN_PAR, il);\n"
+        "        }"
+    )
+    out = base._require_replace(out, old_ffn_block, new_ffn_block, "glimmer15_fused_ffn_gu_dispatch")
 
     old_late_crop = (
         "        if (il == n_layer - 1 && inp_out_ids) {\n"
@@ -218,6 +370,41 @@ def _patch_muse_glimmer_final_layer_crop(muse_src_text: str) -> str:
         "        }\n\n"
     )
     out = base._require_replace(out, old_late_crop, "", "glimmer15_remove_post_wo_crop")
+
+    old_lm_head_tail = (
+        "    // lm_head, followed by output multiplier\n"
+        "    cur = build_lora_mm(model.output, cur, model.output_s);\n"
+        "    cur = ggml_scale(ctx0, cur, hparams.f_logit_scale);\n\n"
+        "    // Final logit tanh softcap (from gemma3.cpp).\n"
+        "    if (hparams.f_final_logit_softcapping) {\n"
+        "        cur = ggml_scale(ctx0, cur, 1.0f / hparams.f_final_logit_softcapping);\n"
+        "        cur = ggml_tanh(ctx0, cur);\n"
+        "        cur = ggml_scale(ctx0, cur, hparams.f_final_logit_softcapping);\n"
+        "    }\n\n"
+        '    cb(cur, "result_output", -1);\n'
+        "    res->t_logits = cur;"
+    )
+    new_lm_head_tail = (
+        "    // lm_head: f(x) = softcap * tanh((logit_scale / softcap) * x) with logit_scale > 0, softcap > 0\n"
+        "    // is strictly monotonically increasing, so greedy / GBNF-greedy argmax is invariant under softcap elision.\n"
+        "    cur = build_lora_mm(model.output, cur, model.output_s);\n"
+        "    if (hparams.f_logit_scale <= 0.0f) {\n"
+        "        cur = ggml_scale(ctx0, cur, hparams.f_logit_scale);\n"
+        "    }\n"
+        '    cb(cur, "result_output", -1);\n'
+        "    if (qwen_app_route_is_decode() && !glimmer15_decode_needs_full_logits() &&\n"
+        "        n_tokens <= 8 && n_outputs >= 1 && n_outputs <= 8 &&\n"
+        "        cur->type == GGML_TYPE_F32 && ggml_is_contiguous(cur) && cur->ne[0] >= 1028 && cur->ne[1] == n_outputs) {\n"
+        "        ggml_tensor * am = ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, 1028, n_outputs);\n"
+        "        am->op = GGML_OP_UPSCALE;\n"
+        "        am->op_params[0] = 0;\n"
+        "        am->src[0] = cur;\n"
+        '        ggml_set_name(am, "qwen_argmax_m");\n'
+        "        cur = am;\n"
+        "    }\n"
+        "    res->t_logits = cur;"
+    )
+    out = base._require_replace(out, old_lm_head_tail, new_lm_head_tail, "glimmer15_elide_softcap_and_gpu_argmax")
     return out
 
 
@@ -920,8 +1107,26 @@ def build_glimmer15_selfs(
     ctx_src_text = base._require_replace(
         ctx_src_text,
         '#include "llama-context.h"',
-        '#include "llama-context.h"\nextern "C" bool qwen_completed_routes_is_active() noexcept;',
+        '#include "llama-context.h"\n'
+        'extern "C" bool qwen_completed_routes_is_active() noexcept;\n'
+        'namespace {\n'
+        'static std::atomic<bool> g_glimmer15_need_full_logits{false};\n'
+        'static std::atomic<bool> g_glimmer15_invalidate_gf_prev{false};\n'
+        '} // namespace',
         "glimmer15_ctx_completed_routes_extern_decl",
+    )
+    ctx_src_text = base._require_replace(
+        ctx_src_text,
+        "    auto * res = get_gf_res_prev();",
+        "    if (g_glimmer15_invalidate_gf_prev.exchange(false, std::memory_order_acq_rel)) {\n"
+        "        for (auto & r_prev : gf_res_prev) {\n"
+        "            if (r_prev) r_prev->reset();\n"
+        "        }\n"
+        "        gf_res_prev_active = nullptr;\n"
+        "    }\n"
+        "    auto * res = get_gf_res_prev();",
+        "glimmer15_ctx_invalidate_gf_prev_on_logits_mode_flip",
+        count=2,
     )
     ctx_src_text = base._require_replace(
         ctx_src_text,
@@ -963,7 +1168,34 @@ def build_glimmer15_selfs(
         "glimmer15_ctx_compact_gpu_argmax_readback",
     )
     patched_ctx_cpp = vocab_work_dir / "glimmer15_llama_context.private.cpp"
-    patched_ctx_cpp.write_text(ctx_src_text, encoding="utf-8", newline="\n")
+    ctx_glimmer_helpers = "\n".join([
+        "",
+        'extern "C" __attribute__((visibility("default"))) bool glimmer15_decode_needs_full_logits() noexcept {',
+        "    return g_glimmer15_need_full_logits.load(std::memory_order_acquire);",
+        "}",
+        'extern "C" __attribute__((visibility("default"))) void qwen_context_set_full_logits_mode(llama_context * ctx, bool need_full) noexcept {',
+        "    (void)ctx;",
+        "    const bool prev = g_glimmer15_need_full_logits.exchange(need_full, std::memory_order_acq_rel);",
+        "    if (prev != need_full) {",
+        "        g_glimmer15_invalidate_gf_prev.store(true, std::memory_order_release);",
+        "    }",
+        "}",
+        'extern "C" __attribute__((visibility("default"))) ggml_backend_t qwen_context_get_vk_backend(llama_context * ctx) noexcept {',
+        "    if (!ctx) return nullptr;",
+        "    ggml_backend_sched_t sched = ctx->get_sched();",
+        "    if (!sched) return nullptr;",
+        "    const int nb = ggml_backend_sched_get_n_backends(sched);",
+        "    for (int i = 0; i < nb; ++i) {",
+        "        ggml_backend_t be = ggml_backend_sched_get_backend(sched, i);",
+        "        if (!be) continue;",
+        "        const char * nm = ggml_backend_name(be);",
+        '        if (nm && std::strncmp(nm, "Vulkan", 6) == 0) return be;',
+        "    }",
+        "    return nullptr;",
+        "}",
+        "",
+    ])
+    patched_ctx_cpp.write_text(ctx_src_text + ctx_glimmer_helpers, encoding="utf-8", newline="\n")
     llama_context_obj = out_dir / "glimmer15_api_context.o"
     res_ctx = subprocess.run(
         [
@@ -1068,7 +1300,7 @@ def build_glimmer15_selfs(
     ps5_shader_objs = base.build_ps5_compute_shader_objects(
         workspace, llama_src, app_inc, shader_loc_path, out_dir, env
     )
-    base.build_ps5_gdn_fused_spv_header(workspace, app_inc, out_dir, env)
+    base.build_ps5_gdn_fused_spv_header(workspace, app_inc, out_dir, env, llama_src)
 
     # 4. Shared Vulkan buffers & UMA 64 MiB stream-read + 16,384 persistent VkDescriptorSet cache object.
     vk_override = next(

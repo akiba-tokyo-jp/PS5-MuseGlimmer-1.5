@@ -208,6 +208,16 @@
                 (void)qwen_shadow_load_coact(qwen_p4_coact_path.c_str());
             }
 #endif
+#if defined(GLIMMER15_NATIVE_TITLE)
+            if (qwen_context_get_vk_backend) {
+                if (ggml_backend_t vk_be = qwen_context_get_vk_backend(context)) {
+                    if (qwen_register_vk_backend_for_uma_read) {
+                        qwen_register_vk_backend_for_uma_read(vk_be);
+                    }
+                    qwen_app::try_bind_vk_serialize_flag(vk_be);
+                }
+            }
+#endif
             if (qwen_vk_prewarm_persistent_descriptors) {
                 qwen_vk_prewarm_persistent_descriptors();
             }
@@ -283,6 +293,10 @@
                 if (qwen_gdn_fused_stats) {
                     qwen_gdn_fused_stats(gdnc);
                 }
+                std::uint64_t glimc[3]{};
+                if (qwen_glim_fused_stats) {
+                    qwen_glim_fused_stats(glimc);
+                }
                 ex["gdn_wave64_fusion"] = {
                     {"gdn_gates_dispatches", gdnc[0]},
                     {"gdn_inplace_dispatches", gdnc[1]},
@@ -290,7 +304,10 @@
                     {"gdn_conv_silu_l2_dec1_dispatches", (qwen_gdn_conv_l2_stats ? ([&](){ std::uint64_t c2[2]{}; qwen_gdn_conv_l2_stats(c2); return c2[0]; })() : 0ull)},
                     {"gdn_conv_silu_l2_batch_dispatches", (qwen_gdn_conv_l2_stats ? ([&](){ std::uint64_t c2[2]{}; qwen_gdn_conv_l2_stats(c2); return c2[1]; })() : 0ull)},
                     {"gpu_argmax_margin_dispatches", (qwen_argmax_margin_dispatch_count ? qwen_argmax_margin_dispatch_count() : 0ull)},
-                    {"mtp_shortlist_dispatches", (qwen_mtp_shortlist_dispatch_count ? qwen_mtp_shortlist_dispatch_count() : 0ull)}
+                    {"mtp_shortlist_dispatches", (qwen_mtp_shortlist_dispatch_count ? qwen_mtp_shortlist_dispatch_count() : 0ull)},
+                    {"glim_qkvg_fused_dispatches", glimc[0]},
+                    {"glim_ffn_gu_fused_dispatches", glimc[1]},
+                    {"glim_mmv_4wave64_dispatches", glimc[2]}
                 };
             }
             ex["vk_prefill_pipeline"] = {
@@ -477,7 +494,8 @@
                     {"configured", mtp_decoder.stats_.configured},
 #if defined(GLIMMER15_NATIVE_TITLE)
                     {"active", mtp_decoder.stats_.configured},
-                    {"mode", "pld_ngram_width4_0vram"},
+                    {"mode", "session_suffix_automaton_width5_0vram"},
+                    {"session_corpus_tokens", qwen_api_opt::glimmer15_session_drafter().corpus_size()},
 #else
                     {"active", mtp_decoder.active()},
 #endif
@@ -752,6 +770,11 @@
                 ex["prefix_cache"]["available_direct_bytes"] = qwen_api_opt::query_available_direct_bytes();
                 ex["prefix_cache"]["available_flexible_bytes"] = qwen_api_opt::query_available_flexible_bytes();
             }
+#if defined(GLIMMER15_NATIVE_TITLE)
+            if (ex.contains("mtp_speculative") && ex["mtp_speculative"].is_object()) {
+                ex["mtp_speculative"]["session_corpus_tokens"] = qwen_api_opt::glimmer15_session_drafter().corpus_size();
+            }
+#endif
             return ex;
         };
 
