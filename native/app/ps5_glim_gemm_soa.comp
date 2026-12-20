@@ -1,0 +1,313 @@
+// SPDX-License-Identifier: MIT
+// PS5 gfx1013 2-Wave64 (128-thread, BM=128 rows x BN=128 tokens x BK=32 features/WG) 2D Register-Blocked
+// Outer-Product Packed-FP16 (v_pk_fma_f16, 20.55 TFLOPS) Coalesced SOA4 GEMM (N >= 6).
+// - Mirrors ggml-vulkan l_warptile_mmq (128 threads, 128x128x32, WM=128, WN=64, WMITER=2, WNITER=4, TM=4, TN=4)
+// - Dequantizes each SOA4 weight block only TWICE across N=256 (100% coalesced 32-bit SOA4 loads, zero idle lanes)
+// - Uses OpSpecConstant loop bounds + [[unroll]] so SPIR-V stays <24 KiB while RADV ACO unrolls 100% in ISA
+#version 450
+#extension GL_EXT_control_flow_attributes : enable
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_8bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int32 : require
+#extension GL_KHR_shader_subgroup_basic : require
+
+#if defined(DATA_A_IQ2_XS)
+#define GLIM_IQ2_XS 1
+#undef DATA_A_IQ2_XS
+#elif defined(DATA_A_IQ2_S)
+#define GLIM_IQ2_S 1
+#undef DATA_A_IQ2_S
+#endif
+
+#define FLOAT_TYPE float
+#define PS5_IQ2_WG_SIZE 128u
+#include "types.glsl"
+#include "ps5_glim_iq2_lut.glsl"
+
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+layout(constant_id = 0) const uint BK_PAIRS = 16u;
+layout(constant_id = 1) const uint WNITER_C = 4u;
+
+layout(push_constant) uniform Parameters {
+    uint ncols;
+    uint nrows;
+    uint n_cols;
+    uint x_v4_off;
+    uint x_v4_stride;
+    uint d_off;
+    uint d_stride;
+} p;
+
+layout(binding = 0) readonly  buffer ABuf   { uint  a_u32[];     };
+layout(binding = 1) readonly  buffer XBuf4  { vec4  data_b_v4[]; };
+layout(binding = 2) writeonly buffer DstBuf { float data_d[];    };
+
+// Native f16vec2 shared tiles (16 pairs for BK=32 + 1 pad = 17 stride -> 8.5 KiB + 8.5 KiB = 17.0 KiB LDS)
+shared f16vec2 buf_a[128 * 17];
+shared f16vec2 buf_b[128 * 17];
+
+#if defined(DATA_A_IQ4_XS)
+float iq4nl_val(const uint idx) {
+    const uvec4 lut = uvec4(0xBFAD9881u, 0xF6EADDCFu, 0x26190D01u, 0x71594535u);
+    return float(bitfieldExtract(int(lut[idx >> 2u]), int((idx & 3u) << 3u), 8));
+}
+#endif
+
+void main() {
+#if defined(GLIM_IQ2_XS) || defined(GLIM_IQ2_S)
+    init_ps5_iq2_shmem();
+#elif defined(DATA_A_IQ3_XXS)
+    init_iq_shmem(gl_WorkGroupSize);
+#endif
+
+    const uint tid          = gl_LocalInvocationID.x;
+    const uint wg_row_base  = gl_WorkGroupID.x * 128u;
+    const uint wg_row4_base = gl_WorkGroupID.x * 32u;
+    const uint wg_col_base  = gl_WorkGroupID.y * 128u;
+
+    const uint n_pairs = p.ncols >> 9u;
+    const uint n_k32   = p.ncols >> 5u;
+
+    // All 128 threads dequantize 32 row4_groups (128 rows) x 4 SOA4 lanes (32 features) with zero idle lanes
+    const uint g32        = tid >> 2u;
+    const uint l4         = tid & 3u;
+    const uint row4_group = wg_row4_base + g32;
+    const uint local_r0   = g32 << 2u;
+    const bool a_row_ok   = (wg_row_base + local_r0) < p.nrows;
+#if defined(GLIM_IQ2_XS)
+    const uint row4_u32_base = row4_group * n_pairs * 148u;
+#elif defined(GLIM_IQ2_S)
+    const uint row4_u32_base = row4_group * n_pairs * 164u;
+#elif defined(DATA_A_IQ3_XXS)
+    const uint row4_u32_base = row4_group * n_pairs * 196u;
+#elif defined(DATA_A_IQ4_XS)
+    const uint row4_u32_base = row4_group * n_pairs * 272u;
+#endif
+#if defined(DATA_A_IQ4_XS)
+    const uint kp0 = (l4 << 1u) + 0u;
+    const uint kp1 = (l4 << 1u) + 1u;
+    const uint kp2 = (l4 << 1u) + 8u;
+    const uint kp3 = (l4 << 1u) + 9u;
+#else
+    const uint kp0 = (l4 << 2u) + 0u;
+    const uint kp1 = (l4 << 2u) + 1u;
+    const uint kp2 = (l4 << 2u) + 2u;
+    const uint kp3 = (l4 << 2u) + 3u;
+#endif
+
+    // All 128 threads load 16 token columns/iter x 8 vec4s (32 features) x 8 iters = 128 tokens
+    const uint b_k4   = tid & 7u;
+    const uint b_col0 = tid >> 3u;
+
+    // 2-Wave64 l_warptile_mmq mapping: WM=128, WN=64, WMITER=2, WNITER=4, TM=4, TN=4 -> 8 rows x 16 cols/thread
+    const uint warp_c     = tid >> 6u;
+    const uint tiw        = tid & 63u;
+    const uint tiwr       = tiw & 15u;
+    const uint tiwc       = tiw >> 4u;
+    const uint a_row0     = tiwr << 2u;
+    const uint a_row1     = a_row0 + 64u;
+    const uint b_warp_col = (warp_c << 6u) + (tiwc << 2u);
+    const bool active_warp_cols = (wg_col_base + b_warp_col) < p.n_cols;
+
+    f16vec2 sums[64];
+    [[unroll]] for (uint k = 0u; k < 64u; ++k) {
+        sums[k] = f16vec2(0.0hf);
+    }
+
+    for (uint k32 = 0u; k32 < n_k32; ++k32) {
+        // 1. Coalesced SOA4 dequantization of A (128 rows x 32 features)
+        if (a_row_ok) {
+            const uint p_idx    = k32 >> 4u;
+            const uint soa_lane = ((k32 & 15u) << 2u) + l4;
+            const uint ix2      = soa_lane >> 5u;
+            const uint itid32   = soa_lane & 31u;
+            const uint ib32     = itid32 >> 2u;
+            const uint sub16    = itid32 >> 1u;
+            const uint sc_shift = 16u * (sub16 & 1u);
+
+            float db_arr[4];
+            uint  q_arr[4];
+#if defined(GLIM_IQ2_XS)
+            const uint tbase = row4_u32_base + p_idx * 148u;
+            const uint q01   = a_u32[tbase + 2u * soa_lane + 0u];
+            const uint q23   = a_u32[tbase + 2u * soa_lane + 1u];
+            const uint sc16  = (a_u32[tbase + 128u + ix2 * 8u + (sub16 >> 1u)] >> sc_shift) & 0xFFFFu;
+            const vec2 d01   = unpackHalf2x16(a_u32[tbase + 144u + 2u * ix2 + 0u]);
+            const vec2 d23   = unpackHalf2x16(a_u32[tbase + 144u + 2u * ix2 + 1u]);
+            q_arr[0] = q01 & 0xFFFFu; q_arr[1] = q01 >> 16u;
+            q_arr[2] = q23 & 0xFFFFu; q_arr[3] = q23 >> 16u;
+            db_arr[0] = d01.x * (0.125f + float((sc16 >>  0u) & 0xFu) * 0.25f);
+            db_arr[1] = d01.y * (0.125f + float((sc16 >>  4u) & 0xFu) * 0.25f);
+            db_arr[2] = d23.x * (0.125f + float((sc16 >>  8u) & 0xFu) * 0.25f);
+            db_arr[3] = d23.y * (0.125f + float((sc16 >> 12u) & 0xFu) * 0.25f);
+#elif defined(GLIM_IQ2_S)
+            uint sg_arr[4];
+            const uint tbase = row4_u32_base + p_idx * 164u;
+            const uint q01   = a_u32[tbase + 2u * soa_lane + 0u];
+            const uint q23   = a_u32[tbase + 2u * soa_lane + 1u];
+            const uint qh_b  = (a_u32[tbase + 128u + (soa_lane >> 2u)] >> (8u * (soa_lane & 3u))) & 0xFFu;
+            const uint sc16  = (a_u32[tbase + 144u + ix2 * 8u + (sub16 >> 1u)] >> sc_shift) & 0xFFFFu;
+            const vec2 d01   = unpackHalf2x16(a_u32[tbase + 160u + 2u * ix2 + 0u]);
+            const vec2 d23   = unpackHalf2x16(a_u32[tbase + 160u + 2u * ix2 + 1u]);
+            const uint raw[4] = uint[4](q01 & 0xFFFFu, q01 >> 16u, q23 & 0xFFFFu, q23 >> 16u);
+            const float dv[4] = float[4](d01.x, d01.y, d23.x, d23.y);
+            [[unroll]] for (uint r = 0u; r < 4u; ++r) {
+                q_arr[r]  = (raw[r] & 0xFFu) | (((qh_b >> (2u * r)) & 3u) << 8u);
+                sg_arr[r] = raw[r] >> 8u;
+                db_arr[r] = dv[r] * (0.5f + float((sc16 >> (4u * r)) & 0xFu)) * 0.25f;
+            }
+#elif defined(DATA_A_IQ3_XXS)
+            uint ss_arr[4];
+            const uint tbase   = row4_u32_base + p_idx * 196u;
+            const uint q01     = a_u32[tbase + 2u * soa_lane + 0u];
+            const uint q23     = a_u32[tbase + 2u * soa_lane + 1u];
+            const uint ss_base = tbase + 128u + (ix2 * 8u + ib32) * 4u;
+            [[unroll]] for (uint r = 0u; r < 4u; ++r) ss_arr[r] = a_u32[ss_base + r];
+            const vec2 d01 = unpackHalf2x16(a_u32[tbase + 192u + 2u * ix2 + 0u]);
+            const vec2 d23 = unpackHalf2x16(a_u32[tbase + 192u + 2u * ix2 + 1u]);
+            q_arr[0] = q01 & 0xFFFFu; q_arr[1] = q01 >> 16u;
+            q_arr[2] = q23 & 0xFFFFu; q_arr[3] = q23 >> 16u;
+            db_arr[0] = d01.x * 0.5f * (0.5f + float(ss_arr[0] >> 28u));
+            db_arr[1] = d01.y * 0.5f * (0.5f + float(ss_arr[1] >> 28u));
+            db_arr[2] = d23.x * 0.5f * (0.5f + float(ss_arr[2] >> 28u));
+            db_arr[3] = d23.y * 0.5f * (0.5f + float(ss_arr[3] >> 28u));
+#elif defined(DATA_A_IQ4_XS)
+            const uint tbase = row4_u32_base + p_idx * 272u;
+            [[unroll]] for (uint r = 0u; r < 4u; ++r) {
+                q_arr[r]        = a_u32[tbase + 4u * soa_lane + r];
+                const uint dsh  = a_u32[tbase + 256u + 4u * ix2 + r];
+                const uint sl32 = a_u32[tbase + 264u + 4u * ix2 + r];
+                const float d_r = unpackHalf2x16(dsh & 0xFFFFu).x;
+                const uint  sh  = (dsh  >> (16u + 2u * ib32)) & 3u;
+                const uint  sl  = (sl32 >> (4u * ib32)) & 0xFu;
+                db_arr[r] = d_r * float(int(sl | (sh << 4u)) - 32);
+            }
+#endif
+            [[dont_unroll]] for (uint r = 0u; r < 4u; ++r) {
+#if defined(GLIM_IQ2_XS)
+                const uint qs    = q_arr[r];
+                const uint sign  = qs >> 9u;
+                const uint lastb = bitCount(sign) & 1u;
+                const uvec2 grid = ps5_iq2_grid[qs & 511u];
+                const uvec4 f0 = floatBitsToUint(vec4(unpack8(grid.x)) * db_arr[r]);
+                const uvec4 f1 = floatBitsToUint(vec4(unpack8(grid.y)) * db_arr[r]);
+                const vec4  g0 = uintBitsToFloat(f0 ^ ((uvec4(sign, sign >> 1u, sign >> 2u, sign >> 3u) & 1u) << 31u));
+                const vec4  g1 = uintBitsToFloat(f1 ^ ((uvec4(sign >> 4u, sign >> 5u, sign >> 6u, lastb) & 1u) << 31u));
+#elif defined(GLIM_IQ2_S)
+                const uint sign  = sg_arr[r];
+                const uint lastb = (sign >> 7u) & 1u;
+                const uvec2 grid = ps5_iq2_grid[q_arr[r]];
+                const uvec4 f0 = floatBitsToUint(vec4(unpack8(grid.x)) * db_arr[r]);
+                const uvec4 f1 = floatBitsToUint(vec4(unpack8(grid.y)) * db_arr[r]);
+                const vec4  g0 = uintBitsToFloat(f0 ^ ((uvec4(sign, sign >> 1u, sign >> 2u, sign >> 3u) & 1u) << 31u));
+                const vec4  g1 = uintBitsToFloat(f1 ^ ((uvec4(sign >> 4u, sign >> 5u, sign >> 6u, lastb) & 1u) << 31u));
+#elif defined(DATA_A_IQ3_XXS)
+                const uint q16   = q_arr[r];
+                const uint sign  = bitfieldExtract(ss_arr[r], 7 * int(itid32 & 3u), 7);
+                const uint lastb = bitCount(sign) & 1u;
+                const uvec4 f0 = floatBitsToUint(vec4(unpack8(iq3xxs_grid[q16 & 0xFFu])) * db_arr[r]);
+                const uvec4 f1 = floatBitsToUint(vec4(unpack8(iq3xxs_grid[q16 >> 8u]))   * db_arr[r]);
+                const vec4  g0 = uintBitsToFloat(f0 ^ ((uvec4(sign, sign >> 1u, sign >> 2u, sign >> 3u) & 1u) << 31u));
+                const vec4  g1 = uintBitsToFloat(f1 ^ ((uvec4(sign >> 4u, sign >> 5u, sign >> 6u, lastb) & 1u) << 31u));
+#elif defined(DATA_A_IQ4_XS)
+                const uint w = q_arr[r];
+                const u8vec4 q0 = unpack8(w & 0x0F0F0F0Fu);
+                const u8vec4 q1 = unpack8((w >> 4u) & 0x0F0F0F0Fu);
+                const vec4 g0 = vec4(iq4nl_val(uint(q0.x)), iq4nl_val(uint(q0.y)), iq4nl_val(uint(q0.z)), iq4nl_val(uint(q0.w))) * db_arr[r];
+                const vec4 g1 = vec4(iq4nl_val(uint(q1.x)), iq4nl_val(uint(q1.y)), iq4nl_val(uint(q1.z)), iq4nl_val(uint(q1.w))) * db_arr[r];
+#endif
+                const uint a_off = (local_r0 + r) * 17u;
+                buf_a[a_off + kp0] = f16vec2(g0.xy);
+                buf_a[a_off + kp1] = f16vec2(g0.zw);
+                buf_a[a_off + kp2] = f16vec2(g1.xy);
+                buf_a[a_off + kp3] = f16vec2(g1.zw);
+            }
+        } else {
+            [[unroll]] for (uint r = 0u; r < 4u; ++r) {
+                const uint a_off = (local_r0 + r) * 17u;
+                buf_a[a_off + kp0] = f16vec2(0.0hf);
+                buf_a[a_off + kp1] = f16vec2(0.0hf);
+                buf_a[a_off + kp2] = f16vec2(0.0hf);
+                buf_a[a_off + kp3] = f16vec2(0.0hf);
+            }
+        }
+
+        // 2. Coalesced load of B (128 tokens x 32 features) directly from F32 activation buffer
+        const uint k_v4 = (k32 << 3u) + b_k4;
+        [[dont_unroll]] for (uint s = 0u; s < 8u; ++s) {
+            const uint col  = b_col0 + (s << 4u);
+            const uint gcol = wg_col_base + col;
+            const vec4 xv   = (gcol < p.n_cols)
+                ? clamp(data_b_v4[p.x_v4_off + gcol * p.x_v4_stride + k_v4], vec4(-65504.0f), vec4(65504.0f))
+                : vec4(0.0f);
+            const uint b_off = col * 17u + (b_k4 << 1u);
+            buf_b[b_off + 0u] = f16vec2(xv.xy);
+            buf_b[b_off + 1u] = f16vec2(xv.zw);
+        }
+        barrier();
+
+        // 3. RADV-ACO fully unrolled 16-step 8x16 outer product in v_pk_fma_f16 with active-column culling
+        if (active_warp_cols) {
+            [[unroll]] for (uint i = 0u; i < BK_PAIRS; ++i) {
+                const f16vec2 ca0 = buf_a[(a_row0 + 0u) * 17u + i];
+                const f16vec2 ca1 = buf_a[(a_row0 + 1u) * 17u + i];
+                const f16vec2 ca2 = buf_a[(a_row0 + 2u) * 17u + i];
+                const f16vec2 ca3 = buf_a[(a_row0 + 3u) * 17u + i];
+                const f16vec2 ca4 = buf_a[(a_row1 + 0u) * 17u + i];
+                const f16vec2 ca5 = buf_a[(a_row1 + 1u) * 17u + i];
+                const f16vec2 ca6 = buf_a[(a_row1 + 2u) * 17u + i];
+                const f16vec2 ca7 = buf_a[(a_row1 + 3u) * 17u + i];
+
+                const f16vec2 ax0 = f16vec2(ca0.x, ca1.x);
+                const f16vec2 ay0 = f16vec2(ca0.y, ca1.y);
+                const f16vec2 ax1 = f16vec2(ca2.x, ca3.x);
+                const f16vec2 ay1 = f16vec2(ca2.y, ca3.y);
+                const f16vec2 ax2 = f16vec2(ca4.x, ca5.x);
+                const f16vec2 ay2 = f16vec2(ca4.y, ca5.y);
+                const f16vec2 ax3 = f16vec2(ca6.x, ca7.x);
+                const f16vec2 ay3 = f16vec2(ca6.y, ca7.y);
+
+                [[unroll]] for (uint wsic = 0u; wsic < WNITER_C; ++wsic) {
+                    const uint b_sub_col = b_warp_col + (wsic << 4u);
+                    if (wg_col_base + b_sub_col >= p.n_cols) continue;
+                    [[unroll]] for (uint cc = 0u; cc < 4u; ++cc) {
+                        const f16vec2 cb = buf_b[(b_sub_col + cc) * 17u + i];
+                        const f16vec2 bx = f16vec2(cb.x);
+                        const f16vec2 by = f16vec2(cb.y);
+                        const uint base = ((wsic << 2u) + cc) << 2u;
+                        sums[base + 0u] = fma(ax0, bx, fma(ay0, by, sums[base + 0u]));
+                        sums[base + 1u] = fma(ax1, bx, fma(ay1, by, sums[base + 1u]));
+                        sums[base + 2u] = fma(ax2, bx, fma(ay2, by, sums[base + 2u]));
+                        sums[base + 3u] = fma(ax3, bx, fma(ay3, by, sums[base + 3u]));
+                    }
+                }
+            }
+        }
+        barrier();
+    }
+
+    const uint out_r0 = wg_row_base + a_row0;
+    const uint out_r1 = wg_row_base + a_row1;
+    [[dont_unroll]] for (uint wsic = 0u; wsic < 4u; ++wsic) {
+        [[dont_unroll]] for (uint cc = 0u; cc < 4u; ++cc) {
+            const uint gcol = wg_col_base + b_warp_col + (wsic << 4u) + cc;
+            if (gcol < p.n_cols) {
+                const uint base    = ((wsic << 2u) + cc) << 2u;
+                const uint col_off = p.d_off + gcol * p.d_stride;
+                const vec2 s0 = clamp(vec2(sums[base + 0u]), vec2(-65504.0f), vec2(65504.0f));
+                const vec2 s1 = clamp(vec2(sums[base + 1u]), vec2(-65504.0f), vec2(65504.0f));
+                const vec2 s2 = clamp(vec2(sums[base + 2u]), vec2(-65504.0f), vec2(65504.0f));
+                const vec2 s3 = clamp(vec2(sums[base + 3u]), vec2(-65504.0f), vec2(65504.0f));
+                if (out_r0 + 0u < p.nrows) data_d[col_off + out_r0 + 0u] = s0.x;
+                if (out_r0 + 1u < p.nrows) data_d[col_off + out_r0 + 1u] = s0.y;
+                if (out_r0 + 2u < p.nrows) data_d[col_off + out_r0 + 2u] = s1.x;
+                if (out_r0 + 3u < p.nrows) data_d[col_off + out_r0 + 3u] = s1.y;
+                if (out_r1 + 0u < p.nrows) data_d[col_off + out_r1 + 0u] = s2.x;
+                if (out_r1 + 1u < p.nrows) data_d[col_off + out_r1 + 1u] = s2.y;
+                if (out_r1 + 2u < p.nrows) data_d[col_off + out_r1 + 2u] = s3.x;
+                if (out_r1 + 3u < p.nrows) data_d[col_off + out_r1 + 3u] = s3.y;
+            }
+        }
+    }
+}

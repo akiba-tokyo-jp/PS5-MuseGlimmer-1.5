@@ -194,9 +194,32 @@ def _patch_muse_glimmer_final_layer_crop(muse_src_text: str) -> str:
         muse_src_text,
         '#include "models.h"\n',
         '#include "models.h"\n'
+        '#include <cstring>\n'
         'extern "C" bool qwen_app_route_is_decode();\n'
         'extern "C" bool glimmer15_decode_needs_full_logits() noexcept;\n',
         "glimmer15_muse_extern_decls",
+    )
+    out = base._require_replace(
+        out,
+        "    for (int il = 0; il < n_layer; ++il) {\n",
+        "    ggml_tensor * prenormed_cur = nullptr;\n\n"
+        "    for (int il = 0; il < n_layer; ++il) {\n",
+        "glimmer15_prenormed_cur_decl",
+    )
+    out = base._require_replace(
+        out,
+        "        // pre-attention norm (weight+1 folded at conversion time)\n"
+        "        cur = build_norm(inpL, model.layers[il].attn_norm, NULL, LLM_NORM_RMS, il);\n"
+        '        cb(cur, "attn_norm", il);\n',
+        "        // pre-attention norm (weight+1 folded at conversion time; elided when fused into prior pnpf)\n"
+        "        if (prenormed_cur) {\n"
+        "            cur = prenormed_cur;\n"
+        "            prenormed_cur = nullptr;\n"
+        "        } else {\n"
+        "            cur = build_norm(inpL, model.layers[il].attn_norm, NULL, LLM_NORM_RMS, il);\n"
+        "        }\n"
+        '        cb(cur, "attn_norm", il);\n',
+        "glimmer15_elide_fused_attn_norm",
     )
     old_qk_norm_rope = (
         "            Qcur = build_norm(Qcur, model.layers[il].attn_q_norm, NULL, LLM_NORM_RMS, il);\n"
@@ -217,23 +240,62 @@ def _patch_muse_glimmer_final_layer_crop(muse_src_text: str) -> str:
         "            }"
     )
     new_qk_norm_rope = (
-        "            Qcur = build_norm(Qcur, model.layers[il].attn_q_norm, NULL, LLM_NORM_RMS, il);\n"
-        '            cb(Qcur, "Qcur_normed", il);\n'
-        "            if (use_rope) {\n"
-        "                Qcur = ggml_rope_ext(\n"
-        "                        ctx0, Qcur, inp_pos, nullptr,\n"
-        "                        n_rot, rope_type, n_ctx_orig, freq_base_l, freq_scale_l,\n"
-        "                        ext_factor, attn_factor, beta_fast, beta_slow);\n"
+        "            const bool can_fuse_qknr =\n"
+        "                Qcur && Kcur && inp_pos &&\n"
+        "                model.layers[il].attn_q_norm && model.layers[il].attn_k_norm &&\n"
+        "                Qcur->type == GGML_TYPE_F32 && Kcur->type == GGML_TYPE_F32 &&\n"
+        "                model.layers[il].attn_q_norm->type == GGML_TYPE_F32 &&\n"
+        "                model.layers[il].attn_k_norm->type == GGML_TYPE_F32 &&\n"
+        "                inp_pos->type == GGML_TYPE_I32 && inp_pos->nb[0] == sizeof(int32_t) &&\n"
+        "                Qcur->ne[0] == 128 && Qcur->ne[1] == 32 && Qcur->ne[3] == 1 &&\n"
+        "                Kcur->ne[0] == 128 && Kcur->ne[1] == 2 && Kcur->ne[2] == Qcur->ne[2] && Kcur->ne[3] == 1 &&\n"
+        "                Qcur->nb[0] == sizeof(float) && Kcur->nb[0] == sizeof(float) &&\n"
+        "                ((Qcur->nb[1] | Qcur->nb[2] | Kcur->nb[1] | Kcur->nb[2]) & 7u) == 0u &&\n"
+        "                (!use_rope || (rope_type == LLAMA_ROPE_TYPE_NORM && ext_factor == 0.0f && (n_rot & 1) == 0));\n"
+        "            if (can_fuse_qknr) {\n"
+        "                const int64_t n_tok_qk = Qcur->ne[2];\n"
+        "                ggml_tensor * qknr = ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, 4352, n_tok_qk);\n"
+        "                qknr->op = GGML_OP_UPSCALE;\n"
+        "                qknr->op_params[0] = 0;\n"
+        "                qknr->op_params[1] = use_rope ? 1 : 0;\n"
+        "                qknr->op_params[2] = static_cast<int32_t>(n_rot / 2);\n"
+        "                const float qk_eps = hparams.f_norm_rms_eps;\n"
+        "                const float theta_scale = use_rope ? powf(freq_base_l, -2.0f / float(n_rot)) : 1.0f;\n"
+        "                std::memcpy(&qknr->op_params[3], &qk_eps, sizeof(float));\n"
+        "                std::memcpy(&qknr->op_params[4], &theta_scale, sizeof(float));\n"
+        "                std::memcpy(&qknr->op_params[5], &freq_scale_l, sizeof(float));\n"
+        "                std::memcpy(&qknr->op_params[6], &attn_factor, sizeof(float));\n"
+        "                qknr->src[0] = Qcur;\n"
+        "                qknr->src[1] = Kcur;\n"
+        "                qknr->src[2] = model.layers[il].attn_q_norm;\n"
+        "                qknr->src[3] = model.layers[il].attn_k_norm;\n"
+        "                qknr->src[4] = inp_pos;\n"
+        '                ggml_format_name(qknr, "qwen_glim_qknr_%d", il);\n'
+        "                Qcur = ggml_view_3d(ctx0, qknr, 128, 32, n_tok_qk,\n"
+        "                        128 * sizeof(float), 4096 * sizeof(float), 0);\n"
+        "                Kcur = ggml_view_3d(ctx0, qknr, 128, 2, n_tok_qk,\n"
+        "                        128 * sizeof(float), 256 * sizeof(float), static_cast<size_t>(n_tok_qk) * 4096 * sizeof(float));\n"
         '                cb(Qcur, "Qcur_rope", il);\n'
-        "            }\n\n"
-        "            Kcur = build_norm(Kcur, model.layers[il].attn_k_norm, NULL, LLM_NORM_RMS, il);\n"
-        '            cb(Kcur, "Kcur_normed", il);\n'
-        "            if (use_rope) {\n"
-        "                Kcur = ggml_rope_ext(\n"
-        "                        ctx0, Kcur, inp_pos, nullptr,\n"
-        "                        n_rot, rope_type, n_ctx_orig, freq_base_l, freq_scale_l,\n"
-        "                        ext_factor, attn_factor, beta_fast, beta_slow);\n"
         '                cb(Kcur, "Kcur_rope", il);\n'
+        "            } else {\n"
+        "                Qcur = build_norm(Qcur, model.layers[il].attn_q_norm, NULL, LLM_NORM_RMS, il);\n"
+        '                cb(Qcur, "Qcur_normed", il);\n'
+        "                if (use_rope) {\n"
+        "                    Qcur = ggml_rope_ext(\n"
+        "                            ctx0, Qcur, inp_pos, nullptr,\n"
+        "                            n_rot, rope_type, n_ctx_orig, freq_base_l, freq_scale_l,\n"
+        "                            ext_factor, attn_factor, beta_fast, beta_slow);\n"
+        '                    cb(Qcur, "Qcur_rope", il);\n'
+        "                }\n\n"
+        "                Kcur = build_norm(Kcur, model.layers[il].attn_k_norm, NULL, LLM_NORM_RMS, il);\n"
+        '                cb(Kcur, "Kcur_normed", il);\n'
+        "                if (use_rope) {\n"
+        "                    Kcur = ggml_rope_ext(\n"
+        "                            ctx0, Kcur, inp_pos, nullptr,\n"
+        "                            n_rot, rope_type, n_ctx_orig, freq_base_l, freq_scale_l,\n"
+        "                            ext_factor, attn_factor, beta_fast, beta_slow);\n"
+        '                    cb(Kcur, "Kcur_rope", il);\n'
+        "                }\n"
         "            }"
     )
     out = base._require_replace(out, old_qk_norm_rope, new_qk_norm_rope, "glimmer15_fuse_qk_norm_rope_order")
@@ -298,7 +360,12 @@ def _patch_muse_glimmer_final_layer_crop(muse_src_text: str) -> str:
 
     old_after_attn = (
         '            cb(cur, "attn_out", il);\n\n'
-        "            gate = ggml_sigmoid(ctx0, gate);"
+        "            gate = ggml_sigmoid(ctx0, gate);\n"
+        '            cb(gate, "attn_gate_sig", il);\n'
+        "            cur = ggml_mul(ctx0, cur, gate);\n"
+        '            cb(cur, "attn_gated", il);\n\n'
+        "            cur = build_lora_mm(model.layers[il].wo, cur, model.layers[il].wo_s);\n"
+        '            cb(cur, "attn_o_proj", il);'
     )
     new_after_attn = (
         '            cb(cur, "attn_out", il);\n\n'
@@ -315,11 +382,50 @@ def _patch_muse_glimmer_final_layer_crop(muse_src_text: str) -> str:
         "                gate = build_lora_mm(model.layers[il].wqkv_gate, attn_inp);\n"
         '                cb(gate, "attn_gate_proj", il);\n'
         "            }\n\n"
-        "            gate = ggml_sigmoid(ctx0, gate);"
+        "            const bool can_fuse_wog =\n"
+        "                loras->empty() && !model.layers[il].wo_s && model.layers[il].wo &&\n"
+        "                (model.layers[il].wo->type == GGML_TYPE_IQ2_XS ||\n"
+        "                 model.layers[il].wo->type == GGML_TYPE_IQ3_XXS ||\n"
+        "                 model.layers[il].wo->type == GGML_TYPE_IQ4_XS) &&\n"
+        "                model.layers[il].wo->ne[0] == 4096 && model.layers[il].wo->ne[1] == 6656 &&\n"
+        "                cur->type == GGML_TYPE_F32 && gate->type == GGML_TYPE_F32 &&\n"
+        "                ggml_is_contiguous(cur) && ggml_is_contiguous(gate) &&\n"
+        "                cur->ne[0] == 4096 && cur->ne[1] >= 1 && cur->ne[1] <= 5 && cur->ne[2] == 1 && cur->ne[3] == 1 &&\n"
+        "                gate->ne[0] == 4096 && gate->ne[1] == cur->ne[1] && gate->ne[2] == 1 && gate->ne[3] == 1;\n"
+        "            if (can_fuse_wog) {\n"
+        "                ggml_tensor * wog = ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, 6656, cur->ne[1]);\n"
+        "                wog->op = GGML_OP_UPSCALE;\n"
+        "                wog->op_params[0] = 0;\n"
+        "                wog->src[0] = cur;\n"
+        "                wog->src[1] = model.layers[il].wo;\n"
+        "                wog->src[2] = gate;\n"
+        '                ggml_format_name(wog, "qwen_glim_wog_%d", il);\n'
+        "                cur = wog;\n"
+        "            } else {\n"
+        "                gate = ggml_sigmoid(ctx0, gate);\n"
+        '                cb(gate, "attn_gate_sig", il);\n'
+        "                cur = ggml_mul(ctx0, cur, gate);\n"
+        '                cb(cur, "attn_gated", il);\n\n'
+        "                cur = build_lora_mm(model.layers[il].wo, cur, model.layers[il].wo_s);\n"
+        '                cb(cur, "attn_o_proj", il);\n'
+        "            }"
     )
     out = base._require_replace(out, old_after_attn, new_after_attn, "glimmer15_insert_cropped_gate")
 
+    old_late_crop = (
+        "        if (il == n_layer - 1 && inp_out_ids) {\n"
+        "            cur   = ggml_get_rows(ctx0,   cur, inp_out_ids);\n"
+        "            inpSA = ggml_get_rows(ctx0, inpSA, inp_out_ids);\n"
+        "        }\n\n"
+    )
+    out = base._require_replace(out, old_late_crop, "", "glimmer15_remove_post_wo_crop")
+
     old_ffn_block = (
+        "        cur = ggml_rms_norm(ctx0, cur, post_norm_eps);\n"
+        "        cur = ggml_mul(ctx0, cur, model.layers[il].attn_post_norm);\n"
+        '        cb(cur, "attn_post_norm", il);\n\n'
+        "        ggml_tensor * ffn_inp = ggml_add(ctx0, cur, inpSA);\n"
+        '        cb(ffn_inp, "ffn_inp", il);\n\n'
         "        // pre-FFN norm\n"
         "        cur = build_norm(ffn_inp, model.layers[il].ffn_norm, NULL, LLM_NORM_RMS, il);\n"
         '        cb(cur, "ffn_norm", il);\n\n'
@@ -329,13 +435,55 @@ def _patch_muse_glimmer_final_layer_crop(muse_src_text: str) -> str:
         "                model.layers[il].ffn_gate, NULL, NULL,\n"
         "                model.layers[il].ffn_down, NULL, NULL,\n"
         "                NULL,\n"
-        "                LLM_FFN_SILU, LLM_FFN_PAR, il);"
+        "                LLM_FFN_SILU, LLM_FFN_PAR, il);\n"
+        '        cb(cur, "ffn_out", il);\n\n'
+        "        cur = ggml_rms_norm(ctx0, cur, post_norm_eps);\n"
+        "        cur = ggml_mul(ctx0, cur, model.layers[il].ffn_post_norm);\n"
+        '        cb(cur, "ffn_post_norm", il);\n\n'
+        "        cur = ggml_add(ctx0, cur, ffn_inp);\n"
+        "        cur = build_cvec(cur, il);\n"
+        '        cb(cur, "l_out", il);\n\n'
+        "        inpL = cur;\n"
+        "    }\n\n"
+        "    cur = inpL;\n\n"
+        "    // final norm\n"
+        "    cur = build_norm(cur, model.output_norm, NULL, LLM_NORM_RMS, -1);"
     )
     new_ffn_block = (
-        "        // pre-FFN norm\n"
-        "        cur = build_norm(ffn_inp, model.layers[il].ffn_norm, NULL, LLM_NORM_RMS, il);\n"
-        '        cb(cur, "ffn_norm", il);\n\n'
-        "        // SwiGLU dense FFN (PS5 4-Wave64 fused ffn_gate + ffn_up + SwiGLU for N=1..5)\n"
+        "        ggml_tensor * ffn_inp = nullptr;\n"
+        "        if (cur->type == GGML_TYPE_F32 && inpSA->type == GGML_TYPE_F32 &&\n"
+        "            model.layers[il].attn_post_norm && model.layers[il].ffn_norm &&\n"
+        "            model.layers[il].attn_post_norm->type == GGML_TYPE_F32 &&\n"
+        "            model.layers[il].ffn_norm->type == GGML_TYPE_F32 &&\n"
+        "            ggml_is_contiguous(cur) && ggml_is_contiguous(inpSA) &&\n"
+        "            cur->ne[0] == 6656 && cur->ne[2] == 1 && cur->ne[3] == 1 &&\n"
+        "            inpSA->ne[0] == 6656 && inpSA->ne[1] == cur->ne[1] && inpSA->ne[2] == 1 && inpSA->ne[3] == 1) {\n"
+        "            const int64_t n_tok_pnpa = cur->ne[1];\n"
+        "            ggml_tensor * pnpa = ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, 6656, 2 * n_tok_pnpa);\n"
+        "            pnpa->op = GGML_OP_UPSCALE;\n"
+        "            pnpa->op_params[0] = 0;\n"
+        "            const float pre_eps = hparams.f_norm_rms_eps;\n"
+        "            std::memcpy(&pnpa->op_params[1], &post_norm_eps, sizeof(float));\n"
+        "            std::memcpy(&pnpa->op_params[2], &pre_eps, sizeof(float));\n"
+        "            pnpa->src[0] = cur;\n"
+        "            pnpa->src[1] = model.layers[il].attn_post_norm;\n"
+        "            pnpa->src[2] = inpSA;\n"
+        "            pnpa->src[3] = model.layers[il].ffn_norm;\n"
+        '            ggml_format_name(pnpa, "qwen_glim_pnpa_%d", il);\n'
+        "            ffn_inp = ggml_view_2d(ctx0, pnpa, 6656, n_tok_pnpa, 6656 * sizeof(float), 0);\n"
+        "            cur     = ggml_view_2d(ctx0, pnpa, 6656, n_tok_pnpa, 6656 * sizeof(float), static_cast<size_t>(n_tok_pnpa) * 6656 * sizeof(float));\n"
+        '            cb(ffn_inp, "ffn_inp", il);\n'
+        '            cb(cur, "ffn_norm", il);\n'
+        "        } else {\n"
+        "            cur = ggml_rms_norm(ctx0, cur, post_norm_eps);\n"
+        "            cur = ggml_mul(ctx0, cur, model.layers[il].attn_post_norm);\n"
+        '            cb(cur, "attn_post_norm", il);\n'
+        "            ffn_inp = ggml_add(ctx0, cur, inpSA);\n"
+        '            cb(ffn_inp, "ffn_inp", il);\n'
+        "            cur = build_norm(ffn_inp, model.layers[il].ffn_norm, NULL, LLM_NORM_RMS, il);\n"
+        '            cb(cur, "ffn_norm", il);\n'
+        "        }\n\n"
+        "        // SwiGLU dense FFN (PS5 4-Wave64 SOA4 fused ffn_gate + ffn_up + SwiGLU for N=1..5; 128x64x32 2D GEMM for N>=6)\n"
         "        if (loras->empty() &&\n"
         "            cur->type == GGML_TYPE_F32 && ggml_is_contiguous(cur) &&\n"
         "            cur->ne[0] == 6656 && cur->ne[1] >= 1 && cur->ne[1] <= 5 && cur->ne[2] == 1 && cur->ne[3] == 1 &&\n"
@@ -359,17 +507,54 @@ def _patch_muse_glimmer_final_layer_crop(muse_src_text: str) -> str:
         "                    model.layers[il].ffn_down, NULL, NULL,\n"
         "                    NULL,\n"
         "                    LLM_FFN_SILU, LLM_FFN_PAR, il);\n"
-        "        }"
+        "        }\n"
+        '        cb(cur, "ffn_out", il);\n\n'
+        "        ggml_tensor * next_norm_w = (il + 1 < n_layer) ? model.layers[il + 1].attn_norm : model.output_norm;\n"
+        "        if ((!cvec || cvec->tensor_for(il) == nullptr) &&\n"
+        "            cur->type == GGML_TYPE_F32 && ffn_inp->type == GGML_TYPE_F32 &&\n"
+        "            model.layers[il].ffn_post_norm && next_norm_w &&\n"
+        "            model.layers[il].ffn_post_norm->type == GGML_TYPE_F32 &&\n"
+        "            next_norm_w->type == GGML_TYPE_F32 &&\n"
+        "            ggml_is_contiguous(cur) && ggml_is_contiguous(ffn_inp) &&\n"
+        "            cur->ne[0] == 6656 && cur->ne[2] == 1 && cur->ne[3] == 1 &&\n"
+        "            ffn_inp->ne[0] == 6656 && ffn_inp->ne[1] == cur->ne[1] && ffn_inp->ne[2] == 1 && ffn_inp->ne[3] == 1) {\n"
+        "            const int64_t n_tok_pnpf = cur->ne[1];\n"
+        "            ggml_tensor * pnpf = ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, 6656, 2 * n_tok_pnpf);\n"
+        "            pnpf->op = GGML_OP_UPSCALE;\n"
+        "            pnpf->op_params[0] = 0;\n"
+        "            const float pre_eps = hparams.f_norm_rms_eps;\n"
+        "            std::memcpy(&pnpf->op_params[1], &post_norm_eps, sizeof(float));\n"
+        "            std::memcpy(&pnpf->op_params[2], &pre_eps, sizeof(float));\n"
+        "            pnpf->src[0] = cur;\n"
+        "            pnpf->src[1] = model.layers[il].ffn_post_norm;\n"
+        "            pnpf->src[2] = ffn_inp;\n"
+        "            pnpf->src[3] = next_norm_w;\n"
+        '            ggml_format_name(pnpf, "qwen_glim_pnpf_%d", il);\n'
+        "            cur           = ggml_view_2d(ctx0, pnpf, 6656, n_tok_pnpf, 6656 * sizeof(float), 0);\n"
+        "            prenormed_cur = ggml_view_2d(ctx0, pnpf, 6656, n_tok_pnpf, 6656 * sizeof(float), static_cast<size_t>(n_tok_pnpf) * 6656 * sizeof(float));\n"
+        '            cb(cur, "l_out", il);\n'
+        "            inpL = cur;\n"
+        "        } else {\n"
+        "            cur = ggml_rms_norm(ctx0, cur, post_norm_eps);\n"
+        "            cur = ggml_mul(ctx0, cur, model.layers[il].ffn_post_norm);\n"
+        '            cb(cur, "ffn_post_norm", il);\n'
+        "            cur = ggml_add(ctx0, cur, ffn_inp);\n"
+        "            cur = build_cvec(cur, il);\n"
+        '            cb(cur, "l_out", il);\n'
+        "            inpL = cur;\n"
+        "            prenormed_cur = nullptr;\n"
+        "        }\n"
+        "    }\n\n"
+        "    cur = inpL;\n\n"
+        "    // final norm (already computed in pnpf_{n_layer-1} Slab 1 when fused)\n"
+        "    if (prenormed_cur) {\n"
+        "        cur = prenormed_cur;\n"
+        "        prenormed_cur = nullptr;\n"
+        "    } else {\n"
+        "        cur = build_norm(cur, model.output_norm, NULL, LLM_NORM_RMS, -1);\n"
+        "    }"
     )
     out = base._require_replace(out, old_ffn_block, new_ffn_block, "glimmer15_fused_ffn_gu_dispatch")
-
-    old_late_crop = (
-        "        if (il == n_layer - 1 && inp_out_ids) {\n"
-        "            cur   = ggml_get_rows(ctx0,   cur, inp_out_ids);\n"
-        "            inpSA = ggml_get_rows(ctx0, inpSA, inp_out_ids);\n"
-        "        }\n\n"
-    )
-    out = base._require_replace(out, old_late_crop, "", "glimmer15_remove_post_wo_crop")
 
     old_lm_head_tail = (
         "    // lm_head, followed by output multiplier\n"
@@ -1171,6 +1356,7 @@ def build_glimmer15_selfs(
     ctx_glimmer_helpers = "\n".join([
         "",
         '#include "llama-kv-cache-iswa.h"',
+        'extern "C" void qwen_vk_transpose_tensors_soa4(ggml_backend_t vk_be, ggml_tensor * const * tensors, size_t count) noexcept;',
         'extern "C" __attribute__((visibility("default"))) bool glimmer15_decode_needs_full_logits() noexcept {',
         "    return g_glimmer15_need_full_logits.load(std::memory_order_acquire);",
         "}",
@@ -1193,6 +1379,35 @@ def build_glimmer15_selfs(
         '        if (nm && std::strncmp(nm, "Vulkan", 6) == 0) return be;',
         "    }",
         "    return nullptr;",
+        "}",
+        'extern "C" __attribute__((visibility("default"))) void qwen_context_transpose_glimmer15_soa4(llama_context * ctx) noexcept {',
+        "    if (!ctx) return;",
+        "    ggml_backend_t vk_be = qwen_context_get_vk_backend(ctx);",
+        "    if (!vk_be) return;",
+        "    const llama_model & m = ctx->get_model();",
+        "    std::vector<ggml_tensor *> tensors;",
+        "    tensors.reserve(m.layers.size() * 8u + 4u);",
+        "    auto push_q = [&](ggml_tensor * t) {",
+        "        if (!t) return;",
+        "        if (t->type == GGML_TYPE_IQ2_XS || t->type == GGML_TYPE_IQ2_S ||",
+        "            t->type == GGML_TYPE_IQ3_XXS || t->type == GGML_TYPE_IQ4_XS) {",
+        "            tensors.push_back(t);",
+        "        }",
+        "    };",
+        "    push_q(m.output);",
+        "    for (const auto & ly : m.layers) {",
+        "        push_q(ly.wq);",
+        "        push_q(ly.wk);",
+        "        push_q(ly.wv);",
+        "        push_q(ly.wqkv_gate);",
+        "        push_q(ly.wo);",
+        "        push_q(ly.ffn_gate);",
+        "        push_q(ly.ffn_up);",
+        "        push_q(ly.ffn_down);",
+        "    }",
+        "    if (!tensors.empty()) {",
+        "        qwen_vk_transpose_tensors_soa4(vk_be, tensors.data(), tensors.size());",
+        "    }",
         "}",
         'extern "C" __attribute__((visibility("default"))) size_t qwen_context_swa_seq_get_size(llama_context * ctx, llama_seq_id seq_id) noexcept {',
         "    if (!ctx) return 0;",

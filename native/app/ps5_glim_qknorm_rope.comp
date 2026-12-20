@@ -1,0 +1,78 @@
+// SPDX-License-Identifier: MIT
+// PS5 gfx1013 1-Wave64 (64-thread) ZERO-barrier, ZERO-LDS fused Q (32h) + K (2h) QK-RMSNorm + RoPE
+// for Muse Glimmer 1.5 30B (head_dim == 128 = 64 consecutive vec2 pairs, LLAMA_ROPE_TYPE_NORM).
+// Replaces two 512-thread 2-LDS-barrier dispatches + 1 inter-Q/K pipeline barrier per layer with
+// a single pure-register Wave64 subgroupAdd + rotation kernel across all 52 layers.
+#version 450
+
+#extension GL_KHR_shader_subgroup_basic : enable
+#extension GL_KHR_shader_subgroup_arithmetic : enable
+
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant) uniform Parameters {
+    uint  n_tok;
+    uint  q_v2_off;
+    uint  q_h_v2_stride;
+    uint  q_t_v2_stride;
+    uint  k_v2_off;
+    uint  k_h_v2_stride;
+    uint  k_t_v2_stride;
+    uint  wq_v2_off;
+    uint  wk_v2_off;
+    uint  pos_off;
+    uint  d_v2_off;
+    uint  use_rope;
+    uint  n_rot_pairs;
+    float eps;
+    float theta_scale;
+    float freq_scale;
+    float attn_factor;
+} p;
+
+layout(binding = 0) readonly  buffer QInBuf { vec2 q_in[];   };
+layout(binding = 1) readonly  buffer KInBuf { vec2 k_in[];   };
+layout(binding = 2) readonly  buffer WqBuf  { vec2 wq[];     };
+layout(binding = 3) readonly  buffer WkBuf  { vec2 wk[];     };
+layout(binding = 4) readonly  buffer PosBuf { int  pos_in[]; };
+layout(binding = 5) writeonly buffer OutBuf { vec2 qk_out[]; };
+
+void main() {
+    const uint head_idx = gl_WorkGroupID.x;
+    const uint col      = gl_WorkGroupID.y;
+    if (head_idx >= 34u || col >= p.n_tok) {
+        return;
+    }
+    const uint lane = gl_SubgroupInvocationID;
+
+    vec2 xy;
+    vec2 w;
+    if (head_idx < 32u) {
+        xy = q_in[p.q_v2_off + col * p.q_t_v2_stride + head_idx * p.q_h_v2_stride + lane];
+        w  = wq[p.wq_v2_off + lane];
+    } else {
+        const uint kh = head_idx - 32u;
+        xy = k_in[p.k_v2_off + col * p.k_t_v2_stride + kh * p.k_h_v2_stride + lane];
+        w  = wk[p.wk_v2_off + lane];
+    }
+
+    const float sum_sq = subgroupAdd(dot(xy, xy));
+    const float sc     = inversesqrt(sum_sq * (1.0f / 128.0f) + p.eps);
+    xy = (xy * sc) * w;
+
+    if (p.use_rope != 0u && lane < p.n_rot_pairs) {
+        const int   pos_val = pos_in[p.pos_off + col];
+        const float theta   = p.freq_scale * (float(pos_val) * pow(p.theta_scale, float(lane)));
+        const float c       = cos(theta) * p.attn_factor;
+        const float s       = sin(theta) * p.attn_factor;
+        xy = vec2(xy.x * c - xy.y * s, xy.x * s + xy.y * c);
+    }
+
+    uint dst_idx;
+    if (head_idx < 32u) {
+        dst_idx = p.d_v2_off + col * 2048u + head_idx * 64u + lane;
+    } else {
+        dst_idx = p.d_v2_off + 2048u * p.n_tok + col * 128u + (head_idx - 32u) * 64u + lane;
+    }
+    qk_out[dst_idx] = xy;
+}

@@ -138,7 +138,7 @@
         qwen_api_opt::MtpSpeculativeDecoder mtp_decoder;
 #if defined(GLIMMER15_NATIVE_TITLE)
         prefix_cache.configure_ssd_store(
-            qwen_p3_ssd_prefix_dir, qwen_p3_ssd_prefix_enabled, n_ctx_live, configured_prefill_tokens, true, qwen4_kv_q8_0, false);
+            qwen_p3_ssd_prefix_dir, qwen_p3_ssd_prefix_enabled, n_ctx_live, configured_prefill_tokens, true, qwen4_kv_q8_0, false, qwen4_kv_v_q4_0);
 #elif defined(QWEN4_NATIVE_TITLE)
         prefix_cache.configure_ssd_store(
             qwen_p3_ssd_prefix_dir, qwen_p3_ssd_prefix_enabled, n_ctx_live, configured_prefill_tokens, false, qwen4_kv_q8_0, qwen4_multi_slot_32k);
@@ -221,6 +221,11 @@
             if (qwen_vk_prewarm_persistent_descriptors) {
                 qwen_vk_prewarm_persistent_descriptors();
             }
+#if defined(GLIMMER15_NATIVE_TITLE)
+            if (qwen_context_transpose_glimmer15_soa4) {
+                qwen_context_transpose_glimmer15_soa4(context);
+            }
+#endif
 #if defined(QWEN4_NATIVE_TITLE) || defined(GLIMMER15_NATIVE_TITLE)
             if (mtp_decoder.init(model, context, configured_n_ctx, configured_prefill_tokens, qwen4_mtp_speculative_enabled, qwen4_kv_q8_0)) {
                 prefix_cache.bind_mtp(&mtp_decoder);
@@ -246,7 +251,7 @@
 #if defined(GLIMMER15_NATIVE_TITLE)
             ex["title_id"] = "PPSA99195";
             ex["profile"] = "profile_b_resident";
-            ex["kv_type"] = qwen4_kv_q8_0 ? "q8_0" : "f16";
+            ex["kv_type"] = qwen4_kv_q8_0 ? (qwen4_kv_v_q4_0 ? "q8_0_q4_0" : "q8_0") : "f16";
             ex["embd_shard_magic"] = "MGEMQ801";
             ex["prefix_ssd_magic"] = "MGPXSSD1";
             ex["resident_trunk_layers"] = 52;
@@ -303,6 +308,14 @@
                 if (qwen_glim_fused_stats) {
                     qwen_glim_fused_stats(glimc);
                 }
+                std::uint64_t glima[4]{};
+                if (qwen_glim_stage_a_stats) {
+                    qwen_glim_stage_a_stats(glima);
+                }
+                std::uint64_t glimb[5]{};
+                if (qwen_glim_stage_b_stats) {
+                    qwen_glim_stage_b_stats(glimb);
+                }
                 ex["gdn_wave64_fusion"] = {
                     {"gdn_gates_dispatches", gdnc[0]},
                     {"gdn_inplace_dispatches", gdnc[1]},
@@ -313,7 +326,16 @@
                     {"mtp_shortlist_dispatches", (qwen_mtp_shortlist_dispatch_count ? qwen_mtp_shortlist_dispatch_count() : 0ull)},
                     {"glim_qkvg_fused_dispatches", glimc[0]},
                     {"glim_ffn_gu_fused_dispatches", glimc[1]},
-                    {"glim_mmv_4wave64_dispatches", glimc[2]}
+                    {"glim_mmv_4wave64_dispatches", glimc[2]},
+                    {"glim_pnp_3way_dispatches", glima[0]},
+                    {"glim_qknorm_rope_dispatches", glima[1]},
+                    {"glim_wo_gated_dispatches", glima[2]},
+                    {"glim_coalesced_fence_waits", glima[3]},
+                    {"glim_soa4_transposed_tensors", glimb[0]},
+                    {"glim_soa4_transposed_bytes", glimb[1]},
+                    {"glim_soa4_transpose_us", glimb[2]},
+                    {"glim_gemm_pkf16_dispatches", glimb[3]},
+                    {"glim_fgu_gemm_pkf16_dispatches", glimb[4]}
                 };
             }
             ex["vk_prefill_pipeline"] = {

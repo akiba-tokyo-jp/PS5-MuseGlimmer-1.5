@@ -120,6 +120,9 @@ def transform_candidate_entry(
         'extern "C" __attribute__((weak)) std::uint64_t qwen_argmax_margin_dispatch_count() noexcept;',
         'extern "C" __attribute__((weak)) std::uint64_t qwen_mtp_shortlist_dispatch_count() noexcept;',
         'extern "C" __attribute__((weak)) void qwen_glim_fused_stats(std::uint64_t * out3) noexcept;',
+        'extern "C" __attribute__((weak)) void qwen_glim_stage_a_stats(std::uint64_t * out4) noexcept;',
+        'extern "C" __attribute__((weak)) void qwen_glim_stage_b_stats(std::uint64_t * out5) noexcept;',
+        'extern "C" __attribute__((weak)) void qwen_context_transpose_glimmer15_soa4(llama_context *) noexcept;',
         'extern "C" __attribute__((weak)) void qwen_app_small_rows_select(bool);',
         'extern "C" __attribute__((weak)) void qwen_app_small_rows_stats(std::uint64_t *);',
         'extern "C" __attribute__((weak)) void qwen_app_row_cache_stats(std::uint64_t *);',
@@ -864,7 +867,9 @@ def transform_glimmer15_candidate_entry(
         "        std::uint32_t configured_prefill_tokens = 256u;\n"
         "        std::uint32_t target_moe_slots = 0u;\n"
         "        bool glimmer15_kv_q8_0 = true;\n"
-        "        bool & qwen4_kv_q8_0 = glimmer15_kv_q8_0;",
+        "        bool glimmer15_kv_v_q4_0 = true;\n"
+        "        bool & qwen4_kv_q8_0 = glimmer15_kv_q8_0;\n"
+        "        bool & qwen4_kv_v_q4_0 = glimmer15_kv_v_q4_0;",
         "glimmer15_default_ctx_32k_and_prefill_512",
     )
     out = _require_replace(
@@ -886,8 +891,9 @@ def transform_glimmer15_candidate_entry(
         "                }\n"
         '                if (cfg_j.contains("kv_type") && cfg_j.at("kv_type").is_string()) {\n'
         '                    const auto kvs = cfg_j.at("kv_type").get<std::string>();\n'
-        '                    if (kvs == "f16" || kvs == "fp16" || kvs == "F16" || kvs == "FP16") glimmer15_kv_q8_0 = false;\n'
-        '                    else if (kvs == "q8_0" || kvs == "q8" || kvs == "Q8_0" || kvs == "Q8") glimmer15_kv_q8_0 = true;',
+        '                    if (kvs == "f16" || kvs == "fp16" || kvs == "F16" || kvs == "FP16") { glimmer15_kv_q8_0 = false; glimmer15_kv_v_q4_0 = false; }\n'
+        '                    else if (kvs == "q8_0_q8_0" || kvs == "Q8_0_Q8_0" || kvs == "q8_q8") { glimmer15_kv_q8_0 = true; glimmer15_kv_v_q4_0 = false; }\n'
+        '                    else if (kvs == "q8_0" || kvs == "q8" || kvs == "Q8_0" || kvs == "Q8" || kvs == "q8_0_q4_0" || kvs == "Q8_0_Q4_0") { glimmer15_kv_q8_0 = true; glimmer15_kv_v_q4_0 = true; }',
         "glimmer15_configurable_kv_type",
     )
     out = _require_replace(
@@ -929,7 +935,7 @@ def transform_glimmer15_candidate_entry(
         "        ctx_params.n_ubatch = configured_prefill_tokens;\n"
         "        ctx_params.n_outputs_max = 8u;\n"
         "        ctx_params.type_k = glimmer15_kv_q8_0 ? GGML_TYPE_Q8_0 : GGML_TYPE_F16;\n"
-        "        ctx_params.type_v = glimmer15_kv_q8_0 ? GGML_TYPE_Q8_0 : GGML_TYPE_F16;\n"
+        "        ctx_params.type_v = glimmer15_kv_q8_0 ? (glimmer15_kv_v_q4_0 ? GGML_TYPE_Q4_0 : GGML_TYPE_Q8_0) : GGML_TYPE_F16;\n"
         "        ctx_params.kv_unified = true;\n"
         "        ctx_params.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_ENABLED;",
         "glimmer15_iswa_q8_kv_and_pld_outputs",
@@ -1419,6 +1425,7 @@ def build_link_command(
         for wrap_flag in (
             "--wrap=ggml_backend_sched_graph_compute_async",
             "--wrap=_Z21ggml_vk_graph_cleanupP23ggml_backend_vk_context",
+            "--wrap=_Z22ggml_vk_wait_for_fenceP23ggml_backend_vk_context",
             "--wrap=_Z15ggml_vk_upscaleP23ggml_backend_vk_contextRNSt3__110shared_ptrI17vk_context_structEEPK11ggml_tensorPS6_",
             "--wrap=_Z15ggml_vk_mul_matP23ggml_backend_vk_contextRNSt3__110shared_ptrI17vk_context_structEEPK11ggml_cgraphi",
             "--wrap=_Z18ggml_vk_mul_mat_idP23ggml_backend_vk_contextRNSt3__110shared_ptrI17vk_context_structEEPK11ggml_cgraphi",
@@ -2125,21 +2132,34 @@ def build_ps5_gdn_fused_spv_header(
     ]
     if llama_src is not None and (app_inc / "ps5_glim_ffn_gu.comp").is_file():
         vk_inc = f"-I{(llama_src / 'ggml/src/ggml-vulkan/vulkan-shaders').as_posix()}"
+        app_inc_flag = f"-I{app_inc.as_posix()}"
         fused_kernels.extend([
-            ("qwen_ps5_glim_ffn_gu_iq2_xs_c1_spv", "ps5_glim_ffn_gu.comp", [vk_inc, "-DDATA_A_IQ2_XS=1", "-DMAX_COLS=1"]),
-            ("qwen_ps5_glim_ffn_gu_iq2_xs_c5_spv", "ps5_glim_ffn_gu.comp", [vk_inc, "-DDATA_A_IQ2_XS=1", "-DMAX_COLS=5"]),
-            ("qwen_ps5_glim_ffn_gu_iq2_s_c1_spv",  "ps5_glim_ffn_gu.comp", [vk_inc, "-DDATA_A_IQ2_S=1",  "-DMAX_COLS=1"]),
-            ("qwen_ps5_glim_ffn_gu_iq2_s_c5_spv",  "ps5_glim_ffn_gu.comp", [vk_inc, "-DDATA_A_IQ2_S=1",  "-DMAX_COLS=5"]),
-            ("qwen_ps5_glim_qkvg_iq3_xxs_c1_spv",  "ps5_glim_qkvg.comp",   [vk_inc, "-DDATA_A_IQ3_XXS=1", "-DMAX_COLS=1"]),
-            ("qwen_ps5_glim_qkvg_iq3_xxs_c5_spv",  "ps5_glim_qkvg.comp",   [vk_inc, "-DDATA_A_IQ3_XXS=1", "-DMAX_COLS=5"]),
-            ("qwen_ps5_glim_qkvg_iq4_xs_c1_spv",   "ps5_glim_qkvg.comp",   [vk_inc, "-DDATA_A_IQ4_XS=1",  "-DMAX_COLS=1"]),
-            ("qwen_ps5_glim_qkvg_iq4_xs_c5_spv",   "ps5_glim_qkvg.comp",   [vk_inc, "-DDATA_A_IQ4_XS=1",  "-DMAX_COLS=5"]),
-            ("qwen_ps5_glim_mmv_iq2_xs_c1_spv",    "ps5_glim_mmv.comp",    [vk_inc, "-DDATA_A_IQ2_XS=1",  "-DMAX_COLS=1"]),
-            ("qwen_ps5_glim_mmv_iq2_xs_c5_spv",    "ps5_glim_mmv.comp",    [vk_inc, "-DDATA_A_IQ2_XS=1",  "-DMAX_COLS=5"]),
-            ("qwen_ps5_glim_mmv_iq3_xxs_c1_spv",   "ps5_glim_mmv.comp",    [vk_inc, "-DDATA_A_IQ3_XXS=1", "-DMAX_COLS=1"]),
-            ("qwen_ps5_glim_mmv_iq3_xxs_c5_spv",   "ps5_glim_mmv.comp",    [vk_inc, "-DDATA_A_IQ3_XXS=1", "-DMAX_COLS=5"]),
-            ("qwen_ps5_glim_mmv_iq4_xs_c1_spv",    "ps5_glim_mmv.comp",    [vk_inc, "-DDATA_A_IQ4_XS=1",  "-DMAX_COLS=1"]),
-            ("qwen_ps5_glim_mmv_iq4_xs_c5_spv",    "ps5_glim_mmv.comp",    [vk_inc, "-DDATA_A_IQ4_XS=1",  "-DMAX_COLS=5"]),
+            ("qwen_ps5_glim_ffn_gu_iq2_xs_c1_spv", "ps5_glim_ffn_gu.comp", [vk_inc, app_inc_flag, "-DDATA_A_IQ2_XS=1", "-DMAX_COLS=1"]),
+            ("qwen_ps5_glim_ffn_gu_iq2_xs_c5_spv", "ps5_glim_ffn_gu.comp", [vk_inc, app_inc_flag, "-DDATA_A_IQ2_XS=1", "-DMAX_COLS=5"]),
+            ("qwen_ps5_glim_ffn_gu_iq2_s_c1_spv",  "ps5_glim_ffn_gu.comp", [vk_inc, app_inc_flag, "-DDATA_A_IQ2_S=1",  "-DMAX_COLS=1"]),
+            ("qwen_ps5_glim_ffn_gu_iq2_s_c5_spv",  "ps5_glim_ffn_gu.comp", [vk_inc, app_inc_flag, "-DDATA_A_IQ2_S=1",  "-DMAX_COLS=5"]),
+            ("qwen_ps5_glim_qkvg_iq3_xxs_c1_spv",  "ps5_glim_qkvg.comp",   [vk_inc, app_inc_flag, "-DDATA_A_IQ3_XXS=1", "-DMAX_COLS=1"]),
+            ("qwen_ps5_glim_qkvg_iq3_xxs_c5_spv",  "ps5_glim_qkvg.comp",   [vk_inc, app_inc_flag, "-DDATA_A_IQ3_XXS=1", "-DMAX_COLS=5"]),
+            ("qwen_ps5_glim_qkvg_iq4_xs_c1_spv",   "ps5_glim_qkvg.comp",   [vk_inc, app_inc_flag, "-DDATA_A_IQ4_XS=1",  "-DMAX_COLS=1"]),
+            ("qwen_ps5_glim_qkvg_iq4_xs_c5_spv",   "ps5_glim_qkvg.comp",   [vk_inc, app_inc_flag, "-DDATA_A_IQ4_XS=1",  "-DMAX_COLS=5"]),
+            ("qwen_ps5_glim_mmv_iq2_xs_c1_spv",    "ps5_glim_mmv.comp",    [vk_inc, app_inc_flag, "-DDATA_A_IQ2_XS=1",  "-DMAX_COLS=1"]),
+            ("qwen_ps5_glim_mmv_iq2_xs_c5_spv",    "ps5_glim_mmv.comp",    [vk_inc, app_inc_flag, "-DDATA_A_IQ2_XS=1",  "-DMAX_COLS=5"]),
+            ("qwen_ps5_glim_mmv_iq3_xxs_c1_spv",   "ps5_glim_mmv.comp",    [vk_inc, app_inc_flag, "-DDATA_A_IQ3_XXS=1", "-DMAX_COLS=1"]),
+            ("qwen_ps5_glim_mmv_iq3_xxs_c5_spv",   "ps5_glim_mmv.comp",    [vk_inc, app_inc_flag, "-DDATA_A_IQ3_XXS=1", "-DMAX_COLS=5"]),
+            ("qwen_ps5_glim_mmv_iq4_xs_c1_spv",    "ps5_glim_mmv.comp",    [vk_inc, app_inc_flag, "-DDATA_A_IQ4_XS=1",  "-DMAX_COLS=1"]),
+            ("qwen_ps5_glim_mmv_iq4_xs_c5_spv",    "ps5_glim_mmv.comp",    [vk_inc, app_inc_flag, "-DDATA_A_IQ4_XS=1",  "-DMAX_COLS=5"]),
+            ("qwen_ps5_glim_wog_iq2_xs_c1_spv",    "ps5_glim_mmv.comp",    [vk_inc, app_inc_flag, "-DDATA_A_IQ2_XS=1",  "-DHAS_GATE=1", "-DMAX_COLS=1"]),
+            ("qwen_ps5_glim_wog_iq2_xs_c5_spv",    "ps5_glim_mmv.comp",    [vk_inc, app_inc_flag, "-DDATA_A_IQ2_XS=1",  "-DHAS_GATE=1", "-DMAX_COLS=5"]),
+            ("qwen_ps5_glim_wog_iq3_xxs_c1_spv",   "ps5_glim_mmv.comp",    [vk_inc, app_inc_flag, "-DDATA_A_IQ3_XXS=1", "-DHAS_GATE=1", "-DMAX_COLS=1"]),
+            ("qwen_ps5_glim_wog_iq3_xxs_c5_spv",   "ps5_glim_mmv.comp",    [vk_inc, app_inc_flag, "-DDATA_A_IQ3_XXS=1", "-DHAS_GATE=1", "-DMAX_COLS=5"]),
+            ("qwen_ps5_glim_wog_iq4_xs_c1_spv",    "ps5_glim_mmv.comp",    [vk_inc, app_inc_flag, "-DDATA_A_IQ4_XS=1",  "-DHAS_GATE=1", "-DMAX_COLS=1"]),
+            ("qwen_ps5_glim_wog_iq4_xs_c5_spv",    "ps5_glim_mmv.comp",    [vk_inc, app_inc_flag, "-DDATA_A_IQ4_XS=1",  "-DHAS_GATE=1", "-DMAX_COLS=5"]),
+            ("qwen_ps5_glim_gemm_iq2_xs_spv",      "ps5_glim_gemm_soa.comp",     [vk_inc, app_inc_flag, "-DDATA_A_IQ2_XS=1"]),
+            ("qwen_ps5_glim_gemm_iq2_s_spv",       "ps5_glim_gemm_soa.comp",     [vk_inc, app_inc_flag, "-DDATA_A_IQ2_S=1"]),
+            ("qwen_ps5_glim_gemm_iq3_xxs_spv",     "ps5_glim_gemm_soa.comp",     [vk_inc, app_inc_flag, "-DDATA_A_IQ3_XXS=1"]),
+            ("qwen_ps5_glim_gemm_iq4_xs_spv",      "ps5_glim_gemm_soa.comp",     [vk_inc, app_inc_flag, "-DDATA_A_IQ4_XS=1"]),
+            ("qwen_ps5_glim_pnp_eq6656_spv",       "ps5_glim_pnp.comp",    []),
+            ("qwen_ps5_glim_qknorm_rope_spv",      "ps5_glim_qknorm_rope.comp", []),
         ])
     lines = ["#pragma once", "#include <cstddef>", "#include <cstdint>", ""]
     for sym, fname, extra_args in fused_kernels:
@@ -4586,6 +4606,7 @@ def transform_vk_buffers_uma_stream_read(vk_buffers_text: str) -> str:
         "} // namespace",
         "",
         'extern "C" void qwen_vk_init_continuous_decode_buffers(bool enable_mtp_slice) noexcept;',
+        'extern "C" void qwen_glim_begin_graph_pass(bool is_decode) noexcept;',
         "static ggml_backend_vk_context * qwen_sched_find_vk_ctx(ggml_backend_sched_t sched, ggml_backend_t * out_backend) noexcept;",
         "static bool qwen_sched_uses_backend(ggml_backend_sched_t sched, ggml_backend_t target) noexcept;",
         "static bool qwen_try_run_continuous_decode_sched(",
@@ -4679,6 +4700,7 @@ def transform_vk_buffers_uma_stream_read(vk_buffers_text: str) -> str:
         "                g_qwen_vk_prewarmed_sets.store(vk_ctx->descriptor_sets.size(), std::memory_order_relaxed);",
         "            }",
         "            const bool is_dec = qwen_app_route_is_decode();",
+        "            qwen_glim_begin_graph_pass(is_dec);",
         "            const uint32_t base = is_dec ? 0u : kQwenPrefillDescBase;",
         "            vk_ctx->last_total_flops = 0;",
         "            vk_ctx->descriptor_set_idx = base;",

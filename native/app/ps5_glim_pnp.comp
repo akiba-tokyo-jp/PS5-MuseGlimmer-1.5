@@ -1,0 +1,109 @@
+// SPDX-License-Identifier: MIT
+// PS5 gfx1013 8-Wave64 (512-thread) 3-way fused Post-RMSNorm + Residual Add + Next Pre-RMSNorm
+// specialized for Muse Glimmer 1.5 30B (ncols == 6656 = 13 x 512 exact VGPR-resident floats/lane).
+// Eliminates 104 full-width RMSNorm kernel launches, 104 full-GPU pipeline barriers, and
+// 104 [6656, N] global-memory roundtrips per step across both Prefill and Decode.
+#version 450
+
+#extension GL_EXT_control_flow_attributes : enable
+#extension GL_KHR_shader_subgroup_basic : enable
+#extension GL_KHR_shader_subgroup_arithmetic : enable
+
+layout(local_size_x = 512, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant) uniform Parameters {
+    uint  n_cols;
+    uint  x_off;
+    uint  x_stride;
+    uint  w1_off;
+    uint  rin_off;
+    uint  rin_stride;
+    uint  w2_off;
+    uint  d_off;
+    float eps1;
+    float eps2;
+} p;
+
+layout(binding = 0) readonly  buffer XBuf   { float data_x[];   };
+layout(binding = 1) readonly  buffer W1Buf  { float data_w1[];  };
+layout(binding = 2) readonly  buffer RinBuf { float data_rin[]; };
+layout(binding = 3) readonly  buffer W2Buf  { float data_w2[];  };
+layout(binding = 4) writeonly buffer DstBuf { float data_dst[]; };
+
+shared float sumsh1[8];
+shared float sumsh2[8];
+
+float reduce512_pass1(const float val) {
+    const float ws = subgroupAdd(val);
+    if (gl_SubgroupInvocationID == 0u) {
+        sumsh1[gl_SubgroupID] = ws;
+    }
+    barrier();
+    if (gl_SubgroupID == 0u) {
+        const float s = (gl_SubgroupInvocationID < 8u) ? sumsh1[gl_SubgroupInvocationID] : 0.0f;
+        const float total = subgroupAdd(s);
+        if (gl_SubgroupInvocationID == 0u) {
+            sumsh1[0] = total;
+        }
+    }
+    barrier();
+    return sumsh1[0];
+}
+
+float reduce512_pass2(const float val) {
+    const float ws = subgroupAdd(val);
+    if (gl_SubgroupInvocationID == 0u) {
+        sumsh2[gl_SubgroupID] = ws;
+    }
+    barrier();
+    if (gl_SubgroupID == 0u) {
+        const float s = (gl_SubgroupInvocationID < 8u) ? sumsh2[gl_SubgroupInvocationID] : 0.0f;
+        const float total = subgroupAdd(s);
+        if (gl_SubgroupInvocationID == 0u) {
+            sumsh2[0] = total;
+        }
+    }
+    barrier();
+    return sumsh2[0];
+}
+
+void main() {
+    const uint col = gl_WorkGroupID.x;
+    if (col >= p.n_cols) {
+        return;
+    }
+    const uint tid    = gl_LocalInvocationID.x;
+    const uint x_base = p.x_off + col * p.x_stride;
+    const uint r_base = p.rin_off + col * p.rin_stride;
+
+    float xv[13];
+    float rv[13];
+    float sum1 = 0.0f;
+    [[unroll]] for (uint j = 0u; j < 13u; ++j) {
+        const uint k = tid + 512u * j;
+        const float x = data_x[x_base + k];
+        xv[j] = x;
+        rv[j] = data_rin[r_base + k];
+        sum1  = fma(x, x, sum1);
+    }
+
+    const float sc1     = inversesqrt(reduce512_pass1(sum1) * (1.0f / 6656.0f) + p.eps1);
+    const uint  d0_base = p.d_off + col * 6656u;
+
+    float sum2 = 0.0f;
+    [[unroll]] for (uint j = 0u; j < 13u; ++j) {
+        const uint  k = tid + 512u * j;
+        const float u = fma(xv[j] * sc1, data_w1[p.w1_off + k], rv[j]);
+        xv[j] = u;
+        data_dst[d0_base + k] = u;
+        sum2 = fma(u, u, sum2);
+    }
+
+    const float sc2     = inversesqrt(reduce512_pass2(sum2) * (1.0f / 6656.0f) + p.eps2);
+    const uint  d1_base = p.d_off + (p.n_cols + col) * 6656u;
+
+    [[unroll]] for (uint j = 0u; j < 13u; ++j) {
+        const uint k = tid + 512u * j;
+        data_dst[d1_base + k] = (xv[j] * sc2) * data_w2[p.w2_off + k];
+    }
+}

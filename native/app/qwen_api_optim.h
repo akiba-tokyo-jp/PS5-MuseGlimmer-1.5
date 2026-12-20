@@ -2140,9 +2140,11 @@ struct PrefixCacheHelper {
 
     std::array<qwen_api_opt::PrefixSlot, kMaxSlots> slots_{};
     bool kv_q8_ = false;
+    bool kv_v_q4_ = false;
     bool multi_branch_32k_ = false;
-    void configure_context_sizing(std::uint32_t n_ctx, bool kv_q8 = false, bool multi_branch_32k = false) noexcept {
+    void configure_context_sizing(std::uint32_t n_ctx, bool kv_q8 = false, bool multi_branch_32k = false, bool kv_v_q4 = false) noexcept {
         kv_q8_ = kv_q8;
+        kv_v_q4_ = kv_q8 && kv_v_q4;
         multi_branch_32k_ = multi_branch_32k;
         live_prompt_swa_buf_.set_large_sizing(64u << 20, 2u << 20);
         if (n_ctx <= 4096u) {
@@ -2152,12 +2154,13 @@ struct PrefixCacheHelper {
             slots_[3].state_buf.set_large_sizing(80u << 20, 2u << 20);
         } else {
 #if defined(GLIMMER15_NATIVE_TITLE)
-            // 3:1 ISWA Q8_0 KV state: 39 SWA layers fixed (~50 MiB) + 13 Global layers (~7 KiB/tok).
-            // slots_[0] and slots_[1] can grow dynamically across Direct RAM (>=1024 MiB floor) or
-            // Flexible RAM (>=272 MiB reserve); slots_[2] holds compact Direct-RAM prefixes (<=64 MiB).
-            const std::size_t global_kv_mib =
-                (std::size_t(n_ctx) * (kv_q8 ? 8ull : 15ull) + 1023ull) / 1024ull;
-            const std::size_t slot0_mib = std::max<std::size_t>(256ull, (60ull + global_kv_mib + 1ull) & ~std::size_t(1ull));
+            // 3:1 ISWA asymmetric K=Q8_0/V=Q4_0 (377.6 MiB @ 64K: 39.6 MiB SWA + ~5.3 KiB/tok Global)
+            // or symmetric Q8_0 KV state (493.8 MiB @ 64K: 51.8 MiB SWA + ~7.0 KiB/tok Global).
+            const std::size_t bytes_per_k_tok = kv_q8 ? (kv_v_q4_ ? 6ull : 8ull) : 15ull;
+            const std::size_t swa_base_mib    = kv_q8 ? (kv_v_q4_ ? 46ull : 60ull) : 104ull;
+            const std::size_t global_kv_mib   =
+                (std::size_t(n_ctx) * bytes_per_k_tok + 1023ull) / 1024ull;
+            const std::size_t slot0_mib = std::max<std::size_t>(256ull, (swa_base_mib + global_kv_mib + 1ull) & ~std::size_t(1ull));
             slots_[0].state_buf.set_large_sizing(slot0_mib << 20, 2u << 20);
             slots_[1].state_buf.set_large_sizing(256u << 20, 2u << 20);
             slots_[2].state_buf.set_large_sizing(64u << 20, 2u << 20);
@@ -2294,6 +2297,7 @@ struct PrefixCacheHelper {
     bool ssd_enabled_ = false;
     bool ssd_spill_on_evict_ = false;
     bool ssd_kv_q8_ = false;
+    bool ssd_kv_v_q4_ = false;
     std::string ssd_dir_;
     std::uint32_t ssd_n_ctx_ = 0;
     std::uint32_t ssd_canon_chunk_ = 128;
@@ -2556,11 +2560,13 @@ struct PrefixCacheHelper {
 
     void configure_ssd_store(const std::string & dir, bool enabled, std::uint32_t n_ctx,
                              std::uint32_t canon_chunk = 128u, bool spill_on_evict = false,
-                             bool kv_q8 = false, bool multi_branch_32k = false) noexcept {
-        configure_context_sizing(n_ctx, kv_q8, multi_branch_32k);
+                             bool kv_q8 = false, bool multi_branch_32k = false,
+                             bool kv_v_q4 = false) noexcept {
+        configure_context_sizing(n_ctx, kv_q8, multi_branch_32k, kv_v_q4);
         ssd_enabled_ = enabled && !dir.empty();
         ssd_spill_on_evict_ = spill_on_evict;
         ssd_kv_q8_ = kv_q8;
+        ssd_kv_v_q4_ = kv_q8 && kv_v_q4;
         ssd_dir_ = dir;
         ssd_n_ctx_ = n_ctx;
         ssd_canon_chunk_ = canon_chunk;
@@ -2588,6 +2594,7 @@ struct PrefixCacheHelper {
                 std::memcmp(hdr.magic, kSsdPrefixMagic, 8) != 0 ||
                 hdr.version != 1u ||
                 (((hdr.reserved0 & 2u) != 0u) != ssd_kv_q8_) ||
+                (((hdr.reserved0 & 4u) != 0u) != ssd_kv_v_q4_) ||
                 hdr.n_ctx != ssd_n_ctx_ ||
                 hdr.canon_chunk != ssd_canon_chunk_ ||
                 hdr.token_count == 0u || hdr.token_count > ssd_n_ctx_ ||
@@ -2683,7 +2690,7 @@ struct PrefixCacheHelper {
         hdr.kind = slot.kind;
         hdr.has_logits = (lg_ptr != nullptr) ? 1u : 0u;
         hdr.canonical_32 = slot.canonical_32 ? 1u : 0u;
-        hdr.reserved0 = static_cast<std::uint8_t>((write_mtp ? 1u : 0u) | (ssd_kv_q8_ ? 2u : 0u));
+        hdr.reserved0 = static_cast<std::uint8_t>((write_mtp ? 1u : 0u) | (ssd_kv_q8_ ? 2u : 0u) | (ssd_kv_v_q4_ ? 4u : 0u));
         hdr.n_ctx = ssd_n_ctx_;
         hdr.canon_chunk = ssd_canon_chunk_;
         hdr.min_pos = slot.min_pos;
