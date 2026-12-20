@@ -289,6 +289,8 @@
                 {"live_kv_reused_tokens", prefix_cache.stats.live_kv_reused_tokens},
                 {"live_swa_restores", prefix_cache.stats.live_swa_restores},
                 {"live_kv_cached_tokens", prefix_cache.live_kv_token_count()},
+                {"bpe_prefix_hits", prefix_cache.stats.bpe_prefix_hits},
+                {"bpe_reused_tokens", prefix_cache.stats.bpe_reused_tokens},
                 {"available_direct_bytes", qwen_api_opt::query_available_direct_bytes()},
                 {"available_flexible_bytes", qwen_api_opt::query_available_flexible_bytes()}
             };
@@ -519,6 +521,8 @@
                     {"ngram_accepted", mtp_decoder.stats_.ngram_accepted},
                     {"multi_accept_steps", mtp_decoder.stats_.multi_accept_steps},
                     {"width4_accept_steps", mtp_decoder.stats_.width4_accept_steps},
+                    {"tree_branch_steps", mtp_decoder.stats_.tree_branch_steps},
+                    {"tree_branch_rescues", mtp_decoder.stats_.tree_branch_rescues},
                     {"ckpt_vk_batches", ckpt_st[2]},
                     {"ckpt_vk_tensors", ckpt_st[3]},
                     {"ckpt_individual_fallbacks", ckpt_st[4]}
@@ -612,7 +616,15 @@
             }
 
             const auto t0 = qwen_app::ProfileClock::now();
+#if defined(GLIMMER15_NATIVE_TITLE)
+            const auto prompt_tokens = prefix_cache.tokenize_cached(
+                *engine,
+                job->req.rendered_prompt,
+                job->req.rendered_prefix,
+                job->req.rendered_system_prefix);
+#else
             const auto prompt_tokens = engine->tokenize(job->req.rendered_prompt);
+#endif
             job->metrics.prompt_tokens = prompt_tokens;
             job->metrics.tokenize_ms = double(qwen_app::profile_elapsed_ns(t0)) / 1e6;
 

@@ -930,6 +930,7 @@ def transform_glimmer15_candidate_entry(
         "        ctx_params.n_outputs_max = 8u;\n"
         "        ctx_params.type_k = glimmer15_kv_q8_0 ? GGML_TYPE_Q8_0 : GGML_TYPE_F16;\n"
         "        ctx_params.type_v = glimmer15_kv_q8_0 ? GGML_TYPE_Q8_0 : GGML_TYPE_F16;\n"
+        "        ctx_params.kv_unified = true;\n"
         "        ctx_params.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_ENABLED;",
         "glimmer15_iswa_q8_kv_and_pld_outputs",
     )

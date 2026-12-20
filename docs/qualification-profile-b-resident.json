@@ -1,6 +1,6 @@
 {
   "schema": "ps5-glimmer15-live-qualification-v1",
-  "qualified_utc": "2026-12-20T13:14:13.638080+00:00",
+  "qualified_utc": "2026-12-20T15:50:12.905770+00:00",
   "title_id": "PPSA99195",
   "port": 8088,
   "model_id": "muse-glimmer-1.5-30b",
@@ -19,10 +19,10 @@
   "health_ok": true,
   "web_ui_ok": true,
   "startup_timings": {
-    "backend_init_ms": 83.749341,
-    "context_init_ms": 1274.320178,
-    "model_load_ms": 10247.128019,
-    "startup_to_ready_ms": 163845.149684
+    "backend_init_ms": 82.991029,
+    "context_init_ms": 1276.615967,
+    "model_load_ms": 10271.7435,
+    "startup_to_ready_ms": 163875.152823
   },
   "memory_headroom": {
     "available_direct_bytes": 1128398848,
@@ -38,39 +38,39 @@
     "safety_floors_passed": true
   },
   "headline_throughput": {
-    "distinct_decode_en_256_tok_per_s": 21.25,
-    "distinct_decode_ja_sse_256_tok_per_s": 25.7,
-    "reasoning_to_self_decode_tok_per_s": 22.27,
-    "pld_width4_json_patch_decode_tok_per_s": 41.75,
+    "distinct_decode_en_256_tok_per_s": 21.33,
+    "distinct_decode_ja_sse_256_tok_per_s": 26.15,
+    "reasoning_to_self_decode_tok_per_s": 22.55,
+    "pld_width4_json_patch_decode_tok_per_s": 46.17,
     "cold_prefill_sweep": [
       {
         "label": "PF512",
         "prompt_tokens": 1388,
-        "prefill_ms": 9091.13,
-        "prefill_tokens_per_second": 152.68,
-        "ttft_ms": 9108.82,
+        "prefill_ms": 9092.89,
+        "prefill_tokens_per_second": 152.65,
+        "ttft_ms": 9102.87,
         "generated_tokens": 67,
-        "decode_tokens_per_second": 23.95,
+        "decode_tokens_per_second": 24.85,
         "output_preview": "1323"
       },
       {
         "label": "PF2K",
         "prompt_tokens": 4998,
-        "prefill_ms": 32675.25,
-        "prefill_tokens_per_second": 152.96,
-        "ttft_ms": 32728.53,
+        "prefill_ms": 32686.36,
+        "prefill_tokens_per_second": 152.91,
+        "ttft_ms": 32713.58,
         "generated_tokens": 55,
-        "decode_tokens_per_second": 25.16,
+        "decode_tokens_per_second": 26.48,
         "output_preview": "2309"
       },
       {
         "label": "PF4K",
         "prompt_tokens": 10183,
-        "prefill_ms": 69867.22,
-        "prefill_tokens_per_second": 145.75,
-        "ttft_ms": 69973.52,
+        "prefill_ms": 69861.93,
+        "prefill_tokens_per_second": 145.76,
+        "ttft_ms": 69914.54,
         "generated_tokens": 97,
-        "decode_tokens_per_second": 22.8,
+        "decode_tokens_per_second": 23.28,
         "output_preview": "3737"
       }
     ]
@@ -78,38 +78,38 @@
   "benchmarks": {
     "bench1_cold_en_sustained_256": {
       "server_metrics": {
-        "decode_ms": 30064.831275,
-        "decode_tokens_per_second": 21.2540690534775,
+        "decode_ms": 29960.405963,
+        "decode_tokens_per_second": 21.3281489172457,
         "generated_tokens": 640,
-        "prefill_ms": 2056.670084,
+        "prefill_ms": 2088.780255,
         "prompt_tokens": 243,
-        "tokenize_ms": 3.574666,
-        "total_ms": 32194.544745,
-        "ttft_ms": 2065.129004
+        "tokenize_ms": 1.797677,
+        "total_ms": 32133.814793,
+        "ttft_ms": 2095.581984
       },
       "usage": {
         "completion_tokens": 640,
         "prompt_tokens": 243,
         "total_tokens": 883
       },
-      "client_wall_ms": 32195.52,
+      "client_wall_ms": 32134.79,
       "reasoning_preview": "We need detailed 5-point technical analysis explaining how... Likely user wants technical analysis. This is presumably about some model? 52-layer 30B dense Transformer... Probably fabricated? Need answer thoroughly concisely. Probably it's ",
       "output_preview": "A 30B decode workload is not compute-bound. It is **weight-streaming bound**. At batch=1, autoregressive decoding does ~1 token of FLOPs per ~30B parameter accesses. The theoretical optimum is:\n\n`Token time ≈ Model weight bytes / Memory bandwidth`\n\nEverything in this design is optimized to minimize "
     },
     "bench2a_ja_sse_turn1_256": {
       "chunks": 314,
       "saw_done": true,
-      "client_ttft_ms": 2288.77,
-      "client_total_ms": 14612.91,
+      "client_ttft_ms": 2273.13,
+      "client_total_ms": 14393.13,
       "server_metrics": {
-        "decode_ms": 12412.240705,
-        "decode_tokens_per_second": 25.700436172777234,
+        "decode_ms": 12200.194369,
+        "decode_tokens_per_second": 26.147124410620936,
         "generated_tokens": 320,
-        "prefill_ms": 2183.553248,
+        "prefill_ms": 2179.083954,
         "prompt_tokens": 278,
-        "tokenize_ms": 6.875579,
-        "total_ms": 14612.059887,
-        "ttft_ms": 2192.534496
+        "tokenize_ms": 3.41606,
+        "total_ms": 14392.317355,
+        "ttft_ms": 2184.806627
       },
       "usage": {
         "completion_tokens": 320,
@@ -121,95 +121,95 @@
     "bench2b_ja_multiturn_prefix_reuse": {
       "chunks": 186,
       "saw_done": true,
-      "client_ttft_ms": 2546.21,
-      "client_total_ms": 10561.72,
+      "client_ttft_ms": 2519.08,
+      "client_total_ms": 10381.1,
       "server_metrics": {
-        "decode_ms": 8110.214059,
-        "decode_tokens_per_second": 23.55054978950217,
+        "decode_ms": 7942.984638,
+        "decode_tokens_per_second": 24.04637660838946,
         "generated_tokens": 192,
-        "prefill_ms": 2428.00107,
+        "prefill_ms": 2418.70814,
         "prompt_tokens": 563,
-        "tokenize_ms": 7.312029,
-        "total_ms": 10560.882665,
-        "ttft_ms": 2437.387736
+        "tokenize_ms": 2.778585,
+        "total_ms": 10380.196847,
+        "ttft_ms": 2423.792938
       },
       "reused_tokens": 276,
       "hit_kind": 3,
-      "restore_ms": 0.245608,
+      "restore_ms": 0.245928,
       "output_preview": "32Kコンテキスト維持に最も効くのは(2) 3:1 Interleaved SWA KVキャッシュです。SWAによりKVキャッシュを圧縮し、32K分の履歴を16GB GDDR6に常駐させつつ、(1)非対称imatrix量子化によるモデル本体の圧縮と組み合わせることで、SSDストリーミング無し"
     },
     "bench3_cold_prefill_sweep": [
       {
         "label": "PF512",
         "prompt_tokens": 1388,
-        "prefill_ms": 9091.13,
-        "prefill_tokens_per_second": 152.68,
-        "ttft_ms": 9108.82,
+        "prefill_ms": 9092.89,
+        "prefill_tokens_per_second": 152.65,
+        "ttft_ms": 9102.87,
         "generated_tokens": 67,
-        "decode_tokens_per_second": 23.95,
+        "decode_tokens_per_second": 24.85,
         "output_preview": "1323"
       },
       {
         "label": "PF2K",
         "prompt_tokens": 4998,
-        "prefill_ms": 32675.25,
-        "prefill_tokens_per_second": 152.96,
-        "ttft_ms": 32728.53,
+        "prefill_ms": 32686.36,
+        "prefill_tokens_per_second": 152.91,
+        "ttft_ms": 32713.58,
         "generated_tokens": 55,
-        "decode_tokens_per_second": 25.16,
+        "decode_tokens_per_second": 26.48,
         "output_preview": "2309"
       },
       {
         "label": "PF4K",
         "prompt_tokens": 10183,
-        "prefill_ms": 69867.22,
-        "prefill_tokens_per_second": 145.75,
-        "ttft_ms": 69973.52,
+        "prefill_ms": 69861.93,
+        "prefill_tokens_per_second": 145.76,
+        "ttft_ms": 69914.54,
         "generated_tokens": 97,
-        "decode_tokens_per_second": 22.8,
+        "decode_tokens_per_second": 23.28,
         "output_preview": "3737"
       }
     ],
     "bench4_atem_to_self_reasoning": {
       "enable_thinking": true,
       "server_metrics": {
-        "decode_ms": 40184.460065,
-        "decode_tokens_per_second": 22.272291292512108,
+        "decode_ms": 39684.438535,
+        "decode_tokens_per_second": 22.55292081833658,
         "generated_tokens": 896,
-        "prefill_ms": 1595.39431,
+        "prefill_ms": 1606.905328,
         "prompt_tokens": 226,
-        "tokenize_ms": 3.48117,
-        "total_ms": 41792.59231,
-        "ttft_ms": 1600.904812
+        "tokenize_ms": 1.787173,
+        "total_ms": 41302.573751,
+        "ttft_ms": 1610.376394
       },
       "usage": {
         "completion_tokens": 896,
         "prompt_tokens": 226,
         "total_tokens": 1122
       },
-      "client_wall_ms": 41793.79,
+      "client_wall_ms": 41303.63,
       "reasoning_preview": "52層のうち39層がSWA(2048トークン)、13層がGlobal(32768トークン)で、1層1トークンあたりのQ8_0 KVが544バイトのとき、32768コンテキスト時のKVキャッシュ合計は何MiBになりますか？計算過程を示して正確に答えてください。\n\nWe need to answer in Japanese presumably. User asks: 52 layers, 39 layers SWA (2048 tokens), 13 layers Global (32768 tokens), 1 layer 1 token Q8_0 KV is 544 bytes, when ",
       "content_preview": ""
     },
     "bench5_width4_pld_json_edit": {
       "server_metrics": {
-        "decode_ms": 8598.782945,
-        "decode_tokens_per_second": 41.750094437347144,
+        "decode_ms": 7775.594926,
+        "decode_tokens_per_second": 46.17010060536685,
         "generated_tokens": 360,
-        "prefill_ms": 3500.874462,
+        "prefill_ms": 3493.800585,
         "prompt_tokens": 539,
-        "tokenize_ms": 6.120313,
-        "total_ms": 12113.461809,
-        "ttft_ms": 3508.825408
+        "tokenize_ms": 3.174541,
+        "total_ms": 11280.467593,
+        "ttft_ms": 3499.008227
       },
       "usage": {
         "completion_tokens": 360,
         "prompt_tokens": 539,
         "total_tokens": 899
       },
-      "client_wall_ms": 12114.45,
-      "pld_ngram_drafts_delta": 260,
-      "pld_ngram_accepted_delta": 254,
+      "client_wall_ms": 11281.51,
+      "pld_ngram_drafts_delta": 265,
+      "pld_ngram_accepted_delta": 258,
       "pld_width4_accept_steps_delta": 63,
       "port_8088_applied": true,
       "output_preview": "{\n  \"service_name\": \"ps5-glimmer15-agent-router\",\n  \"title_id\": \"PPSA99195\",\n  \"listen_bind\": \"0.0.0.0\",\n  \"listen_port\": 8088,\n  \"architecture\": \"muse-glimmer\",\n  \"resident_banks\": [\n    {\"bank_id\": 0, \"max_mib\": 1987, \"residency\": \"GDDR6_DIRECT\", \"verified\": true},\n    {\"bank_id\": 1, \"max_mib\": 19"
@@ -217,16 +217,16 @@
     "bench6_atem_gbnf_agent_tool_loop": {
       "turn1_sse_tool_call": {
         "finish_reason": "tool_calls",
-        "client_ttft_ms": 6700.33,
+        "client_ttft_ms": 6588.1,
         "server_metrics": {
-          "decode_ms": 2680.466711,
-          "decode_tokens_per_second": 25.74178583037064,
+          "decode_ms": 2576.702927,
+          "decode_tokens_per_second": 26.77840711747676,
           "generated_tokens": 70,
-          "prefill_ms": 3950.634807,
+          "prefill_ms": 3946.705241,
           "prompt_tokens": 615,
-          "tokenize_ms": 9.413207,
-          "total_ms": 6699.229538,
-          "ttft_ms": 3962.106054
+          "tokenize_ms": 4.82612,
+          "total_ms": 6587.191662,
+          "ttft_ms": 3953.681774
         },
         "tool_name": "query_ps5_runtime_telemetry",
         "parsed_arguments": {
@@ -236,19 +236,19 @@
       },
       "turn2_tool_result_synthesis": {
         "server_metrics": {
-          "decode_ms": 4719.479805,
-          "decode_tokens_per_second": 20.976888150917727,
-          "generated_tokens": 100,
-          "prefill_ms": 870.518587,
+          "decode_ms": 4676.321686,
+          "decode_tokens_per_second": 21.384328691368815,
+          "generated_tokens": 101,
+          "prefill_ms": 862.269111,
           "prompt_tokens": 781,
-          "tokenize_ms": 13.252726,
-          "total_ms": 5659.821532,
-          "ttft_ms": 886.378382
+          "tokenize_ms": 2.436113,
+          "total_ms": 5597.056554,
+          "ttft_ms": 866.974392
         },
         "reused_tokens": 684,
         "hit_kind": 3,
-        "client_wall_ms": 5660.9,
-        "output_preview": "PPSA99195 のランタイムテレメトリを取得しました。\n\n**タイトルID:** PPSA99195  \n**ポート:** 8088  \n**プロファイル:** profile_b_resident  \n**ステータス:** healthy\n\n**メモリ空き容量:**\n- Direct RAM: **1076.1 MiB**\n- Flexible RAM: **395.0 MiB**\n\n**常駐トランクレイヤー:** 52"
+        "client_wall_ms": 5598.21,
+        "output_preview": "**ランタイムテレメトリ取得結果**\n\n- **Title ID:** PPSA99195\n- **ポート:** 8088\n- **プロファイル:** profile_b_resident\n- **ステータス:** healthy\n\n**メモリ空き容量:**\n- **Direct RAM:** 1076.1 MiB\n- **Flexible RAM:** 395.0 MiB\n\n**常駐トランクレイヤー:** 52"
       }
     }
   },
@@ -257,6 +257,8 @@
     "prefix_cache": {
       "available_direct_bytes": 1128398848,
       "available_flexible_bytes": 414187520,
+      "bpe_prefix_hits": 4,
+      "bpe_reused_tokens": 1068,
       "captures": 9,
       "direct_mapped_bytes": 37748736,
       "exact_hits": 0,
@@ -264,11 +266,11 @@
       "full_slot_tokens": 0,
       "last_capture_ms": 0.0,
       "last_hit_kind": 3,
-      "last_restore_ms": 0.123486,
+      "last_restore_ms": 0.130301,
       "last_reused_tokens": 684,
       "last_ssd_load_ms": 0.0,
-      "last_ssd_save_ms": 38.19408,
-      "live_kv_cached_tokens": 881,
+      "last_ssd_save_ms": 38.439848,
+      "live_kv_cached_tokens": 882,
       "live_kv_hits": 9,
       "live_kv_reused_tokens": 1488,
       "live_swa_restores": 0,
@@ -288,21 +290,21 @@
     "shader_cache": {
       "configured_enabled": true,
       "enabled_instances": 2,
-      "hits": 116,
-      "misses": 0,
+      "hits": 110,
+      "misses": 3,
       "profile_cache_id": "ps5-glimmer15-cumulative-compute-gl2-cache-fastwait-d60e61b0912be441",
-      "puts_done": 0,
-      "puts_queued": 0,
+      "puts_done": 6,
+      "puts_queued": 6,
       "scoped_driver_id": "5efd06cf13bf31dc0008d9048f5539ec"
     },
     "row_cache_and_small_rows": {
       "joined_kv_graph_hits": 0,
       "precast_graph_hits": 0,
-      "row_cache_hits": 20063,
-      "row_cache_misses": 1391,
-      "small_row_batches": 4448,
-      "small_row_logical_rows": 21454,
-      "small_row_physical_groups": 1380
+      "row_cache_hits": 20084,
+      "row_cache_misses": 1396,
+      "small_row_batches": 4432,
+      "small_row_logical_rows": 21480,
+      "small_row_physical_groups": 1385
     },
     "vk_prefill_pipeline": {
       "bound": true,
@@ -310,9 +312,9 @@
       "pipelined_batches": 92
     },
     "vk_desc_cache": {
-      "decode_passes": 2151,
+      "decode_passes": 2135,
       "prefill_batches": 96,
-      "preserved_cleanups": 29125,
+      "preserved_cleanups": 28917,
       "prewarmed_sets": 16384
     },
     "gpu_continuous_decode": {
@@ -325,14 +327,14 @@
       "zero_replay_rescues": 0
     },
     "pld_speculative": {
-      "acceptance_rate": 0.8217948717948718,
-      "accepted": 641,
+      "acceptance_rate": 0.8143564356435643,
+      "accepted": 658,
       "active": true,
       "ckpt_individual_fallbacks": 0,
       "ckpt_vk_batches": 0,
       "ckpt_vk_tensors": 0,
       "configured": true,
-      "drafts": 780,
+      "drafts": 808,
       "fallback_requests": 0,
       "gpu_rollbacks": 0,
       "mode": "session_suffix_automaton_width5_0vram",
@@ -341,31 +343,33 @@
       "mtp2_drafts": 0,
       "mtp3_accepted": 0,
       "mtp3_drafts": 0,
-      "multi_accept_steps": 175,
-      "ngram_accepted": 641,
-      "ngram_drafts": 780,
+      "multi_accept_steps": 177,
+      "ngram_accepted": 658,
+      "ngram_drafts": 808,
       "recovery_batches": 0,
-      "rejected": 139,
-      "session_corpus_tokens": 21298,
+      "rejected": 150,
+      "session_corpus_tokens": 21304,
+      "tree_branch_rescues": 0,
+      "tree_branch_steps": 10,
       "width4_accept_steps": 140
     },
     "m2a_uma_sync": {
       "fallback_staged_reads": 29,
-      "fast_uma_bytes": 255899328,
-      "fast_uma_reads": 3096,
+      "fast_uma_bytes": 257614400,
+      "fast_uma_reads": 3080,
       "slot_map_reuses": 0,
       "slot_map_uploads": 0
     },
     "m2b_vk_graph_splits": {
-      "flops_cap_resets": 2168,
+      "flops_cap_resets": 2152,
       "fused_router_graph_layers": 0,
       "gpu_cache_rank_dispatches": 0,
       "vk_flop_splits": 24,
-      "vk_graph_calls": 2275,
+      "vk_graph_calls": 2259,
       "vk_max_batch_nodes": 1571,
       "vk_node_cap_splits": 284,
-      "vk_submit_batches": 4802,
-      "vk_sync_calls": 34448
+      "vk_submit_batches": 4770,
+      "vk_sync_calls": 34225
     },
     "ps5_compute_shaders": {
       "l2_norm_f32": 0,

@@ -156,7 +156,10 @@ shared uvec2 ps5_iq2_grid[GRID_LEN];
 uvec2 decode_iq2_code16(const uint c) {
     uint w0 = 0u;
     uint w1 = 0u;
-    [[unroll]] for (uint k = 0u; k < 4u; ++k) {
+#if MAX_COLS == 1
+    [[unroll]]
+#endif
+    for (uint k = 0u; k < 4u; ++k) {
         const uint t0 = (c >> (2u * k)) & 3u;
         const uint t1 = (c >> (2u * (k + 4u))) & 3u;
         w0 |= (8u + 17u * t0 + (t0 >> 1u)) << (8u * k);
@@ -175,6 +178,8 @@ void init_ps5_iq2_shmem() {
 }
 
 void apply_sign8(const uvec2 gr, const uint sg, const uint last_bit, out vec4 g0, out vec4 g1) {
+#if MAX_COLS == 1
+    // RDNA 2 c1 fast path: VOP3 v_cndmask_b32 with -v source negate modifier (1 VALU op/component)
     const vec4 v0 = vec4(unpack8(gr.x));
     const vec4 v1 = vec4(unpack8(gr.y));
     g0 = vec4((sg & 1u) != 0u ? -v0.x : v0.x,
@@ -185,6 +190,15 @@ void apply_sign8(const uvec2 gr, const uint sg, const uint last_bit, out vec4 g0
               (sg & 32u) != 0u ? -v1.y : v1.y,
               (sg & 64u) != 0u ? -v1.z : v1.z,
               last_bit   != 0u ? -v1.w : v1.w);
+#else
+    // Compact branchless IEEE-754 sign-bit XOR for unrolled c5 so SPIR-V fits <= 32 KiB SQC I-cache
+    const uvec4 f0 = floatBitsToUint(vec4(unpack8(gr.x)));
+    const uvec4 f1 = floatBitsToUint(vec4(unpack8(gr.y)));
+    const uvec4 s0 = (uvec4(sg, sg >> 1u, sg >> 2u, sg >> 3u) & 1u) << 31u;
+    const uvec4 s1 = (uvec4(sg >> 4u, sg >> 5u, sg >> 6u, last_bit != 0u ? 1u : 0u) & 1u) << 31u;
+    g0 = uintBitsToFloat(f0 ^ s0);
+    g1 = uintBitsToFloat(f1 ^ s1);
+#endif
 }
 
 void main() {
@@ -211,13 +225,11 @@ void main() {
         up_acc[r]   = 0.0f;
     }
 #else
-    float gate_acc[MAX_COLS][4];
-    float up_acc[MAX_COLS][4];
+    vec4 gate_acc[MAX_COLS];
+    vec4 up_acc[MAX_COLS];
     [[unroll]] for (uint c = 0u; c < uint(MAX_COLS); ++c) {
-        [[unroll]] for (uint r = 0u; r < 4u; ++r) {
-            gate_acc[c][r] = 0.0f;
-            up_acc[c][r]   = 0.0f;
-        }
+        gate_acc[c] = vec4(0.0f);
+        up_acc[c]   = vec4(0.0f);
     }
     const uint active_cols = min(p.n_cols, uint(MAX_COLS));
 #endif
@@ -230,8 +242,9 @@ void main() {
 #else
         vec4 b0[MAX_COLS];
         vec4 b4[MAX_COLS];
-        for (uint c = 0u; c < active_cols; ++c) {
-            const uint base = p.x_v4_off + c * p.x_v4_stride + b_v4_idx;
+        [[unroll]] for (uint c = 0u; c < uint(MAX_COLS); ++c) {
+            const uint c_eff = min(c, active_cols - 1u);
+            const uint base  = p.x_v4_off + c_eff * p.x_v4_stride + b_v4_idx;
             b0[c] = data_b_v4[base];
             b4[c] = data_b_v4[base + 1u];
         }
@@ -265,6 +278,7 @@ void main() {
         }
 
         // Phase B: LDS grid decode + FMA across all 4 row pairs (all 8 row VMEM loads already in flight!)
+#if MAX_COLS == 1
 #if defined(GLIM_IQ2_XS)
         [[unroll]]
 #endif
@@ -279,16 +293,32 @@ void main() {
             apply_sign8(ps5_iq2_grid[gqs_arr[r]], gsg_arr[r], gsg_arr[r] & 128u, gg0, gg1);
             apply_sign8(ps5_iq2_grid[uqs_arr[r]], usg_arr[r], usg_arr[r] & 128u, ug0, ug1);
 #endif
-#if MAX_COLS == 1
             gate_acc[r] = fma(gdb_arr[r], dot(b0, gg0) + dot(b4, gg1), gate_acc[r]);
             up_acc[r]   = fma(udb_arr[r], dot(b0, ug0) + dot(b4, ug1), up_acc[r]);
-#else
-            for (uint c = 0u; c < active_cols; ++c) {
-                gate_acc[c][r] = fma(gdb_arr[r], dot(b0[c], gg0) + dot(b4[c], gg1), gate_acc[c][r]);
-                up_acc[c][r]   = fma(udb_arr[r], dot(b0[c], ug0) + dot(b4[c], ug1), up_acc[c][r]);
-            }
-#endif
         }
+#else
+        [[unroll]] for (uint r = 0u; r < 4u; ++r) {
+            vec4 w0, w1;
+#if defined(GLIM_IQ2_XS)
+            const uint gsg = gqs_arr[r] >> 9u;
+            apply_sign8(ps5_iq2_grid[gqs_arr[r] & 511u], gsg, bitCount(gsg) & 1u, w0, w1);
+#else
+            apply_sign8(ps5_iq2_grid[gqs_arr[r]], gsg_arr[r], gsg_arr[r] & 128u, w0, w1);
+#endif
+            [[unroll]] for (uint c = 0u; c < uint(MAX_COLS); ++c) {
+                gate_acc[c][r] = fma(gdb_arr[r], dot(b0[c], w0) + dot(b4[c], w1), gate_acc[c][r]);
+            }
+#if defined(GLIM_IQ2_XS)
+            const uint usg = uqs_arr[r] >> 9u;
+            apply_sign8(ps5_iq2_grid[uqs_arr[r] & 511u], usg, bitCount(usg) & 1u, w0, w1);
+#else
+            apply_sign8(ps5_iq2_grid[uqs_arr[r]], usg_arr[r], usg_arr[r] & 128u, w0, w1);
+#endif
+            [[unroll]] for (uint c = 0u; c < uint(MAX_COLS); ++c) {
+                up_acc[c][r]   = fma(udb_arr[r], dot(b0[c], w0) + dot(b4[c], w1), up_acc[c][r]);
+            }
+        }
+#endif
     }
 
 #if MAX_COLS == 1
@@ -300,12 +330,17 @@ void main() {
         }
     }
 #else
-    for (uint c = 0u; c < active_cols; ++c) {
-        [[unroll]] for (uint r = 0u; r < 4u; ++r) {
-            const float gs = subgroupAdd(gate_acc[c][r]);
-            const float us = subgroupAdd(up_acc[c][r]);
-            if (lane == 0u) {
-                data_d[p.d_off + c * p.d_stride + first_row + r] = (gs / (1.0f + exp(-gs))) * us;
+    [[unroll]] for (uint c = 0u; c < uint(MAX_COLS); ++c) {
+        if (c < active_cols) {
+#if defined(GLIM_IQ2_XS)
+            [[unroll]]
+#endif
+            for (uint r = 0u; r < 4u; ++r) {
+                const float gs = subgroupAdd(gate_acc[c][r]);
+                const float us = subgroupAdd(up_acc[c][r]);
+                if (lane == 0u) {
+                    data_d[p.d_off + c * p.d_stride + first_row + r] = (gs / (1.0f + exp(-gs))) * us;
+                }
             }
         }
     }

@@ -158,8 +158,9 @@ void main() {
 #else
         vec4 b0[MAX_COLS];
         vec4 b1[MAX_COLS];
-        for (uint c = 0u; c < active_cols; ++c) {
-            const uint base = p.x_v4_off + c * p.x_v4_stride + b_v4_idx;
+        [[unroll]] for (uint c = 0u; c < uint(MAX_COLS); ++c) {
+            const uint c_eff = min(c, active_cols - 1u);
+            const uint base  = p.x_v4_off + c_eff * p.x_v4_stride + b_v4_idx;
             b0[c] = data_b_v4[base];
 #if defined(DATA_A_IQ4_XS)
             b1[c] = data_b_v4[base + 4u];
@@ -234,7 +235,7 @@ void main() {
 #if MAX_COLS == 1
             acc[r] = fma(db_arr[r], dot(b0, g0) + dot(b1, g1), acc[r]);
 #else
-            for (uint c = 0u; c < active_cols; ++c) {
+            [[unroll]] for (uint c = 0u; c < uint(MAX_COLS); ++c) {
                 acc[c][r] = fma(db_arr[r], dot(b0[c], g0) + dot(b1[c], g1), acc[c][r]);
             }
 #endif
@@ -249,11 +250,13 @@ void main() {
         }
     }
 #else
-    for (uint c = 0u; c < active_cols; ++c) {
-        [[unroll]] for (uint r = 0u; r < 4u; ++r) {
-            const float s = subgroupAdd(acc[c][r]);
-            if (lane == 0u) {
-                data_d[p.d_off + c * p.d_stride + first_row + r] = s;
+    [[unroll]] for (uint c = 0u; c < uint(MAX_COLS); ++c) {
+        if (c < active_cols) {
+            [[unroll]] for (uint r = 0u; r < 4u; ++r) {
+                const float s = subgroupAdd(acc[c][r]);
+                if (lane == 0u) {
+                    data_d[p.d_off + c * p.d_stride + first_row + r] = s;
+                }
             }
         }
     }
