@@ -69,5 +69,45 @@ python3 tools/stage_glimmer15_runtime.py \
   --stage-dir /path/outside/repo/glimmer15-app0-stage \
   --eboot /path/outside/repo/glimmer15-build-selfs/eboot.bin \
   --model-dir /path/outside/repo/glimmer15-profile-b \
-  --context-tokens 32768
+  --context-tokens 65536
+```
+
+## 5. Connect OpenCode (PC) to `:8088/v1`
+
+Add a provider entry pointing to your PlayStation 5 LAN address (`<PS5_LAN_IP>`) in `~/.config/opencode/opencode.jsonc`:
+
+```jsonc
+{
+  "$schema": "https://opencode.ai/config.json",
+  "model": "ps5-glimmer15/muse-glimmer-1.5-30b",
+  "small_model": "ps5-glimmer15/muse-glimmer-1.5-30b",
+  "provider": {
+    "ps5-glimmer15": {
+      "npm": "@ai-sdk/openai-compatible",
+      "name": "PS5 Muse Glimmer 1.5 (30B)",
+      "options": {
+        "baseURL": "http://<PS5_LAN_IP>:8088/v1",
+        "apiKey": "ps5-local",
+        "timeout": 600000,
+        "headerTimeout": 600000,
+        "chunkTimeout": 600000
+      },
+      "models": {
+        "muse-glimmer-1.5-30b": {
+          "name": "Muse Glimmer 1.5 30B (PS5 64K)",
+          "family": "muse-glimmer",
+          "reasoning": true,
+          "reasoning_options": [
+            { "type": "effort", "values": ["low", "medium", "high", "xhigh"] }
+          ],
+          "temperature": true,
+          "tool_call": true,
+          "interleaved": { "field": "reasoning_content" },
+          "limit": { "context": 65536, "output": 16384 },
+          "cost": { "input": 0, "output": 0, "cache_read": 0, "cache_write": 0 }
+        }
+      }
+    }
+  }
+}
 ```

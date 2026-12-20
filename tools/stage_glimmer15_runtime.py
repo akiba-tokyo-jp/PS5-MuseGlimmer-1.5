@@ -508,7 +508,7 @@ def stage_glimmer15_runtime(
         "port": base.GLIMMER15_DEFAULT_PORT,
         "model_id": base.GLIMMER15_MODEL_ID,
         "profile": staged_app_cfg.get("profile", "profile_b_resident"),
-        "context_tokens": staged_app_cfg.get("context_tokens", 32768),
+        "context_tokens": staged_app_cfg.get("context_tokens", 65536),
         "stage_dir": str(stage_dir),
         "eboot_bytes": eboot_bytes,
         "eboot_sha256": eboot_sha,

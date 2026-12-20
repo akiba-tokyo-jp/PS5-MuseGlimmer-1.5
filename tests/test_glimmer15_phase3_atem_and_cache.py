@@ -135,7 +135,7 @@ class Glimmer15Phase3AtemAndCacheTest(unittest.TestCase):
                     assert(!partial_tc.has_tool_calls);
 
                     const std::string gbnf_forced = build_atem_tool_gbnf_grammar(tools, true, true);
-                    assert(gbnf_forced.find("root ::= analysis? tool-turn") != std::string::npos);
+                    assert(gbnf_forced.find("root ::= analysis? commentary? tool-turn") != std::string::npos);
                     assert(gbnf_forced.find("<atem:function_calls>") != std::string::npos);
                     assert(gbnf_forced.find("get_ps5_telemetry") != std::string::npos);
 

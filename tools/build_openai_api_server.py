@@ -856,8 +856,8 @@ def transform_glimmer15_candidate_entry(
         "        std::uint32_t configured_n_ctx = qwen_app::first_context_tokens;\n"
         "        std::uint32_t configured_prefill_tokens = 256u;\n"
         "        std::uint32_t target_moe_slots = 3968u;",
-        "        std::uint32_t configured_n_ctx = 32768u;\n"
-        "        std::uint32_t configured_prefill_tokens = 512u;\n"
+        "        std::uint32_t configured_n_ctx = 65536u;\n"
+        "        std::uint32_t configured_prefill_tokens = 256u;\n"
         "        std::uint32_t target_moe_slots = 0u;\n"
         "        bool glimmer15_kv_q8_0 = true;\n"
         "        bool & qwen4_kv_q8_0 = glimmer15_kv_q8_0;",

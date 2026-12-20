@@ -513,6 +513,7 @@ inline std::string build_atem_tool_gbnf_grammar(
     g += "not-eom ::= [^<] | \"<\" [^|] | \"<|\" [^e] | \"<|e\" [^o] | \"<|eo\" [^mt]\n";
     g += "not-param-close ::= [^<] | \"<\" [^/] | \"</\" [^a] | \"</a\" [^t] | \"</at\" [^e] | \"</ate\" [^m]\n";
     g += "analysis ::= \" to=self<|message|>\" not-eom* \"<|eom|>\" \"<|start|>assistant\"\n";
+    g += "commentary ::= \" to=commentary<|message|>\" not-eom* \"<|eom|>\" \"<|start|>assistant\"\n";
     g += "final-user ::= \" to=user<|message|>\" not-eom*\n";
     g += "json-bool ::= \"true\" | \"false\"\n";
     g += "json-int ::= \"-\"? ([0-9] | [1-9] [0-9]*)\n";
@@ -579,9 +580,10 @@ inline std::string build_atem_tool_gbnf_grammar(
     any_tool += ")";
     g += "tool-turn ::= " + any_tool + " (\"<|eom|>\" \"<|start|>assistant\" " + any_tool + ")*\n";
     if (require_tool_call) {
-        g += allow_analysis ? "root ::= analysis? tool-turn\n" : "root ::= tool-turn\n";
+        g += allow_analysis ? "root ::= analysis? commentary? tool-turn\n" : "root ::= tool-turn\n";
     } else {
-        g += allow_analysis ? "root ::= analysis? (tool-turn | final-user)\n" : "root ::= (tool-turn | final-user)\n";
+        g += allow_analysis ? "root ::= analysis? commentary? (tool-turn | final-user)\n"
+                            : "root ::= commentary? (tool-turn | final-user)\n";
     }
     return g;
 }

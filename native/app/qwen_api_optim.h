@@ -184,12 +184,21 @@ public:
     bool ensure(std::size_t needed, std::size_t min_direct_reserve = (1024u << 20)) noexcept {
         if (needed == 0 || large_floor_ == 0) return false;
         if (needed > (64u << 20) && needed > large_floor_) return false;
+#if defined(GLIMMER15_NATIVE_TITLE)
+        const std::size_t target = needed;
+        const std::size_t gran = (needed > (32u << 20)) ? (32u << 20) : (2u << 20);
+#else
         const std::size_t target = (needed > (64u << 20)) ? std::max<std::size_t>(needed, large_floor_) : needed;
         const std::size_t gran = (needed > (64u << 20)) ? large_gran_ : (2u << 20);
+#endif
         if (target > std::numeric_limits<std::size_t>::max() - gran) return false;
         const std::size_t aligned = ((target + gran - 1) / gran) * gran;
 #if QWEN_API_HAS_PS5_DIRECT_MEMORY
+#if defined(GLIMMER15_NATIVE_TITLE)
+        if (ptr_ && needed <= capacity_) return true;
+#else
         if (ptr_) return needed <= capacity_;
+#endif
         const std::int64_t pool = sceKernelGetDirectMemorySize();
         if (pool <= 0) return false;
         std::int64_t avail_start = -1;
@@ -1585,6 +1594,16 @@ struct PrefixCacheHelper {
             slots_[2].state_buf.set_large_sizing(92u << 20, 2u << 20);
             slots_[3].state_buf.set_large_sizing(80u << 20, 2u << 20);
         } else {
+#if defined(GLIMMER15_NATIVE_TITLE)
+            // 3:1 ISWA Q8_0 KV state: 39 SWA layers fixed (~52 MiB) + 13 Global layers (~7 KiB/tok)
+            const std::size_t global_kv_mib =
+                (std::size_t(n_ctx) * (kv_q8 ? 8ull : 15ull) + 1023ull) / 1024ull;
+            const std::size_t slot0_mib = (60ull + global_kv_mib + 1ull) & ~std::size_t(1ull);
+            slots_[0].state_buf.set_large_sizing(slot0_mib << 20, 32u << 20);
+            slots_[1].state_buf.set_large_sizing(192u << 20, 16u << 20);
+            slots_[2].state_buf.set_large_sizing(0u, 2u << 20);
+            slots_[3].state_buf.set_large_sizing(0u, 2u << 20);
+#else
             const std::size_t trunk_kv_mib =
                 (std::size_t(n_ctx) * (kv_q8 ? 11ull : 20ull) + 1023ull) / 1024ull;
             const std::size_t qsa_idx_mib =
@@ -1597,6 +1616,7 @@ struct PrefixCacheHelper {
             slots_[1].state_buf.set_large_sizing(multi_branch_32k ? (124u << 20) : 0u, 2u << 20);
             slots_[2].state_buf.set_large_sizing(0u, 2u << 20);
             slots_[3].state_buf.set_large_sizing(0u, 2u << 20);
+#endif
         }
     }
     PrefixCacheHelper() noexcept {
@@ -3859,7 +3879,11 @@ extern "C" std::uint64_t __wrap__ZN8qwen_app18DeviceBufferBudget7reserveEm(
     std::uint64_t bytes)
 {
     constexpr std::uint64_t kOrigCap     = 6199160832ull;
-#if defined(QWEN4_NATIVE_TITLE) || defined(GLIMMER15_NATIVE_TITLE)
+#if defined(GLIMMER15_NATIVE_TITLE)
+    // Admits 5-bank resident trunk (8,540,197,120 B) + 64K 3:1 ISWA Q8_0 KV cache (517,783,552 B) + alignment
+    // while preserving >1,450 MiB free Direct RAM (well above the 1,024 MiB OS safety floor).
+    constexpr std::uint64_t kExpandedCap = 9395240960ull;
+#elif defined(QWEN4_NATIVE_TITLE)
     constexpr std::uint64_t kExpandedCap = 8858370048ull;
 #else
     constexpr std::uint64_t kExpandedCap = 6912212992ull;

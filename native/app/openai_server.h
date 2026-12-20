@@ -180,6 +180,7 @@ inline Json normalize_messages(const Json & raw) {
             throw std::invalid_argument("Unsupported message role: " + role);
         }
         std::string content;
+        std::string reasoning_from_parts;
         if (item.contains("content")) {
             const auto & c = item["content"];
             if (c.is_string()) {
@@ -188,14 +189,19 @@ inline Json normalize_messages(const Json & raw) {
                 content = "";
             } else if (c.is_array()) {
                 for (const auto & part : c) {
-                    if (part.is_object() && part.value("type", "") == "text" &&
+                    if (!part.is_object()) continue;
+                    const std::string ptype = part.value("type", "");
+                    if ((ptype == "text" || ptype == "input_text" || ptype == "output_text") &&
                         part.contains("text") && part["text"].is_string()) {
                         if (!content.empty()) content += "\n";
                         content += part["text"].get<std::string>();
+                    } else if (ptype == "reasoning" && part.contains("text") && part["text"].is_string()) {
+                        if (!reasoning_from_parts.empty()) reasoning_from_parts += "\n";
+                        reasoning_from_parts += part["text"].get<std::string>();
                     }
                 }
             } else {
-                throw std::invalid_argument("Message content must be a string, null, or array of text parts");
+                throw std::invalid_argument("Message content must be a string, null, or array of parts");
             }
         }
         Json msg_obj = {{"role", role}, {"content", content}};
@@ -209,6 +215,10 @@ inline Json normalize_messages(const Json & raw) {
         } else if (role == "assistant") {
             if (item.contains("reasoning_content") && item["reasoning_content"].is_string()) {
                 msg_obj["reasoning_content"] = item["reasoning_content"];
+            } else if (item.contains("reasoning") && item["reasoning"].is_string()) {
+                msg_obj["reasoning_content"] = item["reasoning"];
+            } else if (!reasoning_from_parts.empty()) {
+                msg_obj["reasoning_content"] = reasoning_from_parts;
             }
             if (item.contains("recipient") && item["recipient"].is_string()) {
                 msg_obj["recipient"] = item["recipient"];
@@ -538,7 +548,7 @@ inline void serve_openai_api(
             } else if (body.contains("max_tokens") && !body["max_tokens"].is_null()) {
                 job->req.max_tokens = parse_max_tokens_field(body, "max_tokens", n_ctx);
             } else {
-                job->req.max_tokens = std::min<std::uint32_t>(128u, n_ctx);
+                job->req.max_tokens = std::min<std::uint32_t>(is_chat ? 16384u : 512u, n_ctx);
             }
             job->req.stop = parse_stop(body);
 
@@ -584,6 +594,7 @@ inline void serve_openai_api(
                     reasoning_strength = body["reasoning_strength"].get<std::string>();
                 }
                 Json req_tools = Json::array();
+                std::string forced_tool_name;
                 bool tool_choice_none = false;
                 bool tool_choice_required = false;
                 if (body.contains("tools") && body["tools"].is_array()) {
@@ -596,6 +607,11 @@ inline void serve_openai_api(
                         else if (tcs == "required") tool_choice_required = true;
                     } else if (body["tool_choice"].is_object()) {
                         tool_choice_required = true;
+                        const auto & tco = body["tool_choice"];
+                        if (tco.contains("function") && tco["function"].is_object() &&
+                            tco["function"].contains("name") && tco["function"]["name"].is_string()) {
+                            forced_tool_name = tco["function"]["name"].get<std::string>();
+                        }
                     }
                 }
                 const bool direct_user_prefill =
@@ -626,9 +642,20 @@ inline void serve_openai_api(
                                              !body["grammar_constrained_tools"].is_boolean() ||
                                              body["grammar_constrained_tools"].get<bool>();
                     if (use_grammar) {
+                        Json gbnf_tools = req_tools;
+                        if (!forced_tool_name.empty()) {
+                            Json filtered = Json::array();
+                            for (const auto & t : req_tools) {
+                                const auto & fn = glimmer15::unwrap_tool_fn(t);
+                                if (fn.is_object() && fn.value("name", "") == forced_tool_name) {
+                                    filtered.push_back(t);
+                                }
+                            }
+                            if (!filtered.empty()) gbnf_tools = std::move(filtered);
+                        }
                         const bool allow_analysis = enable_thinking || !tool_choice_required;
                         job->req.gbnf_grammar = glimmer15::build_atem_tool_gbnf_grammar(
-                            req_tools, tool_choice_required, allow_analysis);
+                            gbnf_tools, tool_choice_required, allow_analysis);
                     }
                 }
 #endif
@@ -922,7 +949,7 @@ inline void serve_openai_api(
                     atem_emitted_reasoning = safe_end;
                 }
             }
-            if (!parsed.has_tool_calls && parsed.content.size() > atem_emitted_content) {
+            if (parsed.content.size() > atem_emitted_content) {
                 const std::size_t safe_end = final_flush
                     ? parsed.content.size()
                     : atem_emitted_content + valid_utf8_prefix_len(

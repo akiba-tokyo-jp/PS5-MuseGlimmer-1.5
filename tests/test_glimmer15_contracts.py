@@ -40,6 +40,7 @@ class Glimmer15ContractTest(unittest.TestCase):
         self.assertNotIn(self.app["port"], (8086, 8087))
         self.assertEqual(self.app["model_id"], "muse-glimmer-1.5-30b")
         self.assertEqual(self.app["profile"], "profile_b_resident")
+        self.assertEqual(self.app["context_tokens"], 65536)
 
         targets = self.geom["ps5_memory_and_cache_targets"]
         self.assertEqual(targets["ssd_prefix_magic"], "MGPXSSD1")

@@ -87,7 +87,7 @@ class Glimmer15Phase4SelfAndServerTest(unittest.TestCase):
                 stage_dir=stage_dir,
                 eboot_path=fake_eboot,
                 model_dir=model_dir,
-                context_tokens=32768,
+                context_tokens=65536,
                 enable_live_console_policy=False,
             )
             self.assertEqual(srec["title_id"], "PPSA99195")
@@ -143,7 +143,7 @@ class Glimmer15Phase4SelfAndServerTest(unittest.TestCase):
                         port,
                         "muse-glimmer-1.5-30b",
                         "",
-                        32768,
+                        65536,
                         [](const std::shared_ptr<qwen_api::ApiJob> & job,
                            const std::function<void(const std::string &)> & on_piece) {
                             job->metrics.prompt_tokens = 28;
@@ -241,7 +241,7 @@ class Glimmer15Phase4SelfAndServerTest(unittest.TestCase):
                     health = json.loads(resp.read().decode("utf-8"))
                     self.assertEqual(health["status"], "ok")
                     self.assertEqual(health["model"], "muse-glimmer-1.5-30b")
-                    self.assertEqual(health["n_ctx"], 32768)
+                    self.assertEqual(health["n_ctx"], 65536)
                 finally:
                     conn.close()
 
