@@ -1,0 +1,97 @@
+// SPDX-License-Identifier: MIT
+// PS5 gfx1013 Wave64 IQ2_XS vector-matrix & Width-4 PLD verification shader
+// (Muse-Glimmer-1.5-30B 44 Middle FFN layers; hoisted B-vector loads, low-VGPR footprint < 32 KiB SQC I-cache).
+#version 450
+#extension GL_EXT_shader_explicit_arithmetic_types_int32 : require
+
+#include "mul_mat_vec_base.glsl"
+
+layout(local_size_x_id = 0, local_size_y = 1, local_size_z = 1) in;
+
+FLOAT_TYPE temp[NUM_COLS][NUM_ROWS];
+
+void calc_superblock(
+    const uint a_offset,
+    const uint b_offset,
+    const uint itid,
+    const uint i,
+    const uint num_blocks_per_row,
+    const uint first_row,
+    const uint num_rows)
+{
+    const uint y_idx = i * QUANT_K + 16u * itid;
+    const uint nibble_shift = 4u * (itid & 1u);
+    const uint ib32 = itid >> 1u;
+    vec4 b0_cols[NUM_COLS][2];
+    vec4 b4_cols[NUM_COLS][2];
+
+    [[unroll]] for (uint j = 0u; j < NUM_COLS; ++j) {
+        const uint b_base = (j * p.batch_stride_b + b_offset + y_idx) >> 2u;
+        [[unroll]] for (uint l = 0u; l < 2u; ++l) {
+            b0_cols[j][l] = vec4(data_b_v4[b_base + 2u * l + 0u]);
+            b4_cols[j][l] = vec4(data_b_v4[b_base + 2u * l + 1u]);
+        }
+    }
+
+    uint ibi = a_offset + first_row * num_blocks_per_row + i;
+    for (uint n = 0u; n < num_rows; ++n) {
+        const float d = float(data_a[ibi].d);
+        const uint scale = (uint(data_a[ibi].scales[ib32]) >> nibble_shift) & 0xFu;
+        const FLOAT_TYPE db = FLOAT_TYPE(d * (0.125f + float(scale) * 0.25f));
+
+        [[unroll]] for (uint l = 0u; l < 2u; ++l) {
+            const uint qs = uint(data_a[ibi].qs[2u * itid + l]);
+            const uint sign = qs >> 9u;
+            const uint sign7 = bitCount(sign);
+            const uvec2 grid = iq2xs_grid[qs & 511u];
+            vec4 g0 = vec4(unpack8(grid.x));
+            vec4 g1 = vec4(unpack8(grid.y));
+            g0 = vec4((sign & 1u) != 0u ? -g0.x : g0.x,
+                      (sign & 2u) != 0u ? -g0.y : g0.y,
+                      (sign & 4u) != 0u ? -g0.z : g0.z,
+                      (sign & 8u) != 0u ? -g0.w : g0.w);
+            g1 = vec4((sign & 16u) != 0u ? -g1.x : g1.x,
+                      (sign & 32u) != 0u ? -g1.y : g1.y,
+                      (sign & 64u) != 0u ? -g1.z : g1.z,
+                      (sign7 & 1u) != 0u ? -g1.w : g1.w);
+
+            [[unroll]] for (uint j = 0u; j < NUM_COLS; ++j) {
+                const FLOAT_TYPE sum = FLOAT_TYPE(dot(b0_cols[j][l], g0) + dot(b4_cols[j][l], g1));
+                temp[j][n] = fma(db, sum, temp[j][n]);
+            }
+        }
+        ibi += num_blocks_per_row;
+    }
+}
+
+void compute_outputs(const uint32_t first_row, const uint32_t num_rows) {
+    uint a_offset, b_offset, d_offset;
+    get_offsets(a_offset, b_offset, d_offset);
+
+    const uint num_blocks_per_row = p.ncols / QUANT_K;
+    const uint blocks_per_wg = gl_WorkGroupSize.x >> 4u;
+    const uint tid = gl_LocalInvocationID.x;
+    const uint itid = tid & 15u;
+    const uint ix = tid >> 4u;
+
+    [[unroll]] for (uint j = 0u; j < NUM_COLS; ++j) {
+        [[unroll]] for (uint r = 0u; r < NUM_ROWS; ++r) {
+            temp[j][r] = FLOAT_TYPE(0.0);
+        }
+    }
+
+    for (uint i = ix; i < num_blocks_per_row; i += blocks_per_wg) {
+        calc_superblock(a_offset, b_offset, itid, i, num_blocks_per_row, first_row, num_rows);
+    }
+
+    reduce_result(temp, d_offset, first_row, num_rows, tid);
+}
+
+void main() {
+    const uint first_row = NUM_ROWS * (gl_WorkGroupID.x + gl_NumWorkGroups.x * gl_WorkGroupID.z);
+    init_iq_shmem(gl_WorkGroupSize);
+    if (first_row >= p.stride_d) {
+        return;
+    }
+    compute_outputs(first_row, min(NUM_ROWS, p.stride_d - first_row));
+}

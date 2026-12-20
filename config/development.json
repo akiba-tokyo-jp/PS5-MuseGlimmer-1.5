@@ -1,0 +1,14 @@
+{
+  "phase": "muse-glimmer-1.5-30b-profile-b-resident-host-verified",
+  "driver_qualification": "inherited-pinned-ps5-vulkan-inference-pending-glimmer15-console-admission",
+  "console_operations_enabled": false,
+  "deployment_enabled": false,
+  "console_validation_enabled": false,
+  "validation_deployment_enabled": false,
+  "driver_revision": "9c4bcc0e56b4473007485488831e12e3cc5ac7d3",
+  "runtime_lineage_revision": "5e237873a4201d13484e282cd5aff0d0af4ea354",
+  "flash_next_lineage_revision": "33121b844490304ec308f8e9d62b0cdb009335ec",
+  "application_qualification": "host-verified standalone Profile B (100% GDDR6 resident 52-layer trunk + SSD Q8_0 token_embd) PS5 SELF; live console admission pending explicit owner authorization",
+  "allowed_modes": [],
+  "qualified_performance_profile": "qualified-performance.json"
+}

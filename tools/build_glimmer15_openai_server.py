@@ -1,0 +1,1234 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: MIT
+"""Build standalone PS5-MuseGlimmer-1.5 (Title PPSA99195, :8088, muse-glimmer-1.5-30b)
+OpenAI HTTP/SSE & ATEM/GBNF Tool-Calling Agent server SELF.
+
+Supports:
+  --profile profile_b_resident : 100% GDDR6 Direct-RAM resident 52-layer asymmetric imatrix
+                                 trunk + SSD Q8_0 token_embd ImmutableRowCache + Wave64 IQ kernels
+
+Zero PS5 console network connections or deployments occur in this module.
+"""
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import subprocess
+import sys
+
+ROOT = Path(__file__).resolve().parents[1]
+if str(ROOT / "tools") not in sys.path:
+    sys.path.insert(0, str(ROOT / "tools"))
+
+import additional_shader_source
+import build_openai_api_server as base
+import checkpoint_trial_source
+from driver_inputs import validate_driver
+from driver_table_storage import audit_linked_storage
+from native_driver import overlay_cold_tables_archive
+import resident_shader_integrity
+
+API_OVERLAY_HEADERS = (
+    "bootstrap_journal_path.h",
+    "first_generation_policy.h",
+    "model_cpu_budget.h",
+    "model_receipt.h",
+    "resident_shader_integrity.h",
+    "openai_server.h",
+    "qwen_api_optim.h",
+    "qwen4_mtp_vocab_mask.h",
+    "llama_engine.h",
+    "model_identity_namespace.h",
+    "checkpoint_device_pool_trial.h",
+    "completed_expert_routes.h",
+    "decode_prefill_protection.h",
+    "indexed_probation_policy.h",
+    "device_buffer_budget.h",
+    "immutable_row_cache.h",
+    "predictive_model_geometry.h",
+    "resident_weight_retention.h",
+    "scheduler_slot_maps.h",
+    "uma_stream_read.h",
+    "vk_prefill_pipeline.h",
+    "direct_gpu_bundle_io.h",
+    "direct_gpu_bundle_io.inc",
+    "ple_precast_fusion.h",
+    "ple_precast_fusion.inc",
+    "moe_residency_codec.h",
+    "resident_output_q8_cache_reset.h",
+    "resident_output_q8_profile.h",
+    "resident_small_rows.inc",
+    "expert_routing_experiment.h",
+    "expert_routing_policy.h",
+    "qwen_vk_fused_hooks.inc",
+)
+
+
+def generate_glimmer15_mapped_source_reader_header(mapped_source_h_text: str) -> str:
+    """Derive Glimmer15MappedSourceReader with O(1) range_hint_ lookup and 7,072B/13,312B ImmutableRowCache."""
+    begin = mapped_source_h_text.index("class MappedSourceReader {")
+    end = mapped_source_h_text.index("\n// The native provider allocates exactly one aligned window.", begin)
+    body = re.sub(r"\bMappedSourceReader\b", "Glimmer15MappedSourceReader", mapped_source_h_text[begin:end])
+
+    range_decl = "    struct Range { std::uintptr_t at; std::uint64_t bytes, offset; std::size_t file, owner; };"
+    body = base._require_replace(body, range_decl, "", "glimmer15_reader_orig_range_decl")
+    body, count = re.subn(r"std::find_if\(ranges_\.begin\(\),\s*ranges_\.end\(\),", "candidate_range(", body)
+    if count != 9:
+        raise ValueError(f"Expected 9 range lookup sites in mapped_source.h, found {count}")
+
+    helper = "\n".join([
+        "class Glimmer15MappedSourceReader {",
+        "    struct Range { std::uintptr_t at; std::uint64_t bytes, offset; std::size_t file, owner; };",
+        "    mutable std::atomic<std::size_t> range_hint_{SIZE_MAX};",
+        "    mutable std::atomic<std::uint64_t> range_lookups_{0}, range_hint_hits_{0};",
+        "    template <class Predicate>",
+        "    std::vector<Range>::const_iterator candidate_range(Predicate matches) const {",
+        "        range_lookups_.fetch_add(1, std::memory_order_relaxed);",
+        "        if (Q2_reader_candidate_mode.load(std::memory_order_relaxed) == 1) {",
+        "            const auto index = range_hint_.load(std::memory_order_relaxed);",
+        "            if (index < ranges_.size() && matches(ranges_[index])) {",
+        "                range_hint_hits_.fetch_add(1, std::memory_order_relaxed);",
+        "                return ranges_.cbegin() + index;",
+        "            }",
+        "        }",
+        "        const auto result = std::find_if(ranges_.cbegin(), ranges_.cend(), matches);",
+        "        if (result != ranges_.cend()) {",
+        "            range_hint_.store(std::size_t(result - ranges_.cbegin()), std::memory_order_relaxed);",
+        "        }",
+        "        return result;",
+        "    }",
+        "    qwen_app::ImmutableRowCache row_cache_;",
+        "    bool row_cache_selected_ = true;",
+    ])
+    body = base._require_replace(body, "class Glimmer15MappedSourceReader {", helper, "glimmer15_reader_class_head")
+    body = base._require_replace(
+        body,
+        "public:\n",
+        "\n".join([
+            "public:",
+            "    std::array<std::uint64_t, 3> candidate_stats() const {",
+            "        return {range_hint_hits_.load(std::memory_order_relaxed), range_lookups_.load(std::memory_order_relaxed), 0};",
+            "    }",
+            "    void select_row_cache(bool enabled, bool clear) {",
+            "        require_completed_window();",
+            "        if (clear) row_cache_.clear();",
+            "        row_cache_selected_ = enabled;",
+            "    }",
+            "    std::array<std::uint64_t, 2> row_cache_stats() const { return row_cache_.stats(); }",
+            '#include "resident_small_rows.inc"',
+            "",
+        ]),
+        "glimmer15_reader_public_methods",
+    )
+    body = base._require_replace(
+        body,
+        "        ranges_ = std::move(kept); ++stats_.retired_ranges;",
+        "        range_hint_.store(SIZE_MAX, std::memory_order_relaxed);\n        ranges_ = std::move(kept); ++stats_.retired_ranges;",
+        "glimmer15_reader_reset_hint_on_unmap",
+    )
+    body = base._require_replace(
+        body,
+        "    std::array<Handle, 8> handles_{};",
+        "    std::array<Handle, 128> handles_{};",
+        "glimmer15_reader_expand_fd_handle_cache_128",
+    )
+    return "\n".join([
+        "// SPDX-License-Identifier: MIT",
+        "#pragma once",
+        "#include <atomic>",
+        '#include "mapped_source.h"',
+        '#include "immutable_row_cache.h"',
+        "#define QWEN_IMMUTABLE_ROW_CACHE 1",
+        "namespace qwen_app {",
+        "inline std::atomic<unsigned> Q2_reader_candidate_mode{1};",
+        body,
+        "} // namespace qwen_app",
+        "",
+    ])
+
+
+def validate_glimmer15_repo_isolation_contracts() -> tuple[dict, dict, dict]:
+    """Verify committed PS5-MuseGlimmer-1.5 config and dependency lock isolation before building."""
+    app_cfg = json.loads((ROOT / "config/app.json").read_text(encoding="utf-8"))
+    geom_cfg = json.loads((ROOT / "config/glimmer15_geometry.json").read_text(encoding="utf-8"))
+    lock_cfg = json.loads((ROOT / "native/glimmer15/dependencies.lock.json").read_text(encoding="utf-8"))
+    dev_cfg = json.loads((ROOT / "config/development.json").read_text(encoding="utf-8"))
+
+    if app_cfg.get("title_id") != base.GLIMMER15_TITLE_ID or app_cfg.get("title_id") in ("PPSA99191", "PPSA99194"):
+        raise ValueError(f"Expected isolated Title ID {base.GLIMMER15_TITLE_ID}, got {app_cfg.get('title_id')}")
+    if app_cfg.get("port") != base.GLIMMER15_DEFAULT_PORT or app_cfg.get("port") in (8086, 8087):
+        raise ValueError(f"Expected isolated port {base.GLIMMER15_DEFAULT_PORT}, got {app_cfg.get('port')}")
+    if app_cfg.get("model_id") != base.GLIMMER15_MODEL_ID:
+        raise ValueError(f"Expected model_id {base.GLIMMER15_MODEL_ID}, got {app_cfg.get('model_id')}")
+
+    layout = geom_cfg.get("ps5_memory_and_cache_targets", {})
+    if layout.get("embd_shard_magic") != "MGEMQ801" or layout.get("ssd_prefix_magic") != "MGPXSSD1":
+        raise ValueError("Muse Glimmer 1.5 cache magic headers must remain isolated (MGEMQ801 / MGPXSSD1)")
+
+    for flag in (
+        "console_operations_enabled",
+        "deployment_enabled",
+        "console_validation_enabled",
+        "validation_deployment_enabled",
+    ):
+        if dev_cfg.get(flag) is not False:
+            raise ValueError(f"Committed config/development.json flag {flag} must remain False")
+
+    return app_cfg, geom_cfg, lock_cfg
+
+
+def _patch_muse_glimmer_final_layer_crop(muse_src_text: str) -> str:
+    """Apply final-layer (il == n_layer - 1) pre-wqkv_gate/wo inp_out_ids logit cropping."""
+    if "attn_inp = ggml_get_rows(ctx0, attn_inp, inp_out_ids);" in muse_src_text:
+        return muse_src_text
+    old_early_gate = (
+        "            // gate = wqkv_gate @ attn_inp (from pre-attn hidden state)\n"
+        "            ggml_tensor * gate = build_lora_mm(model.layers[il].wqkv_gate, attn_inp);\n"
+        '            cb(gate, "attn_gate_proj", il);\n\n'
+    )
+    out = base._require_replace(muse_src_text, old_early_gate, "", "glimmer15_remove_uncropped_early_gate")
+
+    old_after_attn = (
+        '            cb(cur, "attn_out", il);\n\n'
+        "            gate = ggml_sigmoid(ctx0, gate);"
+    )
+    new_after_attn = (
+        '            cb(cur, "attn_out", il);\n\n'
+        "            if (il == n_layer - 1 && inp_out_ids) {\n"
+        "                cur      = ggml_get_rows(ctx0, cur,      inp_out_ids);\n"
+        "                attn_inp = ggml_get_rows(ctx0, attn_inp, inp_out_ids);\n"
+        "                inpSA    = ggml_get_rows(ctx0, inpSA,    inp_out_ids);\n"
+        "            }\n\n"
+        "            // gate = wqkv_gate @ attn_inp (cropped to output rows on final layer)\n"
+        "            ggml_tensor * gate = build_lora_mm(model.layers[il].wqkv_gate, attn_inp);\n"
+        '            cb(gate, "attn_gate_proj", il);\n\n'
+        "            gate = ggml_sigmoid(ctx0, gate);"
+    )
+    out = base._require_replace(out, old_after_attn, new_after_attn, "glimmer15_insert_cropped_gate")
+
+    old_late_crop = (
+        "        if (il == n_layer - 1 && inp_out_ids) {\n"
+        "            cur   = ggml_get_rows(ctx0,   cur, inp_out_ids);\n"
+        "            inpSA = ggml_get_rows(ctx0, inpSA, inp_out_ids);\n"
+        "        }\n\n"
+    )
+    out = base._require_replace(out, old_late_crop, "", "glimmer15_remove_post_wo_crop")
+    return out
+
+
+def build_glimmer15_selfs(
+    *,
+    provenance_dir: Path,
+    workspace_dir: Path,
+    llama_src_dir: Path,
+    out_dir: Path,
+    profiles: list[str],
+    app_include_dir: Path | None = None,
+    cache_provenance_dir: Path | None = None,
+    graph_provenance_dir: Path | None = None,
+    driver_root: Path | None = None,
+    driver_manifest: Path | None = None,
+    driver_archive: Path | None = None,
+    owner_object: Path | None = None,
+    identities_object: Path | None = None,
+    arm_override: str | None = None,
+) -> list[dict]:
+    """Compile, link, audit 673 driver tables, and sign PS5-MuseGlimmer-1.5 eboot.bin SELFs on the host."""
+    if not profiles:
+        raise ValueError("At least one Muse Glimmer 1.5 profile must be requested")
+    for p in profiles:
+        if p not in base.GLIMMER15_PROFILES:
+            raise ValueError(f"Unknown Muse Glimmer 1.5 profile: {p}")
+    if arm_override and len(profiles) != 1:
+        raise ValueError("--arm override requires a single --profile target")
+
+    app_cfg, geom_cfg, lock_cfg = validate_glimmer15_repo_isolation_contracts()
+    locked_profile_cache_id = (
+        lock_cfg.get("ps5_vulkan_inference", {}).get("profile_cache_id") or base.GLIMMER15_DEFAULT_PROFILE_CACHE_ID
+    )
+    if locked_profile_cache_id in (base.DEFAULT_PROFILE_CACHE_ID, base.QWEN4_DEFAULT_PROFILE_CACHE_ID):
+        raise ValueError("PS5-MuseGlimmer-1.5 profile_cache_id must remain isolated from Qwen3.8 and Qwen4")
+
+    prov = provenance_dir.resolve()
+    workspace = workspace_dir.resolve()
+    llama_src = llama_src_dir.resolve()
+    out_dir = out_dir.resolve()
+    if ROOT in out_dir.parents or out_dir == ROOT:
+        raise ValueError("Build output directory must reside outside the Git repository")
+    app_inc = (app_include_dir or (ROOT / "native/app")).resolve()
+    glimmer_inc = (ROOT / "native/glimmer15").resolve()
+    out_dir.mkdir(parents=True, exist_ok=True)
+
+    msys_bin = workspace / "toolchain/msys-clang64/clang64/bin"
+    shaderc_bin = workspace / "toolchain/shaderc-clang64/clang64/bin"
+    llvm_bin = workspace / "toolchain/llvm-mingw-20261006-ucrt-x86_64/bin"
+    env = os.environ.copy()
+    env["PATH"] = os.pathsep.join([str(msys_bin), str(shaderc_bin), str(llvm_bin), env.get("PATH", "")])
+
+    seb = json.loads((prov / "selected-entry-build.private.json").read_text(encoding="utf-8"))
+    reb = json.loads((prov / "current-native-rebuild.private.json").read_text(encoding="utf-8"))
+    ret = json.loads((prov / "retained-relink-inputs.private.json").read_text(encoding="utf-8"))
+    orig_link_rec = json.loads((prov / "native-link.receipt.private.json").read_text(encoding="utf-8"))
+
+    remap: dict[str, str] = {}
+    for item in ret:
+        if isinstance(item, dict) and "original_path" in item and "path" in item:
+            remap[item["original_path"]] = item["path"]
+            remap[item["original_path"].replace("\\", "/")] = item["path"]
+
+    api_overlay = out_dir / "api_headers"
+    if api_overlay.exists():
+        shutil.rmtree(api_overlay)
+    api_overlay.mkdir(parents=True, exist_ok=True)
+    for header_name in API_OVERLAY_HEADERS:
+        shutil.copy2(app_inc / header_name, api_overlay / header_name)
+    # Mirror native/glimmer15 headers so both "../glimmer15/*.h" and "glimmer15/*.h" resolve from api_overlay
+    glimmer_overlay = out_dir / "glimmer15"
+    if glimmer_overlay.exists():
+        shutil.rmtree(glimmer_overlay)
+    shutil.copytree(glimmer_inc, glimmer_overlay)
+    shutil.copytree(glimmer_inc, api_overlay / "glimmer15")
+
+    p1_dir = prov / "P1-entry-source-65235"
+    vfs_src = p1_dir / "selected-view.private.json"
+    vfs_out: Path | None = None
+    if vfs_src.is_file():
+        vfs_rewritten = base.rewrite_vfs_overlay(
+            json.loads(vfs_src.read_text(encoding="utf-8")),
+            app_inc,
+            p1_dir,
+        )
+        # Ensure memory_admission.h in app_inc overrides any retained P1 view
+        for root_item in vfs_rewritten.get("roots", []):
+            if isinstance(root_item, dict) and str(root_item.get("name", "")).endswith("/memory_admission.h"):
+                root_item["external-contents"] = (app_inc / "memory_admission.h").resolve().as_posix()
+        vfs_out = out_dir / "selected-view.overlay.json"
+        vfs_out.write_text(json.dumps(vfs_rewritten, indent=2) + "\n", encoding="utf-8")
+
+    nm_exe = llvm_bin / "llvm-nm.exe"
+    ar_exe = llvm_bin / "llvm-ar.exe"
+    objcopy = llvm_bin / "llvm-objcopy.exe"
+    sdk_root = workspace / "toolchain/ps5-sdk-radv/ps5-payload-sdk"
+    sdk_inc = sdk_root / "target/include"
+
+    app_cxx_base = [
+        str(llvm_bin / "clang++.exe"),
+        "--no-default-config",
+        "--target=x86_64-sie-ps5",
+        "-fno-stack-protector",
+        "-fno-plt",
+        "-femulated-tls",
+        "-fdenormal-fp-math=ieee",
+        "-fPIC",
+        "-std=c++17",
+        "-O1",
+        "-DNDEBUG",
+        "-fvisibility-nodllstorageclass=default",
+        "-fexceptions",
+        "-fcxx-exceptions",
+        "-frtti",
+        "-nostdinc++",
+        "-isystem",
+        str(sdk_inc / "c++/v1"),
+        "-isystem",
+        str(sdk_inc),
+        "-DQWEN_NATIVE_PLATFORM=1",
+        "-DGLIMMER15_NATIVE_TITLE=1",
+        "-I",
+        str(api_overlay),
+        "-I",
+        str(ROOT / "native"),
+        "-I",
+        str(app_inc),
+        "-I",
+        str(llama_src / "include"),
+        "-I",
+        str(llama_src / "ggml/include"),
+        "-I",
+        str(llama_src / "common"),
+        "-I",
+        str(llama_src / "vendor/hash"),
+        "-I",
+        str(llama_src / "src"),
+        "-I",
+        str(llama_src / "vendor"),
+        "-I",
+        str(llama_src / "vendor/nlohmann"),
+        "-I",
+        str(llama_src / "vendor/cpp-httplib"),
+    ]
+
+    # 0a. Glimmer 1.5 startup.o (accepts ps5-glimmer15-app-v1 + headless-openai-server + :8088 + /app0/glimmer15-runtime).
+    startup_obj = out_dir / "glimmer15_api_startup.o"
+    res_st = subprocess.run(
+        [*app_cxx_base, "-c", str(app_inc / "startup.cpp"), "-o", str(startup_obj)],
+        env=env,
+        capture_output=True,
+        text=True,
+        stdin=subprocess.DEVNULL,
+        timeout=120,
+    )
+    if res_st.returncode != 0:
+        raise RuntimeError(f"Glimmer 1.5 startup.cpp compile failed ({res_st.returncode}):\n{res_st.stderr[-3000:]}")
+    orig_startup_path = Path(
+        next(
+            v
+            for k, v in remap.items()
+            if "faf1b0481fd3a1c7-startup-5d35a1482afb3b4d8f59.o" in v
+            or "faf1b0481fd3a1c7-startup-5d35a1482afb3b4d8f59.o" in k
+        )
+    )
+    miss_st = base._defined_external_symbols(nm_exe, orig_startup_path, env) - base._defined_external_symbols(
+        nm_exe, startup_obj, env
+    )
+    if miss_st:
+        raise RuntimeError(f"Glimmer 1.5 startup object missing required symbols: {sorted(miss_st)}")
+
+    # 0b. Glimmer 1.5 preinit bootstrap journal object (/app0/glimmer15-runtime/entry-b* before main()).
+    bootstrap_src = prov / "R1-source-513952a2b79853db/native-bootstrap-completed-stage.private.cpp"
+    bootstrap_cpp = out_dir / "glimmer15_api_bootstrap.private.cpp"
+    bootstrap_cpp.write_text(bootstrap_src.read_text(encoding="utf-8"), encoding="utf-8", newline="\n")
+    bootstrap_obj = out_dir / "glimmer15_api_bootstrap.o"
+    res_bs = subprocess.run(
+        [*app_cxx_base, "-I", str(bootstrap_src.parent), "-c", str(bootstrap_cpp), "-o", str(bootstrap_obj)],
+        env=env,
+        capture_output=True,
+        text=True,
+        stdin=subprocess.DEVNULL,
+        timeout=120,
+    )
+    if res_bs.returncode != 0:
+        raise RuntimeError(f"Glimmer 1.5 bootstrap compile failed ({res_bs.returncode}):\n{res_bs.stderr[-3000:]}")
+    if b"/app0/glimmer15-runtime/entry-b" not in bootstrap_obj.read_bytes():
+        raise RuntimeError("Compiled bootstrap_obj is missing /app0/glimmer15-runtime/entry-b prefix")
+    orig_bootstrap_path = Path(
+        next(
+            v
+            for k, v in remap.items()
+            if "cf76573079bc82eb-native-bootstrap-boot-qualified.o" in v
+            or "cf76573079bc82eb-native-bootstrap-boot-qualified.o" in k
+        )
+    )
+    miss_bs = base._defined_external_symbols(nm_exe, orig_bootstrap_path, env) - base._defined_external_symbols(
+        nm_exe, bootstrap_obj, env
+    )
+    if miss_bs:
+        raise RuntimeError(f"Glimmer 1.5 bootstrap object missing required symbols: {sorted(miss_bs)}")
+
+    # 0c. Glimmer 1.5 external shader session object (/app0/glimmer15-runtime/shader-storage-<sha>.bin).
+    shader_session_cpp = out_dir / "glimmer15_api_shader_file_session.private.cpp"
+    shader_session_cpp.write_text(
+        resident_shader_integrity.session_source((app_inc / "shader_file_session.cpp").read_text(encoding="utf-8")),
+        encoding="utf-8",
+        newline="\n",
+    )
+    shader_session_obj = out_dir / "glimmer15_api_shader_session.o"
+    res_ss = subprocess.run(
+        [*app_cxx_base, "-c", str(shader_session_cpp), "-o", str(shader_session_obj)],
+        env=env,
+        capture_output=True,
+        text=True,
+        stdin=subprocess.DEVNULL,
+        timeout=120,
+    )
+    if res_ss.returncode != 0:
+        raise RuntimeError(f"Glimmer 1.5 shader session compile failed ({res_ss.returncode}):\n{res_ss.stderr[-3000:]}")
+    if b"/app0/glimmer15-runtime/shader-storage-" not in shader_session_obj.read_bytes():
+        raise RuntimeError("Compiled shader_session_obj is missing /app0/glimmer15-runtime/shader-storage- prefix")
+    orig_shader_session_path = Path(
+        next(
+            v
+            for k, v in remap.items()
+            if "a4a1f0ff1a7056db-budget6.o" in v or "a4a1f0ff1a7056db-budget6.o" in k
+        )
+    )
+    miss_ss = base._defined_external_symbols(nm_exe, orig_shader_session_path, env) - base._defined_external_symbols(
+        nm_exe, shader_session_obj, env
+    )
+    if miss_ss:
+        raise RuntimeError(f"Glimmer 1.5 shader session object missing required symbols: {sorted(miss_ss)}")
+
+    # 0c1b. Glimmer 1.5 shader_assets object.
+    shader_assets_cpp = out_dir / "glimmer15_api_shader_assets.private.cpp"
+    shader_assets_src = additional_shader_source.transform(
+        (app_inc / "shader_assets.cpp").read_text(encoding="utf-8")
+    ).replace('#include "../thirdparty/zlib/zlib.h"', '#include "zlib.h"')
+    shader_assets_cpp.write_text(shader_assets_src, encoding="utf-8", newline="\n")
+    shader_assets_obj = out_dir / "glimmer15_api_shader_assets.o"
+    res_sa = subprocess.run(
+        [
+            *app_cxx_base,
+            "-I",
+            str(ROOT / "native/thirdparty/zlib"),
+            "-c",
+            str(shader_assets_cpp),
+            "-o",
+            str(shader_assets_obj),
+        ],
+        env=env,
+        capture_output=True,
+        text=True,
+        stdin=subprocess.DEVNULL,
+        timeout=120,
+    )
+    if res_sa.returncode != 0:
+        raise RuntimeError(f"Glimmer 1.5 shader assets compile failed ({res_sa.returncode}):\n{res_sa.stderr[-3000:]}")
+    orig_shader_assets_path = Path(
+        next(
+            v
+            for k, v in remap.items()
+            if "6c25ab61460a459e-budget5.o" in v or "6c25ab61460a459e-budget5.o" in k
+        )
+    )
+    miss_sa = base._defined_external_symbols(nm_exe, orig_shader_assets_path, env) - base._defined_external_symbols(
+        nm_exe, shader_assets_obj, env
+    )
+    if miss_sa:
+        raise RuntimeError(f"Glimmer 1.5 shader assets object missing required symbols: {sorted(miss_sa)}")
+
+    # 0c2. Glimmer 1.5 mapped_source owner object (7,072B Q8_0 / 13,312B BF16 token_embd ImmutableRowCache).
+    glimmer_reader_hdr = out_dir / "glimmer15_mapped_source_reader.private.h"
+    glimmer_reader_hdr.write_text(
+        generate_glimmer15_mapped_source_reader_header((app_inc / "mapped_source.h").read_text(encoding="utf-8")),
+        encoding="utf-8",
+        newline="\n",
+    )
+    glimmer_owner_cpp = out_dir / "glimmer15_api_mapped_source.private.cpp"
+    glimmer_owner_cpp.write_text(
+        (app_inc / "glimmer15_mapped_source.cpp").read_text(encoding="utf-8"),
+        encoding="utf-8",
+        newline="\n",
+    )
+    glimmer_owner_obj = out_dir / "glimmer15_api_owner.o"
+    res_ow = subprocess.run(
+        [*app_cxx_base, "-I", str(out_dir), "-I", str(p1_dir), "-c", str(glimmer_owner_cpp), "-o", str(glimmer_owner_obj)],
+        env=env,
+        capture_output=True,
+        text=True,
+        stdin=subprocess.DEVNULL,
+        timeout=120,
+    )
+    if res_ow.returncode != 0:
+        raise RuntimeError(
+            f"Glimmer 1.5 mapped_source owner compile failed ({res_ow.returncode}):\n{res_ow.stderr[-4000:]}"
+        )
+    if b"qwen-Q2-bundle-probe-" in glimmer_owner_obj.read_bytes() or b"qwen-full-bundles-" in glimmer_owner_obj.read_bytes():
+        raise RuntimeError("Compiled glimmer_owner_obj still references legacy Qwen3.8 bundle paths")
+
+    # 0d. Glimmer 1.5 libllama archive overlay:
+    #   1) tokenizer.ggml.pre == "inkling2" (GPT-4o regex + ignore_merges = true) in llama-vocab.cpp.o
+    #   2) Final-layer (il == n_layer - 1) pre-wqkv_gate/wo inp_out_ids logit cropping in muse-glimmer.cpp
+    orig_libllama_path = Path(
+        next(
+            v
+            for k, v in remap.items()
+            if "5068d29839697c48-libllama.a" in v or "5068d29839697c48-libllama.a" in k
+        )
+    )
+    vocab_work_dir = out_dir / "llama_glimmer15_overlay"
+    vocab_work_dir.mkdir(parents=True, exist_ok=True)
+    vocab_src_text = (llama_src / "src/llama-vocab.cpp").read_text(encoding="utf-8")
+    if 'tokenizer_pre == "inkling2"' not in vocab_src_text:
+        old_gpt4o_vocab = (
+            '                tokenizer_pre == "talkie") {\n'
+            "                pre_type = LLAMA_VOCAB_PRE_TYPE_GPT4O;\n"
+            "                clean_spaces = false;"
+        )
+        new_inkling2_vocab = (
+            old_gpt4o_vocab
+            + "\n            } else if (\n"
+            '                tokenizer_pre == "inkling2") {\n'
+            "                pre_type = LLAMA_VOCAB_PRE_TYPE_GPT4O;\n"
+            "                special_bos_id = LLAMA_TOKEN_NULL;\n"
+            "                clean_spaces = false;\n"
+            "                ignore_merges = true;"
+        )
+        vocab_src_text = base._require_replace(
+            vocab_src_text, old_gpt4o_vocab, new_inkling2_vocab, "glimmer15_inkling2_vocab_pre_tokenizer"
+        )
+    patched_vocab_cpp = vocab_work_dir / "glimmer15_llama_vocab.private.cpp"
+    patched_vocab_cpp.write_text(vocab_src_text, encoding="utf-8", newline="\n")
+    patched_vocab_obj = vocab_work_dir / "llama-vocab.cpp.o"
+
+    cc_llama_unit_base = [
+        str(llvm_bin / "clang++.exe"),
+        "--no-default-config",
+        "--target=x86_64-sie-ps5",
+        "-DGGML_USE_CPU",
+        "-DGGML_USE_VULKAN",
+        "-fno-stack-protector",
+        "-fno-plt",
+        "-femulated-tls",
+        "-fdenormal-fp-math=ieee",
+        "-fvisibility-nodllstorageclass=default",
+        "-isysroot",
+        str(sdk_root),
+        "-nostdinc++",
+        "-isystem",
+        str(sdk_inc / "c++/v1"),
+        "-isystem",
+        str(sdk_inc),
+        "-std=c++17",
+        "-fexceptions",
+        "-fcxx-exceptions",
+        "-frtti",
+        "-O3",
+        "-DNDEBUG",
+        "-fPIC",
+        "-I",
+        str(llama_src / "src"),
+        "-I",
+        str(llama_src / "include"),
+        "-I",
+        str(llama_src / "ggml/include"),
+    ]
+    res_voc = subprocess.run(
+        [*cc_llama_unit_base, "-c", str(patched_vocab_cpp), "-o", str(patched_vocab_obj)],
+        env=env,
+        capture_output=True,
+        text=True,
+        stdin=subprocess.DEVNULL,
+        timeout=180,
+    )
+    if res_voc.returncode != 0:
+        raise RuntimeError(f"Glimmer 1.5 llama-vocab.cpp compile failed ({res_voc.returncode}):\n{res_voc.stderr[-3000:]}")
+    if b"inkling2\x00" not in patched_vocab_obj.read_bytes():
+        raise RuntimeError("Compiled llama-vocab.cpp.o is missing 'inkling2' pre-tokenizer literal")
+
+    orig_vocab_extract = vocab_work_dir / "orig-llama-vocab.cpp.o"
+    res_ext = subprocess.run(
+        [str(ar_exe), "p", str(orig_libllama_path), "llama-vocab.cpp.o"],
+        env=env,
+        capture_output=True,
+        stdin=subprocess.DEVNULL,
+        timeout=60,
+    )
+    if res_ext.returncode != 0 or not res_ext.stdout:
+        raise RuntimeError("Failed to extract baseline llama-vocab.cpp.o from libllama.a")
+    orig_vocab_extract.write_bytes(res_ext.stdout)
+    miss_voc = base._defined_external_symbols(nm_exe, orig_vocab_extract, env) - base._defined_external_symbols(
+        nm_exe, patched_vocab_obj, env
+    )
+    if miss_voc:
+        raise RuntimeError(f"Patched llama-vocab.cpp.o missing required symbols: {sorted(miss_voc)}")
+
+    # Compile patched src/models/muse-glimmer.cpp (final-layer prefill crop) and weaken unity_6_cxx.cxx.o duplicates
+    muse_src_patched = _patch_muse_glimmer_final_layer_crop(
+        (llama_src / "src/models/muse-glimmer.cpp").read_text(encoding="utf-8")
+    )
+    patched_muse_cpp = vocab_work_dir / "glimmer15_muse_glimmer.private.cpp"
+    patched_muse_cpp.write_text(muse_src_patched, encoding="utf-8", newline="\n")
+    glimmer15_muse_model_obj = out_dir / "glimmer15_muse_model.o"
+    res_muse = subprocess.run(
+        [
+            *cc_llama_unit_base,
+            "-I",
+            str(llama_src / "src/models"),
+            "-c",
+            str(patched_muse_cpp),
+            "-o",
+            str(glimmer15_muse_model_obj),
+        ],
+        env=env,
+        capture_output=True,
+        text=True,
+        stdin=subprocess.DEVNULL,
+        timeout=180,
+    )
+    if res_muse.returncode != 0:
+        raise RuntimeError(
+            f"Glimmer 1.5 muse-glimmer.cpp compile failed ({res_muse.returncode}):\n{res_muse.stderr[-3000:]}"
+        )
+
+    unity6_extract = vocab_work_dir / "unity_6_cxx.cxx.o"
+    res_u6 = subprocess.run(
+        [str(ar_exe), "p", str(orig_libllama_path), "unity_6_cxx.cxx.o"],
+        env=env,
+        capture_output=True,
+        stdin=subprocess.DEVNULL,
+        timeout=60,
+    )
+    if res_u6.returncode != 0 or not res_u6.stdout:
+        raise RuntimeError("Failed to extract unity_6_cxx.cxx.o from libllama.a")
+    unity6_extract.write_bytes(res_u6.stdout)
+
+    nm_u6 = subprocess.run(
+        [str(nm_exe), "--defined-only", str(unity6_extract)],
+        env=env,
+        capture_output=True,
+        text=True,
+        stdin=subprocess.DEVNULL,
+        timeout=60,
+    )
+    weaken_syms = sorted({
+        line.split()[-1]
+        for line in nm_u6.stdout.splitlines()
+        if "24llama_model_muse_glimmer" in line
+    })
+    if not weaken_syms:
+        raise RuntimeError("Expected llama_model_muse_glimmer symbols in unity_6_cxx.cxx.o")
+    weaken_list_file = vocab_work_dir / "weaken_muse_glimmer.syms"
+    weaken_list_file.write_text("\n".join(weaken_syms) + "\n", encoding="utf-8", newline="\n")
+    res_wk = subprocess.run(
+        [str(objcopy), f"--weaken-symbols={weaken_list_file}", str(unity6_extract)],
+        env=env,
+        capture_output=True,
+        text=True,
+        stdin=subprocess.DEVNULL,
+        timeout=60,
+    )
+    if res_wk.returncode != 0:
+        raise RuntimeError(f"llvm-objcopy --weaken-symbols on unity_6_cxx.cxx.o failed:\n{res_wk.stderr}")
+
+    glimmer_libllama = out_dir / "libllama.glimmer15.a"
+    shutil.copy2(orig_libllama_path, glimmer_libllama)
+    res_ar = subprocess.run(
+        [str(ar_exe), "r", str(glimmer_libllama), str(patched_vocab_obj), str(unity6_extract)],
+        env=env,
+        capture_output=True,
+        text=True,
+        stdin=subprocess.DEVNULL,
+        timeout=300,
+    )
+    if res_ar.returncode != 0:
+        raise RuntimeError(f"llvm-ar replacement in libllama.glimmer15.a failed: {res_ar.stderr}")
+
+    # 0e. Glimmer 1.5 llama-context.o (non-overlapping sched/reserve reset + zero-submit UMA readback).
+    ctx_src_text = checkpoint_trial_source.transform(
+        (llama_src / "src/llama-context.cpp").read_text(encoding="utf-8"), True
+    ).replace('#include "checkpoint_device_trial.h"', '#include "checkpoint_device_pool_trial.h"')
+    ctx_src_text = base._require_replace(
+        ctx_src_text,
+        '#include "llama-context.h"',
+        '#include "llama-context.h"\nextern "C" bool qwen_completed_routes_is_active() noexcept;',
+        "glimmer15_ctx_completed_routes_extern_decl",
+    )
+    ctx_src_text = base._require_replace(
+        ctx_src_text,
+        "ggml_backend_alloc_ctx_tensors_from_buft(mbuf_cur.ctx.get(), buft)",
+        "qwen_checkpoint_trial::allocate(mbuf_cur,buft)",
+        "glimmer15_ctx_pooled_checkpoint_alloc",
+    )
+    ctx_src_text = base._require_replace(
+        ctx_src_text,
+        "void llama_context::sched_new(size_t max_nodes, bool parallel) {",
+        "void llama_context::sched_new(size_t max_nodes, bool parallel) {\n    sched.reset();",
+        "glimmer15_ctx_sched_reset_before_new",
+    )
+    ctx_src_text = base._require_replace(
+        ctx_src_text,
+        "    gf_res_reserve.reset(new llm_graph_result(max_nodes));\n    gf_res_prev_active = nullptr;",
+        "    gf_res_prev_active = nullptr;\n    gf_res_reserve.reset();\n    gf_res_reserve.reset(new llm_graph_result(max_nodes));",
+        "glimmer15_ctx_gf_reserve_reset_before_new",
+    )
+    ctx_src_text = base._require_replace(
+        ctx_src_text,
+        "                ggml_backend_tensor_get_async(backend_res, t_logits, logits_out, 0, n_outputs*n_vocab*sizeof(float));",
+        "                if (t_logits->ne[0] < n_vocab && t_logits->ne[1] == n_outputs) {\n"
+        "                    const size_t row_bytes = static_cast<size_t>(t_logits->ne[0]) * sizeof(float);\n"
+        "                    if (!qwen_completed_routes_is_active()) {\n"
+        "                        ggml_backend_tensor_get_2d(\n"
+        "                            t_logits, logits_out, 0,\n"
+        "                            row_bytes, static_cast<size_t>(n_outputs), row_bytes, static_cast<size_t>(n_vocab) * sizeof(float));\n"
+        "                    } else {\n"
+        "                        ggml_backend_tensor_get_2d_async(\n"
+        "                            backend_res, t_logits, logits_out, 0,\n"
+        "                            row_bytes, static_cast<size_t>(n_outputs), row_bytes, static_cast<size_t>(n_vocab) * sizeof(float));\n"
+        "                    }\n"
+        "                } else if (!qwen_completed_routes_is_active()) {\n"
+        "                    ggml_backend_tensor_get(t_logits, logits_out, 0, n_outputs*n_vocab*sizeof(float));\n"
+        "                } else {\n"
+        "                    ggml_backend_tensor_get_async(backend_res, t_logits, logits_out, 0, n_outputs*n_vocab*sizeof(float));\n"
+        "                }",
+        "glimmer15_ctx_compact_gpu_argmax_readback",
+    )
+    patched_ctx_cpp = vocab_work_dir / "glimmer15_llama_context.private.cpp"
+    patched_ctx_cpp.write_text(ctx_src_text, encoding="utf-8", newline="\n")
+    llama_context_obj = out_dir / "glimmer15_api_context.o"
+    res_ctx = subprocess.run(
+        [
+            *cc_llama_unit_base,
+            "-I",
+            str(api_overlay),
+            "-I",
+            str(app_inc),
+            "-c",
+            str(patched_ctx_cpp),
+            "-o",
+            str(llama_context_obj),
+        ],
+        env=env,
+        capture_output=True,
+        text=True,
+        stdin=subprocess.DEVNULL,
+        timeout=240,
+    )
+    if res_ctx.returncode != 0:
+        raise RuntimeError(
+            f"Glimmer 1.5 llama-context.cpp compile failed ({res_ctx.returncode}):\n{res_ctx.stderr[-3000:]}"
+        )
+    orig_ctx_path = Path(
+        next(
+            v
+            for k, v in remap.items()
+            if "308f364d82dca861-context.o" in v or "308f364d82dca861-context.o" in k
+        )
+    )
+    miss_ctx = base._defined_external_symbols(nm_exe, orig_ctx_path, env) - base._defined_external_symbols(
+        nm_exe, llama_context_obj, env
+    )
+    if miss_ctx:
+        raise RuntimeError(f"Glimmer 1.5 llama-context.o missing required symbols: {sorted(miss_ctx)}")
+
+    # 1. Shared route-capture ABI object (no-op on dense 52-layer Muse Glimmer 1.5, preserves linker symbols).
+    capture_cpp = app_inc / "completed_expert_routes.cpp"
+    capture_obj = out_dir / "glimmer15_api_capture.o"
+    cc_cap = base.build_route_capture_compile_command(seb["commands"][1], capture_cpp, capture_obj, app_inc, llama_src)
+    cc_cap[1:1] = ["-DGLIMMER15_NATIVE_TITLE=1", "-I", str(ROOT / "native")]
+    res_cap = subprocess.run(cc_cap, env=env, capture_output=True, text=True, stdin=subprocess.DEVNULL, timeout=180)
+    if res_cap.returncode != 0:
+        raise RuntimeError(f"Route-capture compile failed ({res_cap.returncode}):\n{res_cap.stderr[-4000:]}")
+    orig_cap_path = Path(
+        next(v for k, v in remap.items() if "58b802f609c8221b-capture.o" in v or "58b802f609c8221b-capture.o" in k)
+    )
+    miss_cap = base._defined_external_symbols(nm_exe, orig_cap_path, env) - base._defined_external_symbols(
+        nm_exe, capture_obj, env
+    )
+    if miss_cap:
+        raise RuntimeError(f"Route-capture object missing required symbols: {sorted(miss_cap)}")
+
+    # 2. Retained model_graph.o (preserves libllama symbol link closure).
+    p1_model_dir = prov / "P1-model-source-65225"
+    p1_providers = json.loads(next(p1_model_dir.glob("canonical-P1-providers*.json")).read_text(encoding="utf-8"))
+    p1_post_trunk_src = next((p1_model_dir / "graph").glob("*-qwen4exp.post-trunk.cpp"))
+    p1_source_view_json = next((p1_model_dir / "graph").glob("source-view*.json"))
+    post_trunk_out = out_dir / "glimmer15_api_qwen4exp.post-trunk.cpp"
+    post_trunk_out.write_text(
+        base.transform_model_graph_skip_zero_output_head(
+            base.transform_model_graph_ple_fusion(p1_post_trunk_src.read_text(encoding="utf-8"))
+        ),
+        encoding="utf-8",
+        newline="\n",
+    )
+    mg_vfs = base.rewrite_vfs_overlay(
+        json.loads(p1_source_view_json.read_text(encoding="utf-8")),
+        app_inc,
+        p1_model_dir / "graph",
+    )
+    for root_entry in mg_vfs.get("roots", []):
+        if "qwen4exp.post-trunk.cpp" in root_entry.get("name", ""):
+            root_entry["external-contents"] = post_trunk_out.resolve().as_posix()
+    mg_vfs_out = out_dir / "model-graph-source-view.overlay.json"
+    mg_vfs_out.write_text(json.dumps(mg_vfs, indent=2) + "\n", encoding="utf-8")
+    model_graph_obj = out_dir / "glimmer15_api_model_graph.o"
+    cc_mg = base.build_model_graph_compile_command(
+        p1_providers["graph_command"], model_graph_obj, app_inc, api_overlay, mg_vfs_out
+    )
+    cc_mg[1:1] = ["-DGLIMMER15_NATIVE_TITLE=1", "-I", str(ROOT / "native")]
+    res_mg = subprocess.run(cc_mg, env=env, capture_output=True, text=True, stdin=subprocess.DEVNULL, timeout=180)
+    if res_mg.returncode != 0:
+        raise RuntimeError(f"Model graph compile failed ({res_mg.returncode}):\n{res_mg.stderr[-4000:]}")
+    orig_mg_path = Path(
+        next(v for k, v in remap.items() if "P1-bd7f0537af692d66-model_graph.o" in v or "P1-bd7f0537af692d66-model_graph.o" in k)
+    )
+    miss_mg = base._defined_external_symbols(nm_exe, orig_mg_path, env) - base._defined_external_symbols(
+        nm_exe, model_graph_obj, env
+    )
+    if miss_mg:
+        raise RuntimeError(f"Model graph object missing required symbols: {sorted(miss_mg)}")
+
+    # 3. PS5 gfx1013 Wave64 compute shaders (38 main including IQ4_XS/IQ3_XXS/IQ2_S/IQ2_XS + rms_norm_eq6656, all < 32 KiB SQC I-cache).
+    shader_loc_path = Path(
+        next(
+            item["path"]
+            for item in ret
+            if isinstance(item, dict) and Path(item.get("original_path", "")).name == "shader-locations.o"
+        )
+    )
+    ps5_shader_objs = base.build_ps5_compute_shader_objects(
+        workspace, llama_src, app_inc, shader_loc_path, out_dir, env
+    )
+    base.build_ps5_gdn_fused_spv_header(workspace, app_inc, out_dir, env)
+
+    # 4. Shared Vulkan buffers & UMA 64 MiB stream-read + 16,384 persistent VkDescriptorSet cache object.
+    vk_override = next(
+        x
+        for x in orig_link_rec["bounded_model_source_overrides"]["objects"]
+        if x.get("source") == "ggml/src/ggml-vulkan/ggml-vulkan-buffers.cpp"
+    )
+    vk_buf_base = base.reconstruct_completed_upload_vk_buffers_source(
+        llama_src,
+        ROOT / "patches/native-model-io/0003-ggml-vulkan-buffers.patch",
+        vk_override["actual_source"]["sha256"],
+    )
+    vk_buffers_cpp_out = out_dir / "glimmer15_api_vulkan_buffers.private.cpp"
+    vk_buffers_cpp_out.write_text(
+        base.transform_vk_buffers_uma_stream_read(vk_buf_base),
+        encoding="utf-8",
+        newline="\n",
+    )
+    (out_dir / "ggml-vulkan-shaders.hpp").write_text("#pragma once\n", encoding="utf-8", newline="\n")
+    vk_buffers_obj = out_dir / "glimmer15_api_vulkan_buffers.o"
+    cc_vk_buf = base.build_vk_buffers_compile_command(
+        vk_override["command"], vk_buffers_cpp_out, vk_buffers_obj, app_inc, api_overlay, out_dir
+    )
+    cc_vk_buf[1:1] = ["-DGLIMMER15_NATIVE_TITLE=1", "-I", str(ROOT / "native")]
+    res_vk_buf = subprocess.run(
+        cc_vk_buf, env=env, capture_output=True, text=True, stdin=subprocess.DEVNULL, timeout=180
+    )
+    if res_vk_buf.returncode != 0:
+        raise RuntimeError(f"Vulkan buffers compile failed ({res_vk_buf.returncode}):\n{res_vk_buf.stderr[-4000:]}")
+    orig_vk_buf_path = Path(
+        next(
+            v
+            for k, v in remap.items()
+            if "c740a85da42629f1-vulkan-completed-upload.o" in v or "c740a85da42629f1-vulkan-completed-upload.o" in k
+        )
+    )
+    miss_vk_buf = base._defined_external_symbols(nm_exe, orig_vk_buf_path, env) - base._defined_external_symbols(
+        nm_exe, vk_buffers_obj, env
+    )
+    if miss_vk_buf:
+        raise RuntimeError(f"Vulkan buffers object missing required symbols: {sorted(miss_vk_buf)}")
+
+    # 5. Retained llama-graph.o.
+    graph_prov = (
+        graph_provenance_dir.resolve()
+        if graph_provenance_dir
+        else (prov.parent.parent / "performance-20261102/G1-current-graph-64020").resolve()
+    )
+    graph_rec = json.loads((graph_prov / "result.private.json").read_text(encoding="utf-8"))
+    graph_src_bytes = (graph_prov / "graph.private.cpp").read_bytes()
+    graph_src_sha = hashlib.sha256(graph_src_bytes).hexdigest()
+    if graph_src_sha != graph_rec["source"]["sha256"]:
+        raise RuntimeError(
+            f"Retained llama-graph source SHA-256 mismatch: expected {graph_rec['source']['sha256']}, got {graph_src_sha}"
+        )
+    llama_graph_cpp_out = out_dir / "glimmer15_api_llama_graph.private.cpp"
+    llama_graph_cpp_out.write_text(
+        base.transform_graph_inplace_recurrent_state_view(
+            base.transform_graph_single_split_decode_router(graph_src_bytes.decode("utf-8"))
+        ),
+        encoding="utf-8",
+        newline="\n",
+    )
+    llama_graph_obj = out_dir / "glimmer15_api_graph.o"
+    cc_lg = base.build_llama_graph_compile_command(
+        graph_rec["command"], llama_graph_cpp_out, llama_graph_obj, app_inc, api_overlay
+    )
+    cc_lg[1:1] = ["-DGLIMMER15_NATIVE_TITLE=1", "-I", str(ROOT / "native")]
+    res_lg = subprocess.run(cc_lg, env=env, capture_output=True, text=True, stdin=subprocess.DEVNULL, timeout=180)
+    if res_lg.returncode != 0:
+        raise RuntimeError(f"Llama graph compile failed ({res_lg.returncode}):\n{res_lg.stderr[-4000:]}")
+    orig_lg_path = Path(
+        next(v for k, v in remap.items() if "e8152b929e539b9c-graph.o" in v or "e8152b929e539b9c-graph.o" in k)
+    )
+    miss_lg = base._defined_external_symbols(nm_exe, orig_lg_path, env) - base._defined_external_symbols(
+        nm_exe, llama_graph_obj, env
+    )
+    if miss_lg:
+        raise RuntimeError(f"Llama graph object missing required symbols: {sorted(miss_lg)}")
+
+    # 6. Pinned PS5-Vulkan-Inference (9c4bcc0e..., cumulative-compute-gl2-cache-fastwait) driver overlay.
+    driver_archive_override: Path | None = None
+    changed_driver_members: list[str] = []
+    if (driver_root is None) != (driver_manifest is None):
+        raise ValueError("--driver-root and --driver-manifest must be supplied together")
+    if driver_archive is not None and driver_root is not None:
+        raise ValueError("--driver-archive cannot be combined with --driver-root/--driver-manifest")
+    if driver_archive is not None:
+        driver_archive_override = driver_archive.resolve()
+        if not driver_archive_override.is_file():
+            raise FileNotFoundError(f"Driver archive not found: {driver_archive_override}")
+    if driver_root is not None and driver_manifest is not None:
+        drv_root = driver_root.resolve()
+        selected_drv = validate_driver(drv_root, driver_manifest.resolve(), lock_cfg["ps5_vulkan_inference"])
+        orig_cold_tables = Path(
+            next(
+                v
+                for k, v in remap.items()
+                if "b427b2134d4e447a-libvulkan-cold-tables.a" in v or "b427b2134d4e447a-libvulkan-cold-tables.a" in k
+            )
+        )
+        platform_obj: Path | None = None
+        npr_path = prov / "native-platform.receipt.private.json"
+        mesa_src_dir = drv_root / "vendor/PS5_Mesa"
+        mesa_bld_dir = drv_root / "build/gpu_probe/radv-ps5-windows"
+        if npr_path.is_file() and mesa_src_dir.is_dir() and mesa_bld_dir.is_dir():
+            npr = json.loads(npr_path.read_text(encoding="utf-8"))
+            plat_cmd_raw = npr.get("compile_command") or npr.get("command")
+            if plat_cmd_raw:
+                platform_obj = out_dir / "radv_ps5_platform_native.o"
+                cc_plat = base.build_native_platform_compile_command(
+                    plat_cmd_raw,
+                    ROOT / "native/driver/radv_ps5_platform_native.c",
+                    platform_obj,
+                    ROOT / "native/driver",
+                    mesa_src_dir,
+                )
+                res_plat = subprocess.run(
+                    cc_plat,
+                    cwd=str(mesa_bld_dir),
+                    env=env,
+                    capture_output=True,
+                    text=True,
+                    stdin=subprocess.DEVNULL,
+                    timeout=180,
+                )
+                if res_plat.returncode != 0:
+                    raise RuntimeError(
+                        f"Native platform compile failed ({res_plat.returncode}):\n{res_plat.stderr[-4000:]}"
+                    )
+        driver_archive_override, changed_driver_members = overlay_cold_tables_archive(
+            orig_cold_tables,
+            Path(selected_drv["archive_path"]),
+            selected_drv["changed_members"],
+            ar_exe,
+            out_dir,
+            native_platform_object=platform_obj,
+            env=env,
+        )
+
+    # 7. Retained cache.o (preserves continuous decode descriptor & symbol closure; 0 MoE slots allocated at runtime).
+    cache_prov = (
+        cache_provenance_dir.resolve()
+        if cache_provenance_dir
+        else (prov.parent.parent / "performance-20261102/selected-cache-original-overlay-object-65094").resolve()
+    )
+    cache_rec = json.loads((cache_prov / "result.private.json").read_text(encoding="utf-8"))
+    cache_vfs_rewritten = base.rewrite_vfs_overlay(
+        json.loads((cache_prov / "selected-view.private.json").read_text(encoding="utf-8")),
+        app_inc,
+        cache_prov,
+    )
+    cache_vfs_out = out_dir / "cache-selected-view.overlay.json"
+    cache_vfs_out.write_text(json.dumps(cache_vfs_rewritten, indent=2) + "\n", encoding="utf-8")
+    pre_slots_cache_cpp = base.transform_cache_wide_batch_and_hot_prewarm(
+        base.transform_cache_zero_submit_moe_sync(
+            base.transform_cache_direct_bundle_io(
+                base.transform_cache_all_hit_fastpath((cache_prov / "cache.private.cpp").read_text(encoding="utf-8"))
+            )
+        ),
+        max_batch=512,
+    )
+    orig_cache_path = Path(
+        next(v for k, v in remap.items() if "9ff5e9628df23bea-cache.o" in v or "9ff5e9628df23bea-cache.o" in k)
+    )
+    orig_cache_syms = base._defined_external_symbols(nm_exe, orig_cache_path, env)
+
+    cand_cpp_text = (p1_dir / "candidate-entry.private.cpp").read_text(encoding="utf-8")
+    tail_inc_text = (ROOT / "native/app/qwen_api_tail.inc").read_text(encoding="utf-8")
+    native_tool = prov / "ps5-native-tool.exe"
+    stub_dir = prov / "import-stubs"
+
+    receipts: list[dict] = []
+    for idx, profile_name in enumerate(profiles):
+        prof = base.GLIMMER15_PROFILES[profile_name]
+        arm = arm_override or str(prof["arm"])
+
+        entry_cpp = out_dir / f"glimmer15_entry_{profile_name}.private.cpp"
+        entry_cpp.write_text(
+            base.transform_glimmer15_candidate_entry(
+                cand_cpp_text,
+                tail_inc_text,
+                profile_name=profile_name,
+                arm_name=arm,
+                profile_cache_id=locked_profile_cache_id,
+            ),
+            encoding="utf-8",
+            newline="\n",
+        )
+        entry_obj = out_dir / f"glimmer15_entry_{profile_name}.o"
+        cc_entry = base.build_compile_command(
+            seb["commands"][1], entry_cpp, entry_obj, app_inc, api_overlay, llama_src, vfs_out
+        )
+        cc_entry[1:1] = ["-DGLIMMER15_NATIVE_TITLE=1", "-I", str(ROOT / "native")]
+        res_entry = subprocess.run(
+            cc_entry, env=env, capture_output=True, text=True, stdin=subprocess.DEVNULL, timeout=180
+        )
+        if res_entry.returncode != 0:
+            raise RuntimeError(
+                f"Entry compile failed for {profile_name} ({res_entry.returncode}):\n{res_entry.stderr[-4000:]}"
+            )
+
+        cache_cpp = out_dir / f"glimmer15_cache_{profile_name}.private.cpp"
+        cache_cpp.write_text(
+            base.transform_cache_multigroup_and_continuous_decode(
+                base.transform_cache_expanded_moe_slots(
+                    pre_slots_cache_cpp, max_active_slots=3968, min_active_slots=2048
+                ),
+                max_active_slots=3968,
+                min_active_slots=2048,
+            ),
+            encoding="utf-8",
+            newline="\n",
+        )
+        cache_obj = out_dir / f"glimmer15_cache_{profile_name}.o"
+        cc_cache = base.build_cache_compile_command(
+            cache_rec["command"], cache_cpp, cache_obj, app_inc, api_overlay, cache_vfs_out
+        )
+        cc_cache[1:1] = ["-DGLIMMER15_NATIVE_TITLE=1", "-I", str(ROOT / "native")]
+        res_cache = subprocess.run(
+            cc_cache, env=env, capture_output=True, text=True, stdin=subprocess.DEVNULL, timeout=180
+        )
+        if res_cache.returncode != 0:
+            raise RuntimeError(
+                f"Cache object compile failed for {profile_name} ({res_cache.returncode}):\n{res_cache.stderr[-4000:]}"
+            )
+        miss_cache = orig_cache_syms - base._defined_external_symbols(nm_exe, cache_obj, env)
+        if miss_cache:
+            raise RuntimeError(f"Cache object missing required symbols ({profile_name}): {sorted(miss_cache)}")
+
+        pie_elf = out_dir / f"glimmer15-native-{profile_name}.pie.elf"
+        ld = base.build_link_command(
+            reb["link_command"],
+            entry_obj,
+            pie_elf,
+            remap,
+            owner_obj=owner_object.resolve() if owner_object else glimmer_owner_obj,
+            identities_obj=identities_object.resolve() if identities_object else None,
+            capture_obj=capture_obj,
+            cache_obj=cache_obj,
+            model_graph_obj=model_graph_obj,
+            driver_archive=driver_archive_override,
+            ps5_shader_objects=ps5_shader_objs,
+            vk_buffers_obj=vk_buffers_obj,
+            llama_graph_obj=llama_graph_obj,
+            startup_obj=startup_obj,
+            bootstrap_obj=bootstrap_obj,
+            shader_session_obj=shader_session_obj,
+            shader_assets_obj=shader_assets_obj,
+            llama_context_obj=llama_context_obj,
+            llama_archive=glimmer_libllama,
+            extra_model_objs=[glimmer15_muse_model_obj],
+        )
+        res_ld = subprocess.run(ld, env=env, capture_output=True, text=True, stdin=subprocess.DEVNULL, timeout=600)
+        if res_ld.returncode != 0:
+            raise RuntimeError(f"Link failed for {profile_name} ({res_ld.returncode}):\n{res_ld.stderr[-4000:]}")
+        pie_raw = pie_elf.read_bytes()
+        for req_bytes, req_lbl in (
+            (b"inkling2\x00", "inkling2 BPE pre-tokenizer"),
+            (b"/app0/glimmer15-runtime/entry-b", "glimmer15 preinit bootstrap journal path"),
+            (b"/app0/glimmer15-runtime/shader-storage-", "glimmer15 external shader storage path"),
+            (b"ps5-glimmer15-first-generation-v1", "glimmer15 first-generation policy schema"),
+            (b"ps5-glimmer15-profile-conversion-v1", "glimmer15 profile conversion receipt schema"),
+            (b"MGPXSSD1", "glimmer15 SSD prefix cache magic"),
+            (b"<atem:function_calls>", "glimmer15 ATEM tool-calling parser/renderer"),
+        ):
+            if req_bytes not in pie_raw:
+                raise RuntimeError(f"Linked PIE ELF for {profile_name} missing required {req_lbl}")
+        del pie_raw
+
+        drv_geom = audit_linked_storage(pie_elf, orig_link_rec["lossless_driver_tables"])
+        if not drv_geom.get("passed"):
+            raise RuntimeError(f"Driver table storage audit failed for {profile_name}: {drv_geom}")
+
+        app_elf = out_dir / f"application-{profile_name}.pie.elf"
+        eboot_elf = out_dir / f"eboot-{profile_name}.elf"
+        eboot_arm_bin = out_dir / f"eboot-{arm}.bin"
+        steps = [
+            ("strip", [str(objcopy), "--strip-debug", str(pie_elf), str(app_elf)]),
+            (
+                "convert",
+                [str(native_tool), "link", "--in", str(app_elf), "--out", str(eboot_elf)]
+                + [x for stub in base.IMPORT_STUBS for x in ("--stub", str(stub_dir / stub))],
+            ),
+            ("sign", [str(native_tool), "self", "--sign", "--in", str(eboot_elf), "--out", str(eboot_arm_bin)]),
+            ("inspect", [str(native_tool), "self", "--inspect", "--file", str(eboot_arm_bin)]),
+        ]
+        inspect_stdout = ""
+        for step_name, cmd in steps:
+            res = subprocess.run(cmd, env=env, capture_output=True, text=True, stdin=subprocess.DEVNULL, timeout=60)
+            if res.returncode != 0:
+                raise RuntimeError(
+                    f"SELF step {step_name} failed for {profile_name} ({res.returncode}):\n{res.stderr[-2000:]}"
+                )
+            if step_name == "inspect":
+                inspect_stdout = res.stdout.strip()
+
+        eboot_bytes = eboot_arm_bin.read_bytes()
+        sha256 = hashlib.sha256(eboot_bytes).hexdigest()
+        if idx == 0:
+            shutil.copy2(eboot_arm_bin, out_dir / "eboot.bin")
+
+        summary = {
+            "schema": "ps5-glimmer15-openai-api-build-receipt-v1",
+            "title_id": app_cfg["title_id"],
+            "model_id": app_cfg["model_id"],
+            "port": app_cfg["port"],
+            "profile": profile_name,
+            "arm": arm,
+            "profile_cache_id": locked_profile_cache_id,
+            "gpu_resident_tensors": 730,
+            "gpu_resident_bytes": 8540197120,
+            "ssd_token_embd_bytes": 1428883456,
+            "direct_ram_banks": 5,
+            "embd_shard_magic": "MGEMQ801",
+            "ssd_prefix_magic": "MGPXSSD1",
+            "custom_wave64_compute_shaders": 38,
+            "pie_elf_bytes": pie_elf.stat().st_size,
+            "eboot_bytes": len(eboot_bytes),
+            "eboot_sha256": sha256,
+            "eboot_path": str(eboot_arm_bin),
+            "self_inspect_ok": bool(inspect_stdout),
+            "driver_tables": drv_geom["table_count"],
+            "driver_pool_sha256": drv_geom["actual_linked_pool_SHA256"],
+            "changed_driver_members": changed_driver_members,
+            "PS5_operations": 0,
+        }
+        (out_dir / f"receipt-{arm}.json").write_text(json.dumps(summary, indent=2) + "\n", encoding="utf-8")
+        receipts.append(summary)
+
+    return receipts
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--provenance", type=Path, required=True, help="Retained native build provenance directory")
+    parser.add_argument("--workspace", type=Path, required=True, help="PS5 toolchain workspace root")
+    parser.add_argument("--llama-src", type=Path, required=True, help="Pinned upstream llama.cpp directory")
+    parser.add_argument("--out", type=Path, required=True, help="Build output directory outside the Git repository")
+    parser.add_argument(
+        "--profile",
+        choices=("profile_b_resident",),
+        default="profile_b_resident",
+        help="Muse Glimmer 1.5 precision/residency profile to build (default: profile_b_resident)",
+    )
+    parser.add_argument("--app-include", type=Path, default=ROOT / "native/app", help="native/app header directory")
+    parser.add_argument("--cache-provenance", type=Path, default=None, help="Optional cache provenance override")
+    parser.add_argument("--graph-provenance", type=Path, default=None, help="Optional llama-graph provenance override")
+    parser.add_argument("--driver-root", type=Path, default=None, help="Pinned PS5-Vulkan-Inference checkout root")
+    parser.add_argument("--driver-manifest", type=Path, default=None, help="Selected driver manifest.private.json")
+    parser.add_argument("--driver-archive", type=Path, default=None, help="Optional pre-overlaid driver archive")
+    parser.add_argument("--owner-object", type=Path, default=None, help="Optional override owner.o")
+    parser.add_argument("--identities-object", type=Path, default=None, help="Optional override identities.o")
+    parser.add_argument("--arm", default=None, help="Optional arm identifier override (single profile only)")
+    args = parser.parse_args()
+
+    receipts = build_glimmer15_selfs(
+        provenance_dir=args.provenance,
+        workspace_dir=args.workspace,
+        llama_src_dir=args.llama_src,
+        out_dir=args.out,
+        profiles=[args.profile],
+        app_include_dir=args.app_include,
+        cache_provenance_dir=args.cache_provenance,
+        graph_provenance_dir=args.graph_provenance,
+        driver_root=args.driver_root,
+        driver_manifest=args.driver_manifest,
+        driver_archive=args.driver_archive,
+        owner_object=args.owner_object,
+        identities_object=args.identities_object,
+        arm_override=args.arm,
+    )
+    for rec in receipts:
+        print(json.dumps(rec), flush=True)
+
+
+if __name__ == "__main__":
+    main()

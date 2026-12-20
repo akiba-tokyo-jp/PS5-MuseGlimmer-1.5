@@ -1,0 +1,16 @@
+{
+  "schema": "ps5-glimmer15-app-v1",
+  "title_id": "PPSA99195",
+  "model_id": "muse-glimmer-1.5-30b",
+  "profile": "profile_b_resident",
+  "development_policy": "/app0/glimmer15-runtime/development.json",
+  "model_receipt": "/app0/glimmer15-runtime/model/model-receipt.json",
+  "web_assets": "/app0/glimmer15-runtime/web",
+  "port": 8088,
+  "context_tokens": 32768,
+  "prefill_tokens": 512,
+  "kv_type": "q8_0",
+  "grammar_constrained_tools": true,
+  "native_display": false,
+  "mode": "headless-openai-server"
+}
