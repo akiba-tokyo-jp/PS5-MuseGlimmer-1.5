@@ -53,6 +53,8 @@ def _sha256_file(path: Path) -> str:
 
 def _link_or_copy(src: Path, dst: Path) -> None:
     if dst.exists():
+        if src.resolve() == dst.resolve():
+            return
         dst.unlink()
     try:
         os.link(src, dst)
@@ -382,6 +384,7 @@ def stage_glimmer15_runtime(
     shader_storage_path: Path | None = None,
     libc_prx_path: Path | None = None,
     icon0_path: Path | None = None,
+    eagle1l_bundle_path: Path | None = None,
     context_tokens: int | None = None,
     enable_live_console_policy: bool = False,
     run_id: str | None = None,
@@ -483,6 +486,18 @@ def stage_glimmer15_runtime(
         _link_or_copy(sp, dst_sp)
         staged_shader_file = dst_sp.name
 
+    staged_eagle1l_file: str | None = None
+    if eagle1l_bundle_path is not None:
+        ep = eagle1l_bundle_path.resolve()
+        if not ep.is_file():
+            raise FileNotFoundError(f"GlimmerEagle1L bundle file not found: {ep}")
+        with ep.open("rb") as ef:
+            if ef.read(8) != b"MGEAG1L1":
+                raise ValueError(f"Expected MGEAG1L1 magic in {ep}")
+        dst_ep = runtime_dir / "glimmer15-eagle1l.bin"
+        _link_or_copy(ep, dst_ep)
+        staged_eagle1l_file = dst_ep.name
+
     if enable_live_console_policy:
         if receipt_bytes <= 0:
             raise ValueError("--enable-live-console-policy requires --model-dir with model-receipt.json")
@@ -515,6 +530,7 @@ def stage_glimmer15_runtime(
         "live_console_policy_enabled": enable_live_console_policy,
         "staged_model_files": staged_model_files,
         "staged_shader_storage": staged_shader_file,
+        "staged_eagle1l_bundle": staged_eagle1l_file,
         "staged_libc_prx": staged_libc_prx,
         "amm_va_range_gib": param_json["amm"]["vaRangeInGib"],
         "gpu_page_table_bytes": param_json["kernel"]["gpuPageTableSize"],
@@ -534,6 +550,7 @@ def main() -> None:
     parser.add_argument("--shader-storage", type=Path, default=None, help="Optional external shader-storage-*.bin")
     parser.add_argument("--libc-prx", type=Path, default=None, help="Optional Prospero sce_module/libc.prx path")
     parser.add_argument("--icon0", type=Path, default=None, help="Optional custom sce_sys/icon0.png path")
+    parser.add_argument("--eagle1l-bundle", type=Path, default=None, help="Optional MGEAG1L1 glimmer15-eagle1l.bin path")
     parser.add_argument("--context-tokens", type=int, default=None, help="Optional context_tokens override [256..65536]")
     parser.add_argument(
         "--enable-live-console-policy",
@@ -550,6 +567,7 @@ def main() -> None:
         shader_storage_path=args.shader_storage,
         libc_prx_path=args.libc_prx,
         icon0_path=args.icon0,
+        eagle1l_bundle_path=args.eagle1l_bundle,
         context_tokens=args.context_tokens,
         enable_live_console_policy=args.enable_live_console_policy,
         run_id=args.run_id,

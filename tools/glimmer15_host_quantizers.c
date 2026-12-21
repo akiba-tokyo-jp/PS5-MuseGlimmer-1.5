@@ -365,3 +365,130 @@ GLIMMER15_EXPORT int glimmer15_dequantize_row(
             return -1;
     }
 }
+
+static void glimmer15_transpose_iq2_xs_4rows(const uint8_t * src4, uint8_t * dst4, uint32_t num_blocks_per_row) {
+    const size_t row_bytes = (size_t)num_blocks_per_row * 74u;
+    uint32_t * dst_u32 = (uint32_t *)dst4;
+    const uint32_t n_pairs = num_blocks_per_row >> 1u;
+    for (uint32_t p = 0; p < n_pairs; ++p) {
+        uint32_t * tile = dst_u32 + (size_t)p * 148u;
+        const block_iq2_xs * blk[4][2];
+        for (uint32_t r = 0; r < 4; ++r) {
+            const block_iq2_xs * rbase = (const block_iq2_xs *)(src4 + (size_t)r * row_bytes);
+            blk[r][0] = &rbase[2u * p + 0u];
+            blk[r][1] = &rbase[2u * p + 1u];
+        }
+        for (uint32_t lane = 0; lane < 64; ++lane) {
+            const uint32_t ix2    = lane >> 5u;
+            const uint32_t itid32 = lane & 31u;
+            tile[2u * lane + 0u] = (uint32_t)(blk[0][ix2]->qs[itid32]) | ((uint32_t)(blk[1][ix2]->qs[itid32]) << 16u);
+            tile[2u * lane + 1u] = (uint32_t)(blk[2][ix2]->qs[itid32]) | ((uint32_t)(blk[3][ix2]->qs[itid32]) << 16u);
+        }
+        for (uint32_t ix2 = 0; ix2 < 2; ++ix2) {
+            for (uint32_t w = 0; w < 8; ++w) {
+                uint32_t packed = 0;
+                for (uint32_t half = 0; half < 2; ++half) {
+                    const uint32_t sub16 = 2u * w + half;
+                    const uint32_t ib32  = sub16 >> 1u;
+                    const uint32_t nsh   = 4u * (sub16 & 1u);
+                    uint32_t nib4 = 0;
+                    for (uint32_t r = 0; r < 4; ++r) {
+                        const uint32_t nib = ((uint32_t)(blk[r][ix2]->scales[ib32]) >> nsh) & 0xFu;
+                        nib4 |= (nib << (4u * r));
+                    }
+                    packed |= (nib4 << (16u * half));
+                }
+                tile[128u + ix2 * 8u + w] = packed;
+            }
+        }
+        for (uint32_t ix2 = 0; ix2 < 2; ++ix2) {
+            uint16_t d0 = 0, d1 = 0, d2 = 0, d3 = 0;
+            memcpy(&d0, &blk[0][ix2]->d, 2);
+            memcpy(&d1, &blk[1][ix2]->d, 2);
+            memcpy(&d2, &blk[2][ix2]->d, 2);
+            memcpy(&d3, &blk[3][ix2]->d, 2);
+            tile[144u + 2u * ix2 + 0u] = (uint32_t)d0 | ((uint32_t)d1 << 16u);
+            tile[144u + 2u * ix2 + 1u] = (uint32_t)d2 | ((uint32_t)d3 << 16u);
+        }
+    }
+}
+
+static void glimmer15_transpose_iq3_xxs_4rows(const uint8_t * src4, uint8_t * dst4, uint32_t num_blocks_per_row) {
+    const size_t row_bytes = (size_t)num_blocks_per_row * 98u;
+    uint32_t * dst_u32 = (uint32_t *)dst4;
+    const uint32_t n_pairs = num_blocks_per_row >> 1u;
+    for (uint32_t p = 0; p < n_pairs; ++p) {
+        uint32_t * tile = dst_u32 + (size_t)p * 196u;
+        const block_iq3_xxs * blk[4][2];
+        for (uint32_t r = 0; r < 4; ++r) {
+            const block_iq3_xxs * rbase = (const block_iq3_xxs *)(src4 + (size_t)r * row_bytes);
+            blk[r][0] = &rbase[2u * p + 0u];
+            blk[r][1] = &rbase[2u * p + 1u];
+        }
+        for (uint32_t lane = 0; lane < 64; ++lane) {
+            const uint32_t ix2    = lane >> 5u;
+            const uint32_t itid32 = lane & 31u;
+            uint16_t q[4];
+            for (uint32_t r = 0; r < 4; ++r) {
+                memcpy(&q[r], &blk[r][ix2]->qs[2u * itid32], 2);
+            }
+            tile[2u * lane + 0u] = (uint32_t)q[0] | ((uint32_t)q[1] << 16u);
+            tile[2u * lane + 1u] = (uint32_t)q[2] | ((uint32_t)q[3] << 16u);
+        }
+        for (uint32_t ix2 = 0; ix2 < 2; ++ix2) {
+            for (uint32_t ib32 = 0; ib32 < 8; ++ib32) {
+                for (uint32_t r = 0; r < 4; ++r) {
+                    uint32_t ss = 0;
+                    memcpy(&ss, &blk[r][ix2]->qs[64u + 4u * ib32], 4);
+                    tile[128u + (ix2 * 8u + ib32) * 4u + r] = ss;
+                }
+            }
+        }
+        for (uint32_t ix2 = 0; ix2 < 2; ++ix2) {
+            uint16_t d0 = 0, d1 = 0, d2 = 0, d3 = 0;
+            memcpy(&d0, &blk[0][ix2]->d, 2);
+            memcpy(&d1, &blk[1][ix2]->d, 2);
+            memcpy(&d2, &blk[2][ix2]->d, 2);
+            memcpy(&d3, &blk[3][ix2]->d, 2);
+            tile[192u + 2u * ix2 + 0u] = (uint32_t)d0 | ((uint32_t)d1 << 16u);
+            tile[192u + 2u * ix2 + 1u] = (uint32_t)d2 | ((uint32_t)d3 << 16u);
+        }
+    }
+}
+
+GLIMMER15_EXPORT int glimmer15_transpose_soa4_rows(
+    int ggml_type_id,
+    const void * src,
+    void * dst,
+    int64_t nrows,
+    int64_t n_per_row
+) {
+    if (!src || !dst || nrows <= 0 || n_per_row <= 0 || (nrows & 3) != 0 || (n_per_row & 511) != 0) {
+        return -1;
+    }
+    const size_t row_bytes = ggml_row_size((enum ggml_type)ggml_type_id, n_per_row);
+    if (row_bytes == 0) {
+        return -1;
+    }
+    const uint32_t nblk_row = (uint32_t)(n_per_row / 256);
+    const size_t row4_bytes = 4u * row_bytes;
+    const int64_t n_r4 = nrows / 4;
+    const uint8_t * s_ptr = (const uint8_t *)src;
+    uint8_t * d_ptr = (uint8_t *)dst;
+
+    for (int64_t g = 0; g < n_r4; ++g) {
+        const uint8_t * gs = s_ptr + (size_t)g * row4_bytes;
+        uint8_t * gd = d_ptr + (size_t)g * row4_bytes;
+        switch ((enum ggml_type)ggml_type_id) {
+            case GGML_TYPE_IQ2_XS:
+                glimmer15_transpose_iq2_xs_4rows(gs, gd, nblk_row);
+                break;
+            case GGML_TYPE_IQ3_XXS:
+                glimmer15_transpose_iq3_xxs_4rows(gs, gd, nblk_row);
+                break;
+            default:
+                return -1;
+        }
+    }
+    return 0;
+}

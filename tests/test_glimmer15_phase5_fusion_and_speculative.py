@@ -50,7 +50,7 @@ class Glimmer15Phase5FusionAndSpeculativeTest(unittest.TestCase):
             self.assertTrue(hdr.is_file())
             hdr_txt = hdr.read_text(encoding="utf-8")
             spv_files = sorted((out_dir / "ps5_gdn_shaders").glob("qwen_ps5_glim_*.spv"))
-            self.assertEqual(len(spv_files), 30)
+            self.assertEqual(len(spv_files), 53)
             for spv in spv_files:
                 sz = spv.stat().st_size
                 self.assertGreater(sz, 0)
@@ -786,6 +786,60 @@ class Glimmer15Phase5FusionAndSpeculativeTest(unittest.TestCase):
             self.assertEqual(rc.returncode, 0, rc.stderr)
             rr = subprocess.run([str(exe)], capture_output=True, text=True)
             self.assertEqual(rr.returncode, 0, rr.stderr)
+
+    def test_c3_wave64_dispatch_and_eagle1l_direct_ram_safety_contracts(self) -> None:
+        import pack_glimmer15_eagle1l as pack_eg
+
+        hooks_text = (ROOT / "native/app/qwen_vk_fused_hooks.inc").read_text(encoding="utf-8")
+        eagle_text = (ROOT / "native/app/glimmer15_eagle_vulkan.inc").read_text(encoding="utf-8")
+        optim_text = (ROOT / "native/app/qwen_api_optim.h").read_text(encoding="utf-8")
+        tail_text = (ROOT / "native/app/qwen_api_tail.inc").read_text(encoding="utf-8")
+        stage_text = (ROOT / "tools/stage_glimmer15_runtime.py").read_text(encoding="utf-8")
+
+        # 1. All 4 SOA4 Wave64 families route n_cols == 2 to _c2 and n_cols == 3 to _c3, plus fused shortlist LM head
+        for sym in (
+            "glim_fgu_iq2_xs_c2",
+            "glim_fgu_iq2_s_c2",
+            "glim_qkvg_iq3_xxs_c2",
+            "glim_qkvg_iq4_xs_c2",
+            "glim_mmv_iq2_xs_c2",
+            "glim_mmv_iq3_xxs_c2",
+            "glim_mmv_iq4_xs_c2",
+            "glim_wog_iq2_xs_c2",
+            "glim_wog_iq3_xxs_c2",
+            "glim_wog_iq4_xs_c2",
+            "glim_fgu_iq2_xs_c3",
+            "glim_fgu_iq2_s_c3",
+            "glim_qkvg_iq3_xxs_c3",
+            "glim_qkvg_iq4_xs_c3",
+            "glim_mmv_iq2_xs_c3",
+            "glim_mmv_iq3_xxs_c3",
+            "glim_mmv_iq4_xs_c3",
+            "glim_wog_iq2_xs_c3",
+            "glim_wog_iq3_xxs_c3",
+            "glim_wog_iq4_xs_c3",
+            "glim_eagle_prep",
+            "glim_eagle_swa",
+            "glim_eagle_lmh_sl",
+        ):
+            self.assertIn(sym, hooks_text)
+
+        # 2. Direct-Vulkan GlimmerEagle1L enforces 22-slot 512/16 SOA4 alignment & >= 1,024 MiB Direct-RAM floor
+        self.assertEqual(pack_eg.EAGLE1L_MAGIC, b"MGEAG1L1")
+        self.assertEqual(len(pack_eg.EAGLE1L_SLOTS), 22)
+        for _, tname, qtype, ncols, nrows in pack_eg.EAGLE1L_SLOTS:
+            if qtype != "F32":
+                self.assertEqual(ncols % 512, 0, tname)
+                self.assertEqual(nrows % 16, 0, tname)
+
+        self.assertIn("available_direct_bytes < total_needed + (1024ull << 20)", eagle_text)
+        self.assertIn('std::memcmp(hdr.magic, "MGEAG1L1", 8) != 0', eagle_text)
+        self.assertIn("qwen_glim_eagle1l_draft(", optim_text)
+        self.assertIn("save_slot_to_ssd(slot, static_cast<int>(ssd_idx))", optim_text)
+        self.assertIn("const bool allow_tree_here = can_use_tree_seq1 && (cur_pos < 2552);", optim_text)
+        self.assertIn("if (!tree_verified) {", optim_text)
+        self.assertIn("hybrid_suffix_plus_eagle1l_gpu_c3_tree", tail_text)
+        self.assertIn("--eagle1l-bundle", stage_text)
 
 
 if __name__ == "__main__":

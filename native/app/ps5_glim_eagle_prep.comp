@@ -1,0 +1,169 @@
+// SPDX-License-Identifier: MIT
+// PS5 gfx1013 8-Wave64 (512-thread) fused preparation & RMSNorm glue kernel for GlimmerEagle1L:
+//   mode 0 (TAP_NORM_CAT)       : [tap_1_norm(h1[sel]), tap_25_norm(h25[sel])] -> [13312, n_cols]
+//   mode 1 (SILU_1024)          : silu(tap_v[1024, n_cols]) -> [1024, n_cols]
+//   mode 2 (ADD_GNORM_EMBDNORM) : g = h_or_g[sel] + (has_delta ? delta : 0);
+//                                 g_norm(g) -> dst0[6656, n_cols] AND rms_norm_raw(tok_embd) -> dst1[6656, n_cols]
+//   mode 3 (FUSE_INPL_ATTNNORM) : inpL = fc_g + fc_e -> dst0[6656, n_cols] AND attn_norm(inpL) -> dst1[6656, n_cols]
+#version 450
+
+#extension GL_EXT_control_flow_attributes : enable
+#extension GL_KHR_shader_subgroup_basic : enable
+#extension GL_KHR_shader_subgroup_arithmetic : enable
+
+layout(local_size_x = 512, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant) uniform Parameters {
+    uint mode;
+    uint n_cols;
+    uint col_map;
+    uint flags;
+    uint src0_off;
+    uint src1_off;
+    uint src2_off;
+    uint w0_off;
+    uint w1_off;
+    uint dst0_off;
+    uint dst1_off;
+} p;
+
+layout(binding = 0) readonly buffer TapOrStateBuf { float b0[]; };
+layout(binding = 1) readonly buffer WeightNormBuf { float b1[]; };
+layout(binding = 2)          buffer WorkBuf       { float b2[]; };
+
+shared float sumsh1[8];
+shared float sumsh2[8];
+
+float reduce512_a(const float val) {
+    const float ws = subgroupAdd(val);
+    if (gl_SubgroupInvocationID == 0u) {
+        sumsh1[gl_SubgroupID] = ws;
+    }
+    barrier();
+    if (gl_SubgroupID == 0u) {
+        const float s = (gl_SubgroupInvocationID < 8u) ? sumsh1[gl_SubgroupInvocationID] : 0.0f;
+        const float total = subgroupAdd(s);
+        if (gl_SubgroupInvocationID == 0u) {
+            sumsh1[0] = total;
+        }
+    }
+    barrier();
+    return sumsh1[0];
+}
+
+float reduce512_b(const float val) {
+    const float ws = subgroupAdd(val);
+    if (gl_SubgroupInvocationID == 0u) {
+        sumsh2[gl_SubgroupID] = ws;
+    }
+    barrier();
+    if (gl_SubgroupID == 0u) {
+        const float s = (gl_SubgroupInvocationID < 8u) ? sumsh2[gl_SubgroupInvocationID] : 0.0f;
+        const float total = subgroupAdd(s);
+        if (gl_SubgroupInvocationID == 0u) {
+            sumsh2[0] = total;
+        }
+    }
+    barrier();
+    return sumsh2[0];
+}
+
+void main() {
+    const uint col = gl_WorkGroupID.x;
+    if (col >= p.n_cols) {
+        return;
+    }
+    const uint tid = gl_LocalInvocationID.x;
+
+    if (p.mode == 1u) {
+        const uint sbase = p.src1_off + col * 1024u;
+        const uint dbase = p.dst0_off + col * 1024u;
+        const float v0 = b2[sbase + tid];
+        const float v1 = b2[sbase + tid + 512u];
+        b2[dbase + tid]        = v0 / (1.0f + exp(-v0));
+        b2[dbase + tid + 512u] = v1 / (1.0f + exp(-v1));
+        return;
+    }
+
+    const uint sel = (p.col_map >> (4u * col)) & 0xFu;
+
+    if (p.mode == 0u) {
+        const uint h1_base  = p.src0_off + sel * 6656u;
+        const uint h25_base = p.src1_off + sel * 6656u;
+        float v1[13];
+        float v2[13];
+        float sq1 = 0.0f;
+        float sq2 = 0.0f;
+        [[unroll]] for (uint j = 0u; j < 13u; ++j) {
+            const uint k = tid + 512u * j;
+            const float x1 = b0[h1_base + k];
+            const float x2 = b0[h25_base + k];
+            v1[j] = x1;
+            v2[j] = x2;
+            sq1 = fma(x1, x1, sq1);
+            sq2 = fma(x2, x2, sq2);
+        }
+        const float sc1 = inversesqrt(reduce512_a(sq1) * (1.0f / 6656.0f) + 1e-5f);
+        const float sc2 = inversesqrt(reduce512_b(sq2) * (1.0f / 6656.0f) + 1e-5f);
+        const uint dbase = p.dst0_off + col * 13312u;
+        [[unroll]] for (uint j = 0u; j < 13u; ++j) {
+            const uint k = tid + 512u * j;
+            b2[dbase + k]         = (v1[j] * sc1) * b1[p.w0_off + k];
+            b2[dbase + 6656u + k] = (v2[j] * sc2) * b1[p.w1_off + k];
+        }
+        return;
+    }
+
+    if (p.mode == 2u) {
+        const uint g_base   = p.src0_off + sel * 6656u;
+        const uint del_base = p.src1_off + col * 6656u;
+        const uint emb_base = p.src2_off + col * 6656u;
+        const bool has_del  = ((p.flags & 1u) != 0u);
+        float gv[13];
+        float ev[13];
+        float sq_g = 0.0f;
+        float sq_e = 0.0f;
+        [[unroll]] for (uint j = 0u; j < 13u; ++j) {
+            const uint k = tid + 512u * j;
+            float g = b0[g_base + k];
+            if (has_del) {
+                g += b2[del_base + k];
+            }
+            const float e = b2[emb_base + k];
+            gv[j] = g;
+            ev[j] = e;
+            sq_g = fma(g, g, sq_g);
+            sq_e = fma(e, e, sq_e);
+        }
+        const float sc_g = inversesqrt(reduce512_a(sq_g) * (1.0f / 6656.0f) + 1e-5f);
+        const float sc_e = inversesqrt(reduce512_b(sq_e) * (1.0f / 6656.0f) + 1e-5f);
+        const uint dg_base = p.dst0_off + col * 6656u;
+        const uint de_base = p.dst1_off + col * 6656u;
+        [[unroll]] for (uint j = 0u; j < 13u; ++j) {
+            const uint k = tid + 512u * j;
+            b2[dg_base + k] = (gv[j] * sc_g) * b1[p.w0_off + k];
+            b2[de_base + k] = ev[j] * sc_e;
+        }
+        return;
+    }
+
+    // mode 3: inpL = fc_g + fc_e -> dst0 AND attn_norm(inpL) -> dst1
+    const uint fcg_base = p.src1_off + col * 6656u;
+    const uint fce_base = p.src2_off + col * 6656u;
+    const uint din_base = p.dst0_off + col * 6656u;
+    const uint dnr_base = p.dst1_off + col * 6656u;
+    float uv[13];
+    float sq_u = 0.0f;
+    [[unroll]] for (uint j = 0u; j < 13u; ++j) {
+        const uint k = tid + 512u * j;
+        const float u = b2[fcg_base + k] + b2[fce_base + k];
+        uv[j] = u;
+        b2[din_base + k] = u;
+        sq_u = fma(u, u, sq_u);
+    }
+    const float sc_u = inversesqrt(reduce512_a(sq_u) * (1.0f / 6656.0f) + 1e-5f);
+    [[unroll]] for (uint j = 0u; j < 13u; ++j) {
+        const uint k = tid + 512u * j;
+        b2[dnr_base + k] = (uv[j] * sc_u) * b1[p.w0_off + k];
+    }
+}

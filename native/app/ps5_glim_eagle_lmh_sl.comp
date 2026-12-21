@@ -1,0 +1,177 @@
+// SPDX-License-Identifier: MIT
+// PS5 gfx1013 4-Wave64 (256-thread, 4 rows/subgroup) Fused Indexed SOA4 IQ3_XXS Shortlist LM Head
+// + 0-ULP Workgroup Top-2 "Q4AM" Argmax & Margin Reduction for GlimmerEagle1L.
+// Evaluates 8,192..10,240 active 4-row vocabulary groups (32,768..40,960 tokens = 79.6..99.5 MiB
+// vs 490.5 MiB full 202,048-row LM head, >6x smaller) in a single dispatch with 0 intermediate logits buffer!
+#version 450
+#extension GL_EXT_control_flow_attributes : enable
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_8bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int32 : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+
+#define GLIM_IQ3_XXS 1
+#define FLOAT_TYPE float
+#include "types.glsl"
+#define PS5_GLIM_DECODE_LDS_LUT 1
+#include "ps5_glim_iq2_lut.glsl"
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant) uniform Parameters {
+    uint ncols;        // 6656
+    uint n_vocab;      // 202048
+    uint n_groups;     // active row4_groups (8192 .. 10240)
+    uint x_v4_off;     // vec4 offset of normed hidden state [6656]
+    uint grp_u32_off;  // uint32 offset of packed uint16 row4_group IDs
+    uint dst_u32_off;  // uint32 offset of output Q4AM packet (1028 u32)
+} p;
+
+layout(binding = 0) readonly  buffer ABuf    { uint  a_u32[];     };
+layout(binding = 1) readonly  buffer XBuf4   { vec4  data_b_v4[]; };
+layout(binding = 2) readonly  buffer GrpBuf  { uint  grp_u32[];   };
+layout(binding = 3) writeonly buffer DstBuf  { uint  dst_u[];     };
+layout(binding = 4) readonly  buffer LutBuf4 { uvec4 lut4[];      };
+
+shared float s_b1[4];
+shared float s_b2[4];
+shared int   s_i1[4];
+shared uint  s_bad[4];
+
+void main() {
+    const uint tid = gl_LocalInvocationID.x;
+    load_ps5_iq3_lds_64(tid, (tid < 64u) ? lut4[tid] : uvec4(0u));
+
+    const uint lane    = gl_SubgroupInvocationID; // 0..63
+    const uint wave_id = gl_SubgroupID;           // 0..3
+    const uint wg      = gl_WorkGroupID.x;        // 0..255
+
+    const uint n_pairs = p.ncols >> 9u;           // 13
+    const uint itid32  = lane & 31u;
+    const uint ix2     = lane >> 5u;
+    const uint ib32    = itid32 >> 2u;
+
+    float b1  = uintBitsToFloat(0xFF800000u); // -inf
+    float b2  = uintBitsToFloat(0xFF800000u); // -inf
+    int   i1  = 2147483647;
+    uint  bad = (gl_SubgroupSize == 64u) ? 0u : 1u;
+
+    // 256 workgroups * 4 Wave64 subgroups = 1,024 subgroups striding across n_groups 4-row SOA4 tiles
+    for (uint idx = wg * 4u + wave_id; idx < p.n_groups; idx += 1024u) {
+        const uint pair_u32   = grp_u32[p.grp_u32_off + (idx >> 1u)];
+        const uint row4_group = (pair_u32 >> ((idx & 1u) << 4u)) & 0xFFFFu;
+        const uint first_row  = row4_group << 2u;
+        if (first_row >= p.n_vocab) {
+            bad = 1u;
+            continue;
+        }
+
+        const uint row4_u32_base = row4_group * n_pairs * 196u;
+        float acc[4] = float[4](0.0f, 0.0f, 0.0f, 0.0f);
+
+        for (uint p_idx = 0u; p_idx < n_pairs; ++p_idx) {
+            const uint b_v4_idx = (p_idx << 7u) + (ix2 << 6u) + (itid32 << 1u);
+            const vec4 b0 = data_b_v4[p.x_v4_off + b_v4_idx];
+            const vec4 b1v = data_b_v4[p.x_v4_off + b_v4_idx + 1u];
+
+            uint ss_arr[4];
+            const uint tbase   = row4_u32_base + p_idx * 196u;
+            const uint q01     = a_u32[tbase + 2u * lane + 0u];
+            const uint q23     = a_u32[tbase + 2u * lane + 1u];
+            const uint ss_base = tbase + 128u + (ix2 * 8u + ib32) * 4u;
+            [[unroll]] for (uint r = 0u; r < 4u; ++r) {
+                ss_arr[r] = a_u32[ss_base + r];
+            }
+            const vec2 d01 = unpackHalf2x16(a_u32[tbase + 192u + 2u * ix2 + 0u]);
+            const vec2 d23 = unpackHalf2x16(a_u32[tbase + 192u + 2u * ix2 + 1u]);
+            const uint q_arr[4] = uint[4](q01 & 0xFFFFu, q01 >> 16u, q23 & 0xFFFFu, q23 >> 16u);
+            const float db_arr[4] = float[4](
+                d01.x * 0.5f * (0.5f + float(ss_arr[0] >> 28u)),
+                d01.y * 0.5f * (0.5f + float(ss_arr[1] >> 28u)),
+                d23.x * 0.5f * (0.5f + float(ss_arr[2] >> 28u)),
+                d23.y * 0.5f * (0.5f + float(ss_arr[3] >> 28u))
+            );
+
+            [[unroll]] for (uint r = 0u; r < 4u; ++r) {
+                const uint q16   = q_arr[r];
+                const uint sign  = bitfieldExtract(ss_arr[r], 7 * int(itid32 & 3u), 7);
+                const uint sign7 = bitCount(sign);
+                vec4 g0 = vec4(unpack8(ps5_iq3_grid[q16 & 0xFFu]));
+                vec4 g1 = vec4(unpack8(ps5_iq3_grid[q16 >> 8u]));
+                g0 = vec4((sign & 1u) != 0u ? -g0.x : g0.x,
+                          (sign & 2u) != 0u ? -g0.y : g0.y,
+                          (sign & 4u) != 0u ? -g0.z : g0.z,
+                          (sign & 8u) != 0u ? -g0.w : g0.w);
+                g1 = vec4((sign & 16u) != 0u ? -g1.x : g1.x,
+                          (sign & 32u) != 0u ? -g1.y : g1.y,
+                          (sign & 64u) != 0u ? -g1.z : g1.z,
+                          (sign7 & 1u) != 0u ? -g1.w : g1.w);
+                acc[r] = fma(db_arr[r], dot(b0, g0) + dot(b1v, g1), acc[r]);
+            }
+        }
+
+        [[unroll]] for (uint r = 0u; r < 4u; ++r) {
+            const float s = subgroupAdd(acc[r]);
+            if (lane == 0u) {
+                const uint tok = first_row + r;
+                if (tok < p.n_vocab) {
+                    const uint vu = floatBitsToUint(s);
+                    if ((vu & 0x7F800000u) == 0x7F800000u) {
+                        bad = 1u;
+                    } else {
+                        const int j = int(tok);
+                        if (s > b1 || (s == b1 && j < i1)) {
+                            b2 = b1;
+                            b1 = s;
+                            i1 = j;
+                        } else if (s > b2) {
+                            b2 = s;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if (lane == 0u && wave_id < 4u) {
+        s_b1[wave_id]  = b1;
+        s_b2[wave_id]  = b2;
+        s_i1[wave_id]  = i1;
+        s_bad[wave_id] = bad;
+    }
+    barrier();
+
+    if (wave_id == 0u && lane == 0u) {
+        float cb1  = s_b1[0];
+        float cb2  = s_b2[0];
+        int   ci1  = s_i1[0];
+        uint  cbad = s_bad[0];
+        [[unroll]] for (uint k = 1u; k < 4u; ++k) {
+            cbad |= s_bad[k];
+            const float v1 = s_b1[k];
+            const float v2 = s_b2[k];
+            const int   j1 = s_i1[k];
+            if (v1 > cb1 || (v1 == cb1 && j1 < ci1)) {
+                cb2 = max(cb1, v2);
+                cb1 = v1;
+                ci1 = j1;
+            } else {
+                cb2 = max(cb2, v1);
+            }
+        }
+
+        const uint out_row = p.dst_u32_off;
+        if (wg == 0u) {
+            dst_u[out_row + 0u] = 0x5134414Du;
+            dst_u[out_row + 1u] = 0x34514D41u;
+            dst_u[out_row + 2u] = p.n_vocab;
+            dst_u[out_row + 3u] = 0xA55AA55Au;
+        }
+        const uint pkt = out_row + 4u + wg * 4u;
+        dst_u[pkt + 0u] = floatBitsToUint(cb1);
+        dst_u[pkt + 1u] = floatBitsToUint(cb2);
+        dst_u[pkt + 2u] = uint(ci1);
+        dst_u[pkt + 3u] = cbad;
+    }
+}

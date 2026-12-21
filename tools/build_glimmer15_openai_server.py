@@ -66,6 +66,8 @@ API_OVERLAY_HEADERS = (
     "expert_routing_experiment.h",
     "expert_routing_policy.h",
     "qwen_vk_fused_hooks.inc",
+    "glimmer15_eagle_vulkan.inc",
+    "glimmer15_eagle_shortlist_table.inc",
 )
 
 
@@ -1155,6 +1157,60 @@ def build_glimmer15_selfs(
         ops_header_prefix
         + base._require_replace(ops_src_text, ops_get_rows_anchor, ops_get_rows_replacement, "glimmer15_q8_small_rows_ops")
         + '\nextern "C" bool ggml_app_bounded_cpu_rows_hooks() { return true; }\n'
+        + """
+extern "C" __attribute__((visibility("default"))) bool glimmer15_read_tok_embd_rows_f32(
+    const ggml_tensor * src0, const int32_t * ids, uint32_t n_ids, float * dst_f32) noexcept
+{
+    if (!src0 || !ids || !dst_f32 || n_ids == 0u || n_ids > 8u || src0->ne[0] != 6656) return false;
+    if (src0->type != GGML_TYPE_Q8_0 && src0->type != GGML_TYPE_BF16 && src0->type != GGML_TYPE_F32) return false;
+    const size_t bytes = ggml_row_size(src0->type, src0->ne[0]);
+    if (bytes == 0u || bytes > (1u << 20)) return false;
+    ggml_to_float_t const to_float_fn =
+        (src0->type == GGML_TYPE_Q8_0) ? ggml_get_type_traits(src0->type)->to_float : nullptr;
+    if (src0->type == GGML_TYPE_Q8_0 && !to_float_fn) return false;
+
+    std::array<const void *, 8> keys{};
+    std::array<float *, 8> outputs{};
+    for (uint32_t i = 0u; i < n_ids; ++i) {
+        const int32_t idx = ids[i];
+        if (idx < 0 || int64_t(idx) >= src0->ne[1]) return false;
+        keys[i] = static_cast<const char *>(src0->data) + size_t(idx) * src0->nb[1];
+        outputs[i] = dst_f32 + size_t(i) * size_t(src0->ne[0]);
+    }
+    struct EmbBatch {
+        std::array<float *, 8> * outputs;
+        ggml_type type;
+        int64_t columns;
+        std::size_t bytes;
+        ggml_to_float_t to_float_fn;
+    };
+    EmbBatch batch{ &outputs, src0->type, src0->ne[0], bytes, to_float_fn };
+    const auto consume = [](void * opaque, unsigned i, const void * window) {
+        auto & b = *static_cast<EmbBatch *>(opaque);
+        if (b.type == GGML_TYPE_Q8_0) b.to_float_fn(window, (*b.outputs)[i], b.columns);
+        else if (b.type == GGML_TYPE_BF16) ggml_cpu_bf16_to_fp32(static_cast<const ggml_bf16_t *>(window), (*b.outputs)[i], b.columns);
+        else std::memcpy((*b.outputs)[i], window, b.bytes);
+    };
+
+    if (qwen_app_model_source_range_metadata(src0->data, ggml_nbytes(src0))) {
+        if (qwen_app_small_rows(keys.data(), n_ids, bytes, &batch, consume)) {
+            return true;
+        }
+        for (uint32_t i = 0u; i < n_ids; ++i) {
+            std::size_t copied = 0;
+            const void * window = qwen_app_model_source_chunk(keys[i], bytes, &copied);
+            if (!window || copied != bytes) return false;
+            consume(&batch, i, window);
+            qwen_app_model_source_chunk_completed();
+        }
+        return true;
+    }
+    for (uint32_t i = 0u; i < n_ids; ++i) {
+        consume(&batch, i, keys[i]);
+    }
+    return true;
+}
+"""
     )
     patched_ops_cpp = vocab_work_dir / "glimmer15_small_rows_ops.private.cpp"
     patched_ops_cpp.write_text(ops_patched_text, encoding="utf-8", newline="\n")
@@ -1388,6 +1444,14 @@ def build_glimmer15_selfs(
         '        if (nm && std::strncmp(nm, "Vulkan", 6) == 0) return be;',
         "    }",
         "    return nullptr;",
+        "}",
+        'extern "C" __attribute__((visibility("default"))) const ggml_tensor * qwen_context_get_glimmer15_output_tensor(llama_context * ctx) noexcept {',
+        "    if (!ctx) return nullptr;",
+        "    return ctx->get_model().output;",
+        "}",
+        'extern "C" __attribute__((visibility("default"))) const ggml_tensor * qwen_context_get_glimmer15_tok_embd_tensor(llama_context * ctx) noexcept {',
+        "    if (!ctx) return nullptr;",
+        "    return ctx->get_model().tok_embd;",
         "}",
         'extern "C" __attribute__((visibility("default"))) void qwen_context_transpose_glimmer15_soa4(llama_context * ctx) noexcept {',
         "    if (!ctx) return;",

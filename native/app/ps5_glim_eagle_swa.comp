@@ -1,0 +1,123 @@
+// SPDX-License-Identifier: MIT
+// PS5 gfx1013 1-Wave64 (64-thread, ZERO-LDS, ZERO-barrier) SWA-1024 FP16 KV-Ring Write
+// and GQA-16 Online-Softmax Causal Attention kernel for GlimmerEagle1L (32 Q / 2 KV, head_dim=128).
+// Keeps committed teacher KV slots 100% immutable during multi-branch speculative drafting!
+#version 450
+
+#extension GL_KHR_shader_subgroup_basic : enable
+#extension GL_KHR_shader_subgroup_arithmetic : enable
+
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant) uniform Parameters {
+    uint mode;         // 0 = WRITE_COMMITTED_KV ({2, n_write, 1}), 1 = CAUSAL_SWA_ATTN ({32, n_q_cols, 1})
+    uint n_cols;
+    int  pos_base;
+    int  min_kv_pos;
+    int  max_kv_pos;
+    uint q_col_base;
+    uint q_v2_off;
+    uint k_v2_off;
+    uint v_v2_off;
+    uint out_v2_off;
+    uint flags;        // bit 0: include_self_kv, bit 1: has_draft_kv0, bit 2: save_draft_kv0
+} p;
+
+layout(binding = 0) readonly  buffer QknrBuf    { vec2 qk_v2[];   };
+layout(binding = 1) readonly  buffer QkvgBuf    { vec2 qkvg_v2[]; };
+layout(binding = 2)           buffer KvRingBuf  { uint kv_u32[];  };
+layout(binding = 3) writeonly buffer AttnOutBuf { vec2 out_v2[];  };
+
+// KvRingBuf layout (1,056,768 B = 264,192 u32):
+//   [0      .. 131072): K_ring [1024 slots][2 kv_heads][64 packed fp16x2]
+//   [131072 .. 262144): V_ring [1024 slots][2 kv_heads][64 packed fp16x2]
+//   [262144 .. 262272): K_draft0 [2 kv_heads][64 packed fp16x2]
+//   [262272 .. 262400): V_draft0 [2 kv_heads][64 packed fp16x2]
+//   [262400 .. 263424): slot_tag [1024 slots] = ((req_gen << 20) | (uint(pos) & 0xFFFFFu))
+
+void main() {
+    const uint lane    = gl_SubgroupInvocationID;
+    const uint req_tag = (p.flags >> 8u) << 20u;
+
+    if (p.mode == 0u) {
+        const uint kv_head = gl_WorkGroupID.x;
+        const uint col     = gl_WorkGroupID.y;
+        if (kv_head >= 2u || col >= p.n_cols) {
+            return;
+        }
+        const int  pos     = p.pos_base + int(col);
+        const uint slot    = uint(pos) & 1023u;
+        const vec2 k_pair  = qk_v2[p.k_v2_off + col * 128u + kv_head * 64u + lane];
+        const vec2 v_pair  = qkvg_v2[p.v_v2_off + col * 128u + kv_head * 64u + lane];
+        const uint dst_idx = (slot * 2u + kv_head) * 64u + lane;
+        kv_u32[dst_idx]           = packHalf2x16(k_pair);
+        kv_u32[131072u + dst_idx] = packHalf2x16(v_pair);
+        if (kv_head == 0u && lane == 0u) {
+            kv_u32[262400u + slot] = req_tag | (uint(pos) & 0xFFFFFu);
+        }
+        return;
+    }
+
+    const uint q_head = gl_WorkGroupID.x;
+    const uint q_col  = gl_WorkGroupID.y;
+    if (q_head >= 32u || q_col >= p.n_cols) {
+        return;
+    }
+
+    const uint kv_head   = q_head >> 4u;
+    const uint eff_q_col = p.q_col_base + q_col;
+    const vec2 q_pair    = qk_v2[p.q_v2_off + eff_q_col * 2048u + q_head * 64u + lane] * 0.08838834764831845f;
+
+    float m_max = -1.0e30f;
+    float l_sum = 0.0f;
+    vec2  acc   = vec2(0.0f);
+
+    for (int pos = p.min_kv_pos; pos <= p.max_kv_pos; ++pos) {
+        const uint slot = uint(pos) & 1023u;
+        if (kv_u32[262400u + slot] != (req_tag | (uint(pos) & 0xFFFFFu))) {
+            continue;
+        }
+        const uint kv_idx = (slot * 2u + kv_head) * 64u + lane;
+        const vec2 k_pair = unpackHalf2x16(kv_u32[kv_idx]);
+        const vec2 v_pair = unpackHalf2x16(kv_u32[131072u + kv_idx]);
+        const float score = subgroupAdd(dot(q_pair, k_pair));
+        const float m_new = max(m_max, score);
+        const float alpha = exp(m_max - m_new);
+        const float beta  = exp(score - m_new);
+        acc   = acc * alpha + v_pair * beta;
+        l_sum = l_sum * alpha + beta;
+        m_max = m_new;
+    }
+
+    if ((p.flags & 2u) != 0u) {
+        const uint d0_idx = kv_head * 64u + lane;
+        const vec2 k_pair = unpackHalf2x16(kv_u32[262144u + d0_idx]);
+        const vec2 v_pair = unpackHalf2x16(kv_u32[262272u + d0_idx]);
+        const float score = subgroupAdd(dot(q_pair, k_pair));
+        const float m_new = max(m_max, score);
+        const float alpha = exp(m_max - m_new);
+        const float beta  = exp(score - m_new);
+        acc   = acc * alpha + v_pair * beta;
+        l_sum = l_sum * alpha + beta;
+        m_max = m_new;
+    }
+
+    if ((p.flags & 1u) != 0u) {
+        const vec2 k_self = qk_v2[p.k_v2_off + eff_q_col * 128u + kv_head * 64u + lane];
+        const vec2 v_self = qkvg_v2[p.v_v2_off + eff_q_col * 128u + kv_head * 64u + lane];
+        if ((p.flags & 4u) != 0u && q_col == 0u && (q_head & 15u) == 0u) {
+            const uint d0_idx = kv_head * 64u + lane;
+            kv_u32[262144u + d0_idx] = packHalf2x16(k_self);
+            kv_u32[262272u + d0_idx] = packHalf2x16(v_self);
+        }
+        const float score = subgroupAdd(dot(q_pair, k_self));
+        const float m_new = max(m_max, score);
+        const float alpha = exp(m_max - m_new);
+        const float beta  = exp(score - m_new);
+        acc   = acc * alpha + v_self * beta;
+        l_sum = l_sum * alpha + beta;
+        m_max = m_new;
+    }
+
+    out_v2[p.out_v2_off + q_col * 2048u + q_head * 64u + lane] = (l_sum > 0.0f) ? (acc * (1.0f / l_sum)) : vec2(0.0f);
+}

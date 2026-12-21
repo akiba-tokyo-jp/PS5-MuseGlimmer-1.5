@@ -225,6 +225,21 @@
             if (qwen_context_transpose_glimmer15_soa4) {
                 qwen_context_transpose_glimmer15_soa4(context);
             }
+            if (qwen4_mtp_speculative_enabled &&
+                qwen_glim_eagle1l_init &&
+                qwen_context_get_vk_backend &&
+                qwen_context_get_glimmer15_output_tensor &&
+                qwen_context_get_glimmer15_tok_embd_tensor) {
+                ggml_backend_t vk_be = qwen_context_get_vk_backend(context);
+                const ggml_tensor * t_out  = qwen_context_get_glimmer15_output_tensor(context);
+                const ggml_tensor * t_embd = qwen_context_get_glimmer15_tok_embd_tensor(context);
+                const std::uint64_t avail_dir = qwen_api_opt::query_available_direct_bytes();
+                const std::string cand1 = qwen_active_runtime_dir + "/glimmer15-eagle1l.bin";
+                const std::string cand2 = model_directory + "/glimmer15-eagle1l.bin";
+                if (!qwen_glim_eagle1l_init(vk_be, t_out, t_embd, cand1.c_str(), avail_dir)) {
+                    (void)qwen_glim_eagle1l_init(vk_be, t_out, t_embd, cand2.c_str(), avail_dir);
+                }
+            }
 #endif
 #if defined(QWEN4_NATIVE_TITLE) || defined(GLIMMER15_NATIVE_TITLE)
             if (mtp_decoder.init(model, context, configured_n_ctx, configured_prefill_tokens, qwen4_mtp_speculative_enabled, qwen4_kv_q8_0)) {
@@ -335,7 +350,8 @@
                     {"glim_soa4_transposed_bytes", glimb[1]},
                     {"glim_soa4_transpose_us", glimb[2]},
                     {"glim_gemm_pkf16_dispatches", glimb[3]},
-                    {"glim_fgu_gemm_pkf16_dispatches", glimb[4]}
+                    {"glim_fgu_gemm_pkf16_dispatches", glimb[4]},
+                    {"glim_c3_dispatches", (qwen_glim_c3_dispatch_count ? qwen_glim_c3_dispatch_count() : 0ull)}
                 };
             }
             ex["vk_prefill_pipeline"] = {
@@ -522,8 +538,13 @@
                     {"configured", mtp_decoder.stats_.configured},
 #if defined(GLIMMER15_NATIVE_TITLE)
                     {"active", mtp_decoder.stats_.configured},
-                    {"mode", "session_suffix_automaton_tree5_3seq_0vram"},
+                    {"mode", (qwen_glim_eagle1l_is_ready && qwen_glim_eagle1l_is_ready())
+                                 ? "hybrid_suffix_plus_eagle1l_gpu_c3_tree"
+                                 : "session_suffix_automaton_tree5_3seq_0vram"},
                     {"session_corpus_tokens", qwen_api_opt::glimmer15_session_drafter().corpus_size()},
+                    {"eagle1l_loaded", (qwen_glim_eagle1l_is_ready ? qwen_glim_eagle1l_is_ready() : false)},
+                    {"eagle_drafts", mtp_decoder.stats_.eagle_drafts},
+                    {"eagle_accepted", mtp_decoder.stats_.eagle_accepted},
 #else
                     {"active", mtp_decoder.active()},
 #endif
@@ -567,6 +588,18 @@
                     {"gemm_med_64x32", p1234[1]},
                     {"lut_decode_dispatches", p1234[2]},
                     {"lut_ready", p1234[3]}
+                };
+                std::uint64_t eg_st[6]{};
+                if (qwen_glim_eagle1l_stats) {
+                    qwen_glim_eagle1l_stats(eg_st);
+                }
+                ex["glim_eagle1l"] = {
+                    {"loaded", eg_st[0] != 0ull},
+                    {"direct_ram_bytes", eg_st[1]},
+                    {"step0_calls", eg_st[2]},
+                    {"step1_calls", eg_st[3]},
+                    {"step2_calls", eg_st[4]},
+                    {"total_us", eg_st[5]}
                 };
             }
 #endif
