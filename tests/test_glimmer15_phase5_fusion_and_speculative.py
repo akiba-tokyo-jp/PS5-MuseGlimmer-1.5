@@ -1238,6 +1238,72 @@ class Glimmer15Phase5FusionAndSpeculativeTest(unittest.TestCase):
                         }
                         assert(ctrl.total_escapes() == 0u);
                     }
+
+                    // 5. Verify Cross-Turn Anti-Parrot: (a) `to=self` 8-gram prior-reply draft escape,
+                    //    (b) `to=user` 6-token opening prefix parrot escape, (c) user-quoted 8-gram exemption,
+                    //    and (d) proactive `prior_rut_detected` step-0 escape activation.
+                    {
+                        const std::vector<int32_t> prior_reply = { 1100, 1101, 1102, 1103, 1104, 1105, 1106, 1107, 1108, 1109, 1110, 1111 };
+
+                        // (a) `to=self` quoting 8 consecutive tokens of prior_reply -> EscapeBatch + bans 1108!
+                        GlimmerSamplingParams p{};
+                        GlimmerSamplerAndLoopController ctrl;
+                        ctrl.reset(p, 202048, 3u);
+                        ctrl.seed_prior_assistant_replies({ prior_reply }, /*prior_rut_detected=*/false);
+                        assert(ctrl.allow_speculative_drafting());
+
+                        ctrl.on_token_emitted(301, " to=self", false, false);
+                        ctrl.on_token_emitted(302, "<|message|>", false, false);
+                        GlimmerLoopAction act_ct1 = GlimmerLoopAction::None;
+                        for (int i = 0; i < 8; ++i) {
+                            act_ct1 = ctrl.on_token_emitted(prior_reply[i], "p", false, false);
+                        }
+                        assert(act_ct1 == GlimmerLoopAction::EscapeBatch);
+                        assert(ctrl.total_cross_turn_escapes() == 1u);
+                        std::vector<float> lg(2048, -30.0f);
+                        lg[1108] = 180.0f; // next token of prior_reply MUST be banned!
+                        lg[1234] = 12.0f;
+                        assert(ctrl.sample_from_full_or_q4am(lg.data(), 2048) == 1234);
+
+                        // (b) `to=user` starting with the same 6 opening tokens of prior_reply -> EscapeBatch + bans 1106!
+                        ctrl.reset(p, 202048, 4u);
+                        ctrl.seed_prior_assistant_replies({ prior_reply }, /*prior_rut_detected=*/false);
+                        ctrl.on_token_emitted(301, " to=self", false, false);
+                        ctrl.on_token_emitted(302, "<|message|>", false, false);
+                        ctrl.on_token_emitted(401, "think", false, false);
+                        ctrl.on_token_emitted(200007, "<|eom|>", false, false);
+                        ctrl.on_token_emitted(200005, "<|start|>", false, false);
+                        ctrl.on_token_emitted(303, "assistant to=user", false, false);
+                        ctrl.on_token_emitted(200006, "<|message|>", false, false);
+                        assert(ctrl.in_user_visible_msg());
+
+                        GlimmerLoopAction act_ct2 = GlimmerLoopAction::None;
+                        for (int i = 0; i < 6; ++i) {
+                            act_ct2 = ctrl.on_token_emitted(prior_reply[i], "u", false, false);
+                        }
+                        assert(act_ct2 == GlimmerLoopAction::EscapeBatch);
+                        assert(ctrl.total_cross_turn_escapes() == 1u);
+                        std::fill(lg.begin(), lg.end(), -30.0f);
+                        lg[1106] = 180.0f;
+                        lg[1235] = 12.0f;
+                        assert(ctrl.sample_from_full_or_q4am(lg.data(), 2048) == 1235);
+
+                        // (c) If the user explicitly quoted that 8-gram in latest_user_tokens, `to=self` quoting it is NOT penalized
+                        ctrl.reset(p, 202048, 5u);
+                        ctrl.seed_prior_assistant_replies({ prior_reply }, /*prior_rut_detected=*/false, prior_reply);
+                        ctrl.on_token_emitted(301, " to=self", false, false);
+                        ctrl.on_token_emitted(302, "<|message|>", false, false);
+                        for (int i = 0; i < 8; ++i) {
+                            assert(ctrl.on_token_emitted(prior_reply[i], "q", false, false) == GlimmerLoopAction::None);
+                        }
+
+                        // (d) Proactive `prior_rut_detected == true` activates escape sampling BEFORE token 0!
+                        ctrl.reset(p, 202048, 6u);
+                        ctrl.seed_prior_assistant_replies({ prior_reply }, /*prior_rut_detected=*/true);
+                        assert(!ctrl.allow_speculative_drafting());
+                        assert(ctrl.escape_steps_left() >= 56u);
+                        assert(ctrl.total_cross_turn_escapes() == 1u);
+                    }
                     return 0;
                 }
                 """,

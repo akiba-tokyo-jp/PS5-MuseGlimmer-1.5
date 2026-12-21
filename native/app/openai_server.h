@@ -29,6 +29,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cctype>
 #include <chrono>
 #include <condition_variable>
 #include <cstdint>
@@ -41,7 +42,9 @@
 #include <mutex>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <thread>
+#include <unordered_map>
 #include <vector>
 
 #ifdef _WIN32
@@ -111,6 +114,11 @@ struct ApiRequest {
     bool ps5_reset_session = false;
     bool ps5_return_token_trace = false;
     glimmer15::GlimmerSamplingParams sampling{};
+    std::vector<std::string> prior_assistant_replies;
+    std::string latest_user_content;
+    bool prior_rut_detected = false;
+    std::uint32_t stripped_reasoning_turns = 0u;
+    std::uint32_t collapsed_duplicate_turns = 0u;
 };
 
 struct Ps5TokenTraceEntry {
@@ -263,6 +271,133 @@ inline Json normalize_messages(const Json & raw) {
         }
         out.push_back(std::move(msg_obj));
     }
+    return out;
+}
+
+struct PreparedAtemHistory {
+    Json messages = Json::array();
+    std::vector<std::string> prior_assistant_replies;
+    std::string latest_user_content;
+    bool prior_rut_detected = false;
+    std::uint32_t stripped_reasoning_turns = 0u;
+    std::uint32_t collapsed_duplicate_turns = 0u;
+};
+
+inline std::string trim_ascii_ws(std::string_view sv) {
+    std::size_t a = 0u;
+    std::size_t b = sv.size();
+    while (a < b && std::isspace(static_cast<unsigned char>(sv[a]))) ++a;
+    while (b > a && std::isspace(static_cast<unsigned char>(sv[b - 1u]))) --b;
+    return std::string(sv.substr(a, b - a));
+}
+
+inline bool is_prose_anti_parrot_candidate(std::string_view trimmed_body, std::size_t min_bytes = 12u) noexcept {
+    if (trimmed_body.size() < min_bytes) return false;
+    if (trimmed_body.find("```") != std::string_view::npos) return false;
+    if (trimmed_body.find("<atem:function_calls>") != std::string_view::npos) return false;
+    return true;
+}
+
+// Prunes stale `reasoning_content` and interrupted thought-only stubs prior to the latest user turn
+// (preserving active multi-step tool-calling chains after `last_user_idx` and compact `<= 512 B` tool-dispatch
+// thoughts before large tool outputs), collapses verbatim multi-turn assistant parrot ruts strictly
+// left-to-right (prefix-monotonic across future turns so Live GPU KV Continuation stays 100% intact),
+// and extracts recent prose assistant replies for cross-turn anti-parrot loop breaking.
+inline PreparedAtemHistory prepare_atem_conversation_history(
+    const Json & norm_msgs,
+    bool strip_prior_reasoning = true,
+    bool collapse_duplicate_ruts = true)
+{
+    PreparedAtemHistory out;
+    if (!norm_msgs.is_array() || norm_msgs.empty()) {
+        out.messages = norm_msgs;
+        return out;
+    }
+
+    std::size_t last_user_idx = 0u;
+    bool found_user = false;
+    for (std::size_t i = 0u; i < norm_msgs.size(); ++i) {
+        if (norm_msgs[i].is_object() && norm_msgs[i].value("role", "") == "user") {
+            last_user_idx = i;
+            found_user = true;
+            out.latest_user_content = norm_msgs[i].value("content", "");
+        }
+    }
+    if (!found_user) {
+        out.messages = norm_msgs;
+        return out;
+    }
+
+    std::unordered_map<std::string, std::size_t> last_seen_prose_idx;
+    std::size_t last_collapsed_idx = 0u;
+    bool any_collapsed = false;
+
+    for (std::size_t i = 0u; i < norm_msgs.size(); ++i) {
+        Json m = norm_msgs[i];
+        const std::string role = m.is_object() ? m.value("role", "") : "";
+        if (i < last_user_idx && role == "assistant") {
+            const bool has_tcs = m.contains("tool_calls") && m["tool_calls"].is_array() && !m["tool_calls"].empty();
+            const std::string tr_body = trim_ascii_ws(m.value("content", ""));
+
+            if (strip_prior_reasoning) {
+                const std::string rc = m.value("reasoning_content", "");
+                // Strip 100% of completed non-tool `to=self` thoughts and any bloated (>512B) tool thought,
+                // while keeping compact tool-dispatch thoughts so 8K-20K tool outputs stay Live-KV contiguous.
+                if (!has_tcs || rc.size() > 512u) {
+                    if (!rc.empty()) ++out.stripped_reasoning_turns;
+                    m.erase("reasoning_content");
+                    m.erase("reasoning");
+                }
+                // Drop interrupted thought-only turns that produced neither answer text nor tool calls
+                if (!has_tcs && tr_body.empty() && !m.contains("reasoning_content")) {
+                    continue;
+                }
+            }
+
+            if (collapse_duplicate_ruts && !has_tcs && is_prose_anti_parrot_candidate(tr_body, 20u)) {
+                auto sit = last_seen_prose_idx.find(tr_body);
+                if (sit != last_seen_prose_idx.end() && (i - sit->second) <= 16u) {
+                    sit->second = i;
+                    ++out.collapsed_duplicate_turns;
+                    last_collapsed_idx = i;
+                    any_collapsed = true;
+                    if (!out.messages.empty() && out.messages.back().is_object() &&
+                        out.messages.back().value("role", "") == "user") {
+                        out.messages.erase(out.messages.end() - 1);
+                    }
+                    continue;
+                }
+                last_seen_prose_idx[tr_body] = i;
+            }
+        }
+
+        // Deduplicate consecutive identical user prompts left behind by an interrupted mid-thought Stop
+        if (role == "user" && !out.messages.empty() && out.messages.back().is_object() &&
+            out.messages.back().value("role", "") == "user" &&
+            out.messages.back().value("content", "") == m.value("content", "")) {
+            out.messages.erase(out.messages.end() - 1);
+        }
+        out.messages.push_back(std::move(m));
+    }
+
+    if (any_collapsed && (last_user_idx - last_collapsed_idx) <= 12u) {
+        out.prior_rut_detected = true;
+    }
+
+    // Collect up to 4 unique recent prose assistant replies (most recent first) for token-level anti-parrot
+    for (std::size_t idx = norm_msgs.size(); idx > 0u && out.prior_assistant_replies.size() < 4u; --idx) {
+        const auto & m = norm_msgs[idx - 1u];
+        if (!m.is_object() || m.value("role", "") != "assistant") continue;
+        const bool has_tcs = m.contains("tool_calls") && m["tool_calls"].is_array() && !m["tool_calls"].empty();
+        if (has_tcs) continue;
+        const std::string tr = trim_ascii_ws(m.value("content", ""));
+        if (!is_prose_anti_parrot_candidate(tr, 12u)) continue;
+        if (std::find(out.prior_assistant_replies.begin(), out.prior_assistant_replies.end(), tr) ==
+            out.prior_assistant_replies.end()) {
+            out.prior_assistant_replies.push_back(tr);
+        }
+    }
+
     return out;
 }
 
@@ -680,7 +815,7 @@ inline void serve_openai_api(
                         enable_thinking = kw["enable_thinking"].get<bool>();
                     }
                 }
-                const auto msgs = normalize_messages(body.at("messages"));
+                const auto raw_norm_msgs = normalize_messages(body.at("messages"));
                 const bool is_atem =
 #if defined(GLIMMER15_NATIVE_TITLE) && QWEN_HAS_GLIMMER15_ATEM
                     true;
@@ -689,6 +824,26 @@ inline void serve_openai_api(
 #else
                     false;
 #endif
+                bool preserve_prior_reasoning = false;
+                if (body.contains("ps5_preserve_prior_reasoning") && !body["ps5_preserve_prior_reasoning"].is_null()) {
+                    if (!body["ps5_preserve_prior_reasoning"].is_boolean()) {
+                        throw std::invalid_argument("ps5_preserve_prior_reasoning must be a boolean");
+                    }
+                    preserve_prior_reasoning = body["ps5_preserve_prior_reasoning"].get<bool>();
+                }
+                Json msgs = raw_norm_msgs;
+                if (is_atem) {
+                    auto prep = prepare_atem_conversation_history(
+                        raw_norm_msgs,
+                        /*strip_prior_reasoning=*/!preserve_prior_reasoning,
+                        /*collapse_duplicate_ruts=*/job->req.sampling.loop_breaker);
+                    msgs = std::move(prep.messages);
+                    job->req.prior_assistant_replies = std::move(prep.prior_assistant_replies);
+                    job->req.latest_user_content = std::move(prep.latest_user_content);
+                    job->req.prior_rut_detected = prep.prior_rut_detected;
+                    job->req.stripped_reasoning_turns = prep.stripped_reasoning_turns;
+                    job->req.collapsed_duplicate_turns = prep.collapsed_duplicate_turns;
+                }
                 std::string reasoning_strength = enable_thinking
                     ? (job->req.max_tokens <= 512u ? "medium" : "high")
                     : "low";

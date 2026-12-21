@@ -129,7 +129,52 @@ class Glimmer15Phase4SelfAndServerTest(unittest.TestCase):
 
                 extern "C" bool qwen_native_faulted() { return false; }
 
+                static void verify_atem_history_pruning_and_rut_collapse() {
+                    using Json = nlohmann::json;
+                    const std::string kParrot = "「彼の手が、私の首筋に触れた瞬間、私の呼吸が速くなったのだ。」";
+                    Json raw = Json::array({
+                        {{"role", "system"}, {"content", "You are a helpful coding assistant."}},
+                        {{"role", "user"}, {"content", "挨拶の例文を作って"}},
+                        {{"role", "assistant"}, {"reasoning_content", "Drafting first line..."}, {"content", kParrot}},
+                        {{"role", "user"}, {"content", "途中で止めた質問"}},
+                        {{"role", "assistant"}, {"reasoning_content", "Aborted unfinished loop..."}, {"content", ""}},
+                        {{"role", "user"}, {"content", "途中で止めた質問"}},
+                        {{"role", "assistant"}, {"reasoning_content", "Drafting same line again..."}, {"content", kParrot}},
+                        {{"role", "user"}, {"content", "同じ表現しか出ない"}},
+                        {{"role", "assistant"}, {"reasoning_content", "Drafting same line 3rd time..."}, {"content", kParrot}},
+                        {{"role", "user"}, {"content", "今の状況を確認して"}},
+                        {{"role", "assistant"}, {"reasoning_content", "Active tool chain thought must remain!"}, {"content", ""},
+                         {"tool_calls", Json::array({
+                             {{"id", "c1"}, {"type", "function"}, {"function", {{"name", "get_weather"}, {"arguments", "{\"city\":\"Tokyo\"}"}}}}
+                         })}},
+                        {{"role", "tool"}, {"tool_call_id", "c1"}, {"name", "get_weather"}, {"content", "{\"temp\":21}"}}
+                    });
+                    const auto norm = qwen_api::normalize_messages(raw);
+                    const auto prep = qwen_api::prepare_atem_conversation_history(norm, true, true);
+                    if (!prep.prior_rut_detected) throw std::runtime_error("Expected prior_rut_detected == true");
+                    if (prep.stripped_reasoning_turns != 4u) throw std::runtime_error("Expected 4 prior reasoning turns stripped");
+                    if (prep.collapsed_duplicate_turns != 2u) throw std::runtime_error("Expected 2 duplicate parrot turns collapsed");
+                    if (prep.prior_assistant_replies.empty() || prep.prior_assistant_replies[0] != kParrot) {
+                        throw std::runtime_error("Expected kParrot in prior_assistant_replies[0]");
+                    }
+                    // Verify active tool-calling thought after last_user_idx is 100% preserved, while prior thoughts are gone
+                    const std::string rendered = glimmer15::render_atem_chat_prompt(prep.messages);
+                    if (rendered.find("Active tool chain thought must remain!") == std::string::npos) {
+                        throw std::runtime_error("Active tool-chain reasoning_content must be preserved");
+                    }
+                    if (rendered.find("Drafting first line") != std::string::npos ||
+                        rendered.find("Aborted unfinished loop") != std::string::npos) {
+                        throw std::runtime_error("Prior completed/aborted reasoning_content must be stripped");
+                    }
+                    // Verify kParrot appears only once in the cleaned rendered prompt
+                    const auto p1 = rendered.find(kParrot);
+                    if (p1 == std::string::npos || rendered.find(kParrot, p1 + kParrot.size()) != std::string::npos) {
+                        throw std::runtime_error("Collapsed parrot reply must appear only once in rendered prompt");
+                    }
+                }
+
                 int main(int argc, char ** argv) {
+                    verify_atem_history_pruning_and_rut_collapse();
                     const int port = std::atoi(argv[1]);
                     std::atomic<bool> stop_flag{false};
                     std::thread stdin_waiter([&stop_flag]() {

@@ -99,20 +99,82 @@ public:
 
         gen_ids_.clear();
         gen_ids_.reserve(1024u);
+        user_msg_ids_.clear();
+        user_msg_ids_.reserve(512u);
         ngram10_locs_.clear();
         ngram10_locs_.reserve(1024u);
+        prior_replies_.clear();
+        prior_ngram8_locs_.clear();
 
         banned_next_ids_.clear();
         forced_tokens_.clear();
         channel_tail_.clear();
 
         in_self_thought_ = false;
+        in_user_visible_msg_ = false;
         escape_steps_left_ = 0u;
         steps_since_trigger_ = 1000u;
         thought_loop_triggers_ = 0u;
         content_loop_triggers_ = 0u;
         total_escapes_ = 0u;
         total_thought_closures_ = 0u;
+        total_cross_turn_escapes_ = 0u;
+    }
+
+    // Seed up to 4 recent prose assistant replies (excluding code/tool blocks) and optional user-prompt tokens
+    // so cross-turn verbatim parroting is caught in both `to=self` drafting and `to=user` opening/body tokens.
+    void seed_prior_assistant_replies(
+        const std::vector<std::vector<std::int32_t>> & replies,
+        bool prior_rut_detected = false,
+        const std::vector<std::int32_t> & latest_user_tokens = {},
+        bool starts_in_user_msg = false)
+    {
+        if (starts_in_user_msg) {
+            in_user_visible_msg_ = true;
+        }
+        prior_replies_.clear();
+        prior_ngram8_locs_.clear();
+        if (!cfg_.loop_breaker || replies.empty()) return;
+
+        std::unordered_map<std::uint64_t, bool> user_quoted_h8;
+        if (latest_user_tokens.size() >= 8u) {
+            user_quoted_h8.reserve(latest_user_tokens.size());
+            for (std::size_t i = 0u; i + 8u <= latest_user_tokens.size(); ++i) {
+                user_quoted_h8[hash_span8(latest_user_tokens.data() + i)] = true;
+            }
+        }
+
+        const std::size_t max_r = std::min<std::size_t>(replies.size(), 4u);
+        prior_replies_.reserve(max_r);
+        for (std::size_t r = 0u; r < max_r; ++r) {
+            const auto & src = replies[r];
+            if (src.size() < 4u) continue;
+            const std::size_t keep = std::min<std::size_t>(src.size(), 384u);
+            const std::uint16_t ridx = static_cast<std::uint16_t>(prior_replies_.size());
+            prior_replies_.emplace_back(src.begin(), src.begin() + static_cast<std::ptrdiff_t>(keep));
+            const auto & dst = prior_replies_.back();
+            if (dst.size() >= 8u) {
+                for (std::size_t off = 0u; off + 8u <= dst.size(); ++off) {
+                    const std::uint64_t h8 = hash_span8(dst.data() + off);
+                    if (!user_quoted_h8.empty() && user_quoted_h8.find(h8) != user_quoted_h8.end()) {
+                        continue;
+                    }
+                    auto & vec = prior_ngram8_locs_[h8];
+                    if (vec.size() < 16u) {
+                        vec.emplace_back(ridx, static_cast<std::uint16_t>(off));
+                    }
+                }
+            }
+        }
+
+        if (prior_rut_detected && !prior_replies_.empty()) {
+            for (std::size_t r = 0u; r < std::min<std::size_t>(prior_replies_.size(), 2u); ++r) {
+                seed_reply_into_penalty_window(prior_replies_[r], 2u);
+            }
+            escape_steps_left_ = std::max<std::uint32_t>(escape_steps_left_, 56u);
+            ++total_escapes_;
+            ++total_cross_turn_escapes_;
+        }
     }
 
     bool is_sampling_or_escape_active() const noexcept {
@@ -124,9 +186,11 @@ public:
     }
 
     bool in_self_thought() const noexcept { return in_self_thought_; }
+    bool in_user_visible_msg() const noexcept { return in_user_visible_msg_; }
     std::uint32_t escape_steps_left() const noexcept { return escape_steps_left_; }
     std::uint32_t total_escapes() const noexcept { return total_escapes_; }
     std::uint32_t total_thought_closures() const noexcept { return total_thought_closures_; }
+    std::uint32_t total_cross_turn_escapes() const noexcept { return total_cross_turn_escapes_; }
 
     bool has_forced_token() const noexcept { return !forced_tokens_.empty(); }
 
@@ -397,19 +461,32 @@ public:
         if (escape_steps_left_ > 0u) --escape_steps_left_;
         ++steps_since_trigger_;
 
-        // Track ATEM `to=self` private reasoning channel boundaries
+        // Track ATEM `to=self` private reasoning and `to=user` / `to=commentary` visible body boundaries
+        const bool was_in_user_msg = in_user_visible_msg_;
         if (tid == kGlimmerEomTokenId || tid == kGlimmerEotTokenId ||
             piece.find("<|eom|>") != std::string::npos ||
             piece.find("<|eot|>") != std::string::npos) {
             in_self_thought_ = false;
+            in_user_visible_msg_ = false;
             channel_tail_.clear();
         } else {
+            if (was_in_user_msg) {
+                user_msg_ids_.push_back(tid);
+            }
             channel_tail_ += piece;
             if (channel_tail_.size() > 96u) {
                 channel_tail_.erase(0u, channel_tail_.size() - 96u);
             }
             if (!in_self_thought_ && channel_tail_.find("to=self<|message|>") != std::string::npos) {
                 in_self_thought_ = true;
+                in_user_visible_msg_ = false;
+                channel_tail_.clear();
+            } else if (!in_self_thought_ && !in_user_visible_msg_ &&
+                       (channel_tail_.find("to=user<|message|>") != std::string::npos ||
+                        channel_tail_.find("to=commentary<|message|>") != std::string::npos)) {
+                in_user_visible_msg_ = true;
+                user_msg_ids_.clear();
+                channel_tail_.clear();
             }
         }
 
@@ -418,6 +495,85 @@ public:
         }
 
         const std::size_t n = gen_ids_.size();
+
+        // Cross-turn anti-parrot checks against recent prose assistant replies (can fire as early as token 4..8)
+        if (!prior_replies_.empty() && steps_since_trigger_ >= 8u) {
+            bool cross_parrot = false;
+            std::size_t matched_reply_idx = 0u;
+            std::vector<std::int32_t> cross_bans;
+
+            // C1: Opening prefix clone at the start of `to=user` / `to=commentary`
+            const std::size_t ulen = user_msg_ids_.size();
+            if (in_user_visible_msg_ && ulen >= 4u && ulen <= 10u) {
+                for (std::size_t r = 0u; r < prior_replies_.size(); ++r) {
+                    const auto & pr = prior_replies_[r];
+                    const std::size_t req_k = (r == 0u)
+                        ? ((pr.size() >= 6u) ? 6u : std::max<std::size_t>(4u, pr.size()))
+                        : ((pr.size() >= 8u) ? 8u : std::max<std::size_t>(5u, pr.size()));
+                    if (ulen == req_k && pr.size() >= req_k &&
+                        std::equal(user_msg_ids_.begin(), user_msg_ids_.end(), pr.begin())) {
+                        cross_parrot = true;
+                        matched_reply_idx = r;
+                        if (req_k < pr.size()) {
+                            cross_bans.push_back(pr[req_k]);
+                        }
+                        break;
+                    }
+                }
+            }
+
+            // C2: Verbatim 8-gram (`to=self` draft) or 10-gram (`to=user` prose) match against prior prose reply
+            if (!cross_parrot && n >= 8u && !prior_ngram8_locs_.empty()) {
+                const std::uint64_t h8 = hash_span8(gen_ids_.data() + (n - 8u));
+                const auto it = prior_ngram8_locs_.find(h8);
+                if (it != prior_ngram8_locs_.end()) {
+                    for (const auto & loc : it->second) {
+                        const auto & pr = prior_replies_[loc.first];
+                        const std::size_t off = static_cast<std::size_t>(loc.second);
+                        if (off + 8u > pr.size()) continue;
+                        bool eq8 = true;
+                        for (std::size_t j = 0u; j < 8u; ++j) {
+                            if (pr[off + j] != gen_ids_[n - 8u + j]) { eq8 = false; break; }
+                        }
+                        if (!eq8) continue;
+                        if (!in_self_thought_) {
+                            if (n < 10u || off < 2u ||
+                                pr[off - 1u] != gen_ids_[n - 9u] ||
+                                pr[off - 2u] != gen_ids_[n - 10u]) {
+                                continue;
+                            }
+                        }
+                        cross_parrot = true;
+                        matched_reply_idx = loc.first;
+                        if (off + 8u < pr.size()) {
+                            cross_bans.push_back(pr[off + 8u]);
+                        }
+                        break;
+                    }
+                }
+            }
+
+            if (cross_parrot) {
+                if (n >= 10u) {
+                    auto & l10 = ngram10_locs_[hash_span10(gen_ids_.data() + (n - 10u))];
+                    if (l10.size() < 16u) l10.push_back(static_cast<std::uint32_t>(n - 10u));
+                }
+                seed_reply_into_penalty_window(prior_replies_[matched_reply_idx], 2u);
+                steps_since_trigger_ = 0u;
+                ++total_escapes_;
+                ++total_cross_turn_escapes_;
+                banned_next_ids_.clear();
+                for (std::int32_t b : cross_bans) {
+                    if (b >= 0 && b < n_vocab_ && b != kGlimmerEomTokenId && b != kGlimmerEotTokenId) {
+                        if (std::find(banned_next_ids_.begin(), banned_next_ids_.end(), b) == banned_next_ids_.end()) {
+                            banned_next_ids_.push_back(b);
+                        }
+                    }
+                }
+                escape_steps_left_ = std::max<std::uint32_t>(escape_steps_left_, 48u);
+                return GlimmerLoopAction::EscapeBatch;
+            }
+        }
         if (n < 10u) return GlimmerLoopAction::None;
 
         const std::uint64_t h10 = hash_span10(gen_ids_.data() + (n - 10u));
@@ -546,6 +702,17 @@ public:
     }
 
 private:
+    static std::uint64_t hash_span8(const std::int32_t * p) noexcept {
+        std::uint64_t h = 0xCBF29CE484222325ull;
+        for (std::size_t i = 0u; i < 8u; ++i) {
+            std::uint64_t x = static_cast<std::uint32_t>(p[i]);
+            x = (x ^ (x >> 16)) * 0x45D9F3Bull;
+            h ^= x;
+            h *= 0x100000001B3ull;
+        }
+        return h;
+    }
+
     static std::uint64_t hash_span10(const std::int32_t * p) noexcept {
         std::uint64_t h = 0xCBF29CE484222325ull;
         for (std::size_t i = 0u; i < 10u; ++i) {
@@ -555,6 +722,16 @@ private:
             h *= 0x100000001B3ull;
         }
         return h;
+    }
+
+    void seed_reply_into_penalty_window(const std::vector<std::int32_t> & toks, std::uint32_t weight) {
+        for (std::uint32_t w = 0u; w < weight; ++w) {
+            for (std::int32_t t : toks) {
+                if (t >= 0 && t < n_vocab_ && t != kGlimmerEomTokenId && t != kGlimmerEotTokenId) {
+                    record_penalty_token(t);
+                }
+            }
+        }
     }
 
     void record_penalty_token(std::int32_t tid) {
@@ -594,19 +771,24 @@ private:
     std::vector<std::int32_t>  active_ids_;
 
     std::vector<std::int32_t> gen_ids_;
+    std::vector<std::int32_t> user_msg_ids_;
     std::unordered_map<std::uint64_t, std::vector<std::uint32_t>> ngram10_locs_;
+    std::vector<std::vector<std::int32_t>> prior_replies_;
+    std::unordered_map<std::uint64_t, std::vector<std::pair<std::uint16_t, std::uint16_t>>> prior_ngram8_locs_;
 
     std::vector<std::int32_t> banned_next_ids_;
     std::deque<std::int32_t>  forced_tokens_;
     std::string               channel_tail_;
 
-    bool          in_self_thought_        = false;
-    std::uint32_t escape_steps_left_      = 0u;
-    std::uint32_t steps_since_trigger_    = 1000u;
-    std::uint32_t thought_loop_triggers_  = 0u;
-    std::uint32_t content_loop_triggers_  = 0u;
-    std::uint32_t total_escapes_          = 0u;
-    std::uint32_t total_thought_closures_ = 0u;
+    bool          in_self_thought_          = false;
+    bool          in_user_visible_msg_      = false;
+    std::uint32_t escape_steps_left_        = 0u;
+    std::uint32_t steps_since_trigger_      = 1000u;
+    std::uint32_t thought_loop_triggers_    = 0u;
+    std::uint32_t content_loop_triggers_    = 0u;
+    std::uint32_t total_escapes_            = 0u;
+    std::uint32_t total_thought_closures_   = 0u;
+    std::uint32_t total_cross_turn_escapes_ = 0u;
 };
 
 } // namespace glimmer15

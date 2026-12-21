@@ -282,11 +282,23 @@ inline std::string render_atem_chat_prompt(
             out += "<|start|>tool " + tname + "<|message|><tool_output name=\"" + tname + "\">\n" +
                    msg.value("content", "") + "\n</tool_output><|eot|>";
         } else if (role == "assistant") {
-            if (msg.contains("reasoning_content") && msg["reasoning_content"].is_string() &&
-                !msg["reasoning_content"].get<std::string>().empty()) {
-                out += "<|start|>assistant to=self<|message|>" + msg["reasoning_content"].get<std::string>() + "<|eom|>";
+            std::string reasoning_str;
+            if (msg.contains("reasoning_content") && msg["reasoning_content"].is_string()) {
+                reasoning_str = msg["reasoning_content"].get<std::string>();
+            } else if (msg.contains("reasoning") && msg["reasoning"].is_string()) {
+                reasoning_str = msg["reasoning"].get<std::string>();
             }
+            const bool has_reasoning = !reasoning_str.empty();
+            if (has_reasoning) {
+                out += "<|start|>assistant to=self<|message|>" + reasoning_str + "<|eom|>";
+            }
+            const std::string body = (msg.contains("content") && msg["content"].is_string())
+                ? msg["content"].get<std::string>()
+                : std::string{};
             if (msg.contains("tool_calls") && msg["tool_calls"].is_array() && !msg["tool_calls"].empty()) {
+                if (!body.empty()) {
+                    out += "<|start|>assistant to=commentary<|message|>" + body + "<|eom|>";
+                }
                 const auto & tcs = msg["tool_calls"];
                 for (std::size_t k = 0; k < tcs.size(); ++k) {
                     const auto & tc = tcs[k];
@@ -294,12 +306,12 @@ inline std::string render_atem_chat_prompt(
                     out += "<|start|>assistant to=" + fn_name + "<|message|>" + render_atem_invocation(tc);
                     out += (k + 1 == tcs.size()) ? end_token : "<|eom|>";
                 }
-            } else {
+            } else if (!body.empty() || !has_reasoning) {
                 const std::string recipient = msg.value("recipient", "user");
                 const bool end_turn = (recipient.empty() || recipient == "user");
                 out += "<|start|>assistant";
                 if (!recipient.empty()) out += " to=" + recipient;
-                out += "<|message|>" + msg.value("content", "") + (end_turn ? "<|eot|>" : "<|eom|>");
+                out += "<|message|>" + body + (end_turn ? "<|eot|>" : "<|eom|>");
             }
         }
     }

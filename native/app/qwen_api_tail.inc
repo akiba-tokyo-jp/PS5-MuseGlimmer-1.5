@@ -547,6 +547,9 @@
                     {"eagle_accepted", mtp_decoder.stats_.eagle_accepted},
                     {"loop_escapes", mtp_decoder.stats_.loop_escapes},
                     {"thought_loop_closures", mtp_decoder.stats_.thought_loop_closures},
+                    {"cross_turn_escapes", mtp_decoder.stats_.cross_turn_escapes},
+                    {"prior_reasoning_pruned", mtp_decoder.stats_.prior_reasoning_pruned},
+                    {"duplicate_turns_collapsed", mtp_decoder.stats_.duplicate_turns_collapsed},
 #else
                     {"active", mtp_decoder.active()},
 #endif
@@ -735,6 +738,15 @@
             const auto t_pre = qwen_app::ProfileClock::now();
             bool force_cold_prefill = false;
 #if defined(GLIMMER15_NATIVE_TITLE)
+            mtp_decoder.stats_.prior_reasoning_pruned += job->req.stripped_reasoning_turns;
+            mtp_decoder.stats_.duplicate_turns_collapsed += job->req.collapsed_duplicate_turns;
+            if (qwen_context_set_full_logits_mode) {
+                const bool need_full_prefill_logits =
+                    !job->req.gbnf_grammar.empty() ||
+                    !job->req.sampling.is_pure_greedy() ||
+                    job->req.prior_rut_detected;
+                qwen_context_set_full_logits_mode(context, need_full_prefill_logits);
+            }
             if (job->req.ps5_reset_session) {
                 force_cold_prefill = true;
                 prefix_cache.invalidate_live_kv();
@@ -817,7 +829,11 @@
                         job->req.ps5_spec_mode,
                         std::move(trace_cb),
                         job->req.sampling,
-                        job->req.seq_num);
+                        job->req.seq_num,
+                        job->req.prior_assistant_replies,
+                        job->req.prior_rut_detected,
+                        job->req.latest_user_content,
+                        job->req.atem_direct_user_prefill);
                     if (!ran_target_greedy) {
                         for (std::uint32_t step = 0; step < max_out; ++step) {
                             if (job->cancelled.load() || job->disconnected.load()) {

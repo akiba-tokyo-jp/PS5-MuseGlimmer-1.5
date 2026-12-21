@@ -1375,6 +1375,9 @@ struct MtpSpeculativeStats {
     std::uint64_t eagle_accepted = 0;
     std::uint64_t loop_escapes = 0;
     std::uint64_t thought_loop_closures = 0;
+    std::uint64_t cross_turn_escapes = 0;
+    std::uint64_t prior_reasoning_pruned = 0;
+    std::uint64_t duplicate_turns_collapsed = 0;
 };
 
 class MtpSpeculativeDecoder {
@@ -4384,7 +4387,11 @@ struct PrefixCacheHelper {
         std::uint8_t spec_mode = 2u,
         std::function<void(std::int32_t, float, std::uint8_t, std::uint8_t)> on_trace = nullptr,
         const glimmer15::GlimmerSamplingParams & sampling = {},
-        std::uint64_t request_seq = 1u)
+        std::uint64_t request_seq = 1u,
+        const std::vector<std::string> & prior_assistant_replies = {},
+        bool prior_rut_detected = false,
+        const std::string & latest_user_content = "",
+        bool direct_user_prefill = false)
     {
 #if __has_include("llama-ext.h")
         engine.require_healthy();
@@ -4441,6 +4448,41 @@ struct PrefixCacheHelper {
 #if defined(GLIMMER15_NATIVE_TITLE)
         glimmer15::GlimmerSamplerAndLoopController sampler_ctrl;
         sampler_ctrl.reset(sampling, n_vocab, request_seq);
+        if (sampling.loop_breaker && (!prior_assistant_replies.empty() || direct_user_prefill)) {
+            auto tok_plain = [&](const std::string & s, std::size_t max_toks) -> std::vector<std::int32_t> {
+                std::vector<std::int32_t> out;
+                if (s.empty()) return out;
+                std::vector<llama_token> buf(std::min<std::size_t>(s.size() + 16u, 2048u));
+                int n = llama_tokenize(
+                    engine.vocabulary_, s.data(), static_cast<int32_t>(s.size()),
+                    buf.data(), static_cast<int32_t>(buf.size()), /*add_special=*/false, /*parse_special=*/false);
+                if (n < 0 && -n <= 16384) {
+                    buf.resize(static_cast<std::size_t>(-n));
+                    n = llama_tokenize(
+                        engine.vocabulary_, s.data(), static_cast<int32_t>(s.size()),
+                        buf.data(), static_cast<int32_t>(buf.size()), /*add_special=*/false, /*parse_special=*/false);
+                }
+                if (n > 0) {
+                    const std::size_t keep = std::min<std::size_t>(static_cast<std::size_t>(n), max_toks);
+                    out.assign(buf.begin(), buf.begin() + static_cast<std::ptrdiff_t>(keep));
+                }
+                return out;
+            };
+            std::vector<std::vector<std::int32_t>> prior_toks;
+            prior_toks.reserve(std::min<std::size_t>(prior_assistant_replies.size(), 4u));
+            for (std::size_t i = 0u; i < std::min<std::size_t>(prior_assistant_replies.size(), 4u); ++i) {
+                auto v = tok_plain(prior_assistant_replies[i], 384u);
+                if (v.size() >= 4u) prior_toks.push_back(std::move(v));
+            }
+            const auto user_toks = tok_plain(latest_user_content, 512u);
+            const std::uint32_t prev_ct = sampler_ctrl.total_cross_turn_escapes();
+            sampler_ctrl.seed_prior_assistant_replies(prior_toks, prior_rut_detected, user_toks, direct_user_prefill);
+            if (pld_stats && sampler_ctrl.total_cross_turn_escapes() > prev_ct) {
+                const std::uint32_t d = sampler_ctrl.total_cross_turn_escapes() - prev_ct;
+                pld_stats->loop_escapes += d;
+                pld_stats->cross_turn_escapes += d;
+            }
+        }
         bool cur_full_logits_mode = (gram_guard.raw_grammar != nullptr) || sampler_ctrl.is_sampling_or_escape_active();
 #if defined(__ELF__)
         if (qwen_context_set_full_logits_mode) {
@@ -4636,6 +4678,7 @@ struct PrefixCacheHelper {
                         on_trace(static_cast<std::int32_t>(tid), tr_margin, tr_cols, tr_src);
                     }
                     std::string piece = render_tok(tid);
+                    const std::uint32_t prev_ct_esc = sampler_ctrl.total_cross_turn_escapes();
                     const auto lact = sampler_ctrl.on_token_emitted(
                         static_cast<std::int32_t>(tid),
                         piece,
@@ -4646,6 +4689,9 @@ struct PrefixCacheHelper {
                         abort_spec_batch = true;
                         if (pld_stats) {
                             ++pld_stats->loop_escapes;
+                            if (sampler_ctrl.total_cross_turn_escapes() > prev_ct_esc) {
+                                pld_stats->cross_turn_escapes += (sampler_ctrl.total_cross_turn_escapes() - prev_ct_esc);
+                            }
                             if (lact == glimmer15::GlimmerLoopAction::ForceCloseThought) {
                                 ++pld_stats->thought_loop_closures;
                             }
