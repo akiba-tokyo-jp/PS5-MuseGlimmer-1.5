@@ -483,7 +483,7 @@ def _patch_muse_glimmer_final_layer_crop(muse_src_text: str) -> str:
         "            cur = build_norm(ffn_inp, model.layers[il].ffn_norm, NULL, LLM_NORM_RMS, il);\n"
         '            cb(cur, "ffn_norm", il);\n'
         "        }\n\n"
-        "        // SwiGLU dense FFN (PS5 4-Wave64 SOA4 fused ffn_gate + ffn_up + SwiGLU for N=1..5; 128x64x32 2D GEMM for N>=6)\n"
+        "        // SwiGLU dense FFN (PS5 4-Wave64 SOA4 fused ffn_gate + ffn_up + SwiGLU for N=1..5; 64x32/128x128 2D GEMM for N>=6)\n"
         "        if (loras->empty() &&\n"
         "            cur->type == GGML_TYPE_F32 && ggml_is_contiguous(cur) &&\n"
         "            cur->ne[0] == 6656 && cur->ne[1] >= 1 && cur->ne[1] <= 5 && cur->ne[2] == 1 && cur->ne[3] == 1 &&\n"
@@ -578,7 +578,7 @@ def _patch_muse_glimmer_final_layer_crop(muse_src_text: str) -> str:
         "    }\n"
         '    cb(cur, "result_output", -1);\n'
         "    if (qwen_app_route_is_decode() && !glimmer15_decode_needs_full_logits() &&\n"
-        "        n_tokens <= 8 && n_outputs >= 1 && n_outputs <= 8 &&\n"
+        "        n_tokens <= 5 && n_outputs >= 1 && n_outputs <= 5 &&\n"
         "        cur->type == GGML_TYPE_F32 && ggml_is_contiguous(cur) && cur->ne[0] >= 1028 && cur->ne[1] == n_outputs) {\n"
         "        ggml_tensor * am = ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, 1028, n_outputs);\n"
         "        am->op = GGML_OP_UPSCALE;\n"
@@ -1294,20 +1294,29 @@ def build_glimmer15_selfs(
         '#include "llama-context.h"',
         '#include "llama-context.h"\n'
         'extern "C" bool qwen_completed_routes_is_active() noexcept;\n'
+        'extern "C" bool qwen_app_route_is_decode();\n'
         'namespace {\n'
         'static std::atomic<bool> g_glimmer15_need_full_logits{false};\n'
         'static std::atomic<bool> g_glimmer15_invalidate_gf_prev{false};\n'
+        'static thread_local int  g_glimmer15_last_graph_is_decode = -1;\n'
         '} // namespace',
         "glimmer15_ctx_completed_routes_extern_decl",
     )
     ctx_src_text = base._require_replace(
         ctx_src_text,
         "    auto * res = get_gf_res_prev();",
-        "    if (g_glimmer15_invalidate_gf_prev.exchange(false, std::memory_order_acq_rel)) {\n"
-        "        for (auto & r_prev : gf_res_prev) {\n"
-        "            if (r_prev) r_prev->reset();\n"
+        "    {\n"
+        "        const int cur_is_dec = qwen_app_route_is_decode() ? 1 : 0;\n"
+        "        const bool phase_flipped = (ubatch.n_tokens <= 5u && g_glimmer15_last_graph_is_decode != cur_is_dec);\n"
+        "        if (ubatch.n_tokens <= 5u) {\n"
+        "            g_glimmer15_last_graph_is_decode = cur_is_dec;\n"
         "        }\n"
-        "        gf_res_prev_active = nullptr;\n"
+        "        if (g_glimmer15_invalidate_gf_prev.exchange(false, std::memory_order_acq_rel) || phase_flipped) {\n"
+        "            for (auto & r_prev : gf_res_prev) {\n"
+        "                if (r_prev) r_prev->reset();\n"
+        "            }\n"
+        "            gf_res_prev_active = nullptr;\n"
+        "        }\n"
         "    }\n"
         "    auto * res = get_gf_res_prev();",
         "glimmer15_ctx_invalidate_gf_prev_on_logits_mode_flip",

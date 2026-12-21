@@ -933,7 +933,7 @@ def transform_glimmer15_candidate_entry(
         "        }\n"
         "        ctx_params.n_batch = std::max<std::uint32_t>(configured_prefill_tokens, 512u);\n"
         "        ctx_params.n_ubatch = configured_prefill_tokens;\n"
-        "        ctx_params.n_outputs_max = 8u;\n"
+        "        ctx_params.n_outputs_max = 5u;\n"
         "        ctx_params.type_k = glimmer15_kv_q8_0 ? GGML_TYPE_Q8_0 : GGML_TYPE_F16;\n"
         "        ctx_params.type_v = glimmer15_kv_q8_0 ? (glimmer15_kv_v_q4_0 ? GGML_TYPE_Q4_0 : GGML_TYPE_Q8_0) : GGML_TYPE_F16;\n"
         "        ctx_params.kv_unified = true;\n"
@@ -2158,6 +2158,10 @@ def build_ps5_gdn_fused_spv_header(
             ("qwen_ps5_glim_gemm_iq2_s_spv",       "ps5_glim_gemm_soa.comp",     [vk_inc, app_inc_flag, "-DDATA_A_IQ2_S=1"]),
             ("qwen_ps5_glim_gemm_iq3_xxs_spv",     "ps5_glim_gemm_soa.comp",     [vk_inc, app_inc_flag, "-DDATA_A_IQ3_XXS=1"]),
             ("qwen_ps5_glim_gemm_iq4_xs_spv",      "ps5_glim_gemm_soa.comp",     [vk_inc, app_inc_flag, "-DDATA_A_IQ4_XS=1"]),
+            ("qwen_ps5_glim_gemm_m_iq2_xs_spv",    "ps5_glim_gemm_soa.comp",     [vk_inc, app_inc_flag, "-DDATA_A_IQ2_XS=1",  "-DGLIM_GEMM_MED=1"]),
+            ("qwen_ps5_glim_gemm_m_iq2_s_spv",     "ps5_glim_gemm_soa.comp",     [vk_inc, app_inc_flag, "-DDATA_A_IQ2_S=1",   "-DGLIM_GEMM_MED=1"]),
+            ("qwen_ps5_glim_gemm_m_iq3_xxs_spv",   "ps5_glim_gemm_soa.comp",     [vk_inc, app_inc_flag, "-DDATA_A_IQ3_XXS=1", "-DGLIM_GEMM_MED=1"]),
+            ("qwen_ps5_glim_gemm_m_iq4_xs_spv",    "ps5_glim_gemm_soa.comp",     [vk_inc, app_inc_flag, "-DDATA_A_IQ4_XS=1",  "-DGLIM_GEMM_MED=1"]),
             ("qwen_ps5_glim_pnp_eq6656_spv",       "ps5_glim_pnp.comp",    []),
             ("qwen_ps5_glim_qknorm_rope_spv",      "ps5_glim_qknorm_rope.comp", []),
         ])

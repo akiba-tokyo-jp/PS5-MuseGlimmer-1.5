@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: MIT
 // PS5 gfx1013 4-Wave64 (256-thread, 16-row/WG) Coalesced SOA4 Vector-Matrix kernel for Muse-Glimmer-1.5-30B
-// (covers ungated ffn_down [19968->6656] & output.weight [6656->202048], plus compile-time HAS_GATE=1 wo [4096->6656]).
+// (covers ungated ffn_down [19968->6656] & full-logit output.weight [6656->202048], plus HAS_GATE=1 wo [4096->6656]).
+// - Uses 1-instruction uvec4 burst load from GPU LutBuf4 into 32-bank LDS (0 embedded LUT constants, 0 decode ALU).
+// - Single-pass flat-unrolled _c5 (MAX_COLS=5) with 1x ds_read_b64 and 1x weight decode across all 5 columns.
 #version 450
 #extension GL_EXT_control_flow_attributes : enable
 #extension GL_EXT_shader_16bit_storage : require
@@ -12,10 +14,14 @@
 #if defined(DATA_A_IQ2_XS)
 #define GLIM_IQ2_XS 1
 #undef DATA_A_IQ2_XS
+#elif defined(DATA_A_IQ3_XXS)
+#define GLIM_IQ3_XXS 1
+#undef DATA_A_IQ3_XXS
 #endif
 
 #define FLOAT_TYPE float
 #include "types.glsl"
+#define PS5_GLIM_DECODE_LDS_LUT 1
 #include "ps5_glim_iq2_lut.glsl"
 
 #ifndef MAX_COLS
@@ -43,9 +49,16 @@ layout(binding = 1) readonly  buffer XBuf4  { vec4  data_b_v4[]; };
 layout(binding = 2) writeonly buffer DstBuf { float data_d[];    };
 #if defined(HAS_GATE)
 layout(binding = 3) readonly  buffer GateBuf4 { vec4 data_g_v4[]; };
+#if defined(GLIM_IQ2_XS) || defined(GLIM_IQ3_XXS)
+layout(binding = 4) readonly  buffer LutBuf4  { uvec4 lut4[];     };
+#endif
 vec4 eval_sigmoid4(const vec4 g) {
     return vec4(1.0f) / (vec4(1.0f) + exp(-g));
 }
+#else
+#if defined(GLIM_IQ2_XS) || defined(GLIM_IQ3_XXS)
+layout(binding = 3) readonly  buffer LutBuf4  { uvec4 lut4[];     };
+#endif
 #endif
 
 #if defined(DATA_A_IQ4_XS)
@@ -56,10 +69,11 @@ float iq4nl_val(const uint idx) {
 #endif
 
 void main() {
+    const uint tid = gl_LocalInvocationID.x;
 #if defined(GLIM_IQ2_XS)
-    init_ps5_iq2_shmem();
-#elif defined(DATA_A_IQ3_XXS)
-    init_iq_shmem(uvec3(256u, 1u, 1u));
+    load_ps5_iq2_lds_256(tid, lut4[tid]);
+#elif defined(GLIM_IQ3_XXS)
+    load_ps5_iq3_lds_64(tid, (tid < 64u) ? lut4[tid] : uvec4(0u));
 #endif
 
     const uint lane       = gl_SubgroupInvocationID;
@@ -78,7 +92,7 @@ void main() {
     const uint sc_shift = 16u * (sub16 & 1u);
 #if defined(GLIM_IQ2_XS)
     const uint row4_u32_base = row4_group * n_pairs * 148u;
-#elif defined(DATA_A_IQ3_XXS)
+#elif defined(GLIM_IQ3_XXS)
     const uint row4_u32_base = row4_group * n_pairs * 196u;
 #elif defined(DATA_A_IQ4_XS)
     const uint row4_u32_base = row4_group * n_pairs * 272u;
@@ -90,11 +104,9 @@ void main() {
         acc[r] = 0.0f;
     }
 #else
-    float acc[MAX_COLS][4];
+    vec4 acc[MAX_COLS];
     [[unroll]] for (uint c = 0u; c < uint(MAX_COLS); ++c) {
-        [[unroll]] for (uint r = 0u; r < 4u; ++r) {
-            acc[c][r] = 0.0f;
-        }
+        acc[c] = vec4(0.0f);
     }
     const uint active_cols = min(p.n_cols, uint(MAX_COLS));
 #endif
@@ -147,7 +159,7 @@ void main() {
         db_arr[1] = d01.y * (0.125f + float((sc16 >>  4u) & 0xFu) * 0.25f);
         db_arr[2] = d23.x * (0.125f + float((sc16 >>  8u) & 0xFu) * 0.25f);
         db_arr[3] = d23.y * (0.125f + float((sc16 >> 12u) & 0xFu) * 0.25f);
-#elif defined(DATA_A_IQ3_XXS)
+#elif defined(GLIM_IQ3_XXS)
         uint ss_arr[4];
         const uint tbase   = row4_u32_base + p_idx * 196u;
         const uint q01     = a_u32[tbase + 2u * lane + 0u];
@@ -195,12 +207,12 @@ void main() {
                       (sign & 32u) != 0u ? -g1.y : g1.y,
                       (sign & 64u) != 0u ? -g1.z : g1.z,
                       (sign7 & 1u) != 0u ? -g1.w : g1.w);
-#elif defined(DATA_A_IQ3_XXS)
+#elif defined(GLIM_IQ3_XXS)
             const uint q16 = q_arr[r];
             const uint sign = bitfieldExtract(ss_arr[r], 7 * int(itid32 & 3u), 7);
             const uint sign7 = bitCount(sign);
-            vec4 g0 = vec4(unpack8(iq3xxs_grid[q16 & 0xFFu]));
-            vec4 g1 = vec4(unpack8(iq3xxs_grid[q16 >> 8u]));
+            vec4 g0 = vec4(unpack8(ps5_iq3_grid[q16 & 0xFFu]));
+            vec4 g1 = vec4(unpack8(ps5_iq3_grid[q16 >> 8u]));
             g0 = vec4((sign & 1u) != 0u ? -g0.x : g0.x,
                       (sign & 2u) != 0u ? -g0.y : g0.y,
                       (sign & 4u) != 0u ? -g0.z : g0.z,

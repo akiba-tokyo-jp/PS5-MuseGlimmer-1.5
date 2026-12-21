@@ -50,7 +50,7 @@ class Glimmer15Phase5FusionAndSpeculativeTest(unittest.TestCase):
             self.assertTrue(hdr.is_file())
             hdr_txt = hdr.read_text(encoding="utf-8")
             spv_files = sorted((out_dir / "ps5_gdn_shaders").glob("qwen_ps5_glim_*.spv"))
-            self.assertEqual(len(spv_files), 26)
+            self.assertEqual(len(spv_files), 30)
             for spv in spv_files:
                 sz = spv.stat().st_size
                 self.assertGreater(sz, 0)
@@ -68,24 +68,10 @@ class Glimmer15Phase5FusionAndSpeculativeTest(unittest.TestCase):
         if not cxx or ls is None:
             self.skipTest("Host C++20 compiler or llama_src not available")
 
-        fgu_comp = (ROOT / "native/app/ps5_glim_ffn_gu.comp").read_text(encoding="utf-8")
-        s256 = fgu_comp.index("const uint ps5_iq2_packed32[256] = uint[256](")
-        e256 = fgu_comp.index(");", s256) + 2
-        arr256 = (
-            fgu_comp[s256:e256]
-            .replace("ps5_iq2_packed32[256] = uint[256](", "ps5_iq2xs_lut[256] = {")
-            .replace(");", "};")
-            .replace("const uint ", "static const uint32_t ")
-        )
-
-        s512 = fgu_comp.index("const uint ps5_iq2_packed32[512] = uint[512](")
-        e512 = fgu_comp.index(");", s512) + 2
-        arr512 = (
-            fgu_comp[s512:e512]
-            .replace("ps5_iq2_packed32[512] = uint[512](", "ps5_iq2s_lut[512] = {")
-            .replace(");", "};")
-            .replace("const uint ", "static const uint32_t ")
-        )
+        hooks_txt = (ROOT / "native/app/qwen_vk_fused_hooks.inc").read_text(encoding="utf-8")
+        s_lut = hooks_txt.index("static constexpr uint32_t kPs5Iq2xsPacked32[256]")
+        e_lut = hooks_txt.index("static inline vk_subbuffer qwen_glim_lut_subbuffer")
+        lut_cpp = hooks_txt[s_lut:e_lut]
 
         with tempfile.TemporaryDirectory() as td:
             src = Path(td) / "lut_parity.cpp"
@@ -97,30 +83,24 @@ class Glimmer15Phase5FusionAndSpeculativeTest(unittest.TestCase):
                 #include "ggml-common.h"
                 #include <cassert>
                 #include <cstdint>
+                #include <cstring>
+                #include <vector>
 
-                {arr256}
-                {arr512}
-
-                static inline uint64_t decode_code16(uint32_t code16) {{
-                    uint64_t out = 0;
-                    for (uint32_t b = 0; b < 8u; ++b) {{
-                        const uint32_t t = (code16 >> (2u * b)) & 3u;
-                        const uint64_t byte_val = uint64_t(8u + 17u * t + (t >> 1u));
-                        out |= (byte_val << (8u * b));
-                    }}
-                    return out;
-                }}
+                {lut_cpp}
 
                 int main() {{
+                    alignas(64) uint8_t buf[16384];
+                    qwen_fill_glim_iq_lut_16k(buf);
+                    const auto * u64 = reinterpret_cast<const uint64_t *>(buf);
+                    const auto * u32 = reinterpret_cast<const uint32_t *>(buf + 12288u);
                     for (uint32_t idx = 0; idx < 512u; ++idx) {{
-                        const uint32_t w = ps5_iq2xs_lut[idx >> 1u];
-                        const uint32_t c = (idx & 1u) ? (w >> 16u) : (w & 0xFFFFu);
-                        assert(decode_code16(c) == iq2xs_grid[idx]);
+                        assert(u64[idx] == iq2xs_grid[idx]);
                     }}
                     for (uint32_t idx = 0; idx < 1024u; ++idx) {{
-                        const uint32_t w = ps5_iq2s_lut[idx >> 1u];
-                        const uint32_t c = (idx & 1u) ? (w >> 16u) : (w & 0xFFFFu);
-                        assert(decode_code16(c) == iq2s_grid[idx]);
+                        assert(u64[512u + idx] == iq2s_grid[idx]);
+                    }}
+                    for (uint32_t idx = 0; idx < 256u; ++idx) {{
+                        assert(u32[idx] == iq3xxs_grid[idx]);
                     }}
                     return 0;
                 }}
@@ -151,6 +131,8 @@ class Glimmer15Phase5FusionAndSpeculativeTest(unittest.TestCase):
         self.assertIn('"qwen_glim_pnpa_%d"', patched)
         self.assertIn('"qwen_glim_pnpf_%d"', patched)
         self.assertIn('"qwen_glim_fgu_%d"', patched)
+        self.assertNotIn('"qwen_glim_lmh_am"', patched)
+        self.assertNotIn('cur = am;\n    cb(cur, "result_output", -1);', patched)
         self.assertIn('"qwen_argmax_m"', patched)
         self.assertNotIn("ggml_tanh(ctx0, cur)", patched)
         # Ensure fallback path still keeps consecutive Qcur norm+RoPE before Kcur norm+RoPE
@@ -164,11 +146,12 @@ class Glimmer15Phase5FusionAndSpeculativeTest(unittest.TestCase):
         hooks_text = (ROOT / "native/app/qwen_vk_fused_hooks.inc").read_text(encoding="utf-8")
         self.assertIn("class GlimmerSessionSuffixDrafter", optim_text)
         self.assertIn("verify_toks[5]", optim_text)
-        # Ensure flash_attn 32-token sub-chunker is active across all titles to preserve >=1,024 MiB Direct RAM headroom
+        # Ensure arbitrary-length flash_attn 32-token sub-chunker handles unaligned N > 32 (no % 32 gate!)
         fa_idx = hooks_text.rindex("void __wrap__Z18ggml_vk_flash_attn")
-        fa_body = hooks_text[fa_idx : fa_idx + 1400]
+        fa_body = hooks_text[fa_idx : fa_idx + 1800]
         self.assertNotIn("#if !defined(GLIMMER15_NATIVE_TITLE)", fa_body)
-        self.assertIn("q->ne[1] > 32", fa_body)
+        self.assertNotIn("(q->ne[1] % 32) == 0", fa_body)
+        self.assertIn("std::min<int64_t>(32, n_q - off)", fa_body)
 
     def test_64k_live_kv_continuation_swa_ring_and_flexible_prefix_contracts(self) -> None:
         optim_text = (ROOT / "native/app/qwen_api_optim.h").read_text(encoding="utf-8")
@@ -204,10 +187,12 @@ class Glimmer15Phase5FusionAndSpeculativeTest(unittest.TestCase):
         mmv_text = (ROOT / "native/app/ps5_glim_mmv.comp").read_text(encoding="utf-8")
         qkvg_text = (ROOT / "native/app/ps5_glim_qkvg.comp").read_text(encoding="utf-8")
 
-        # 1. Direct-VGPR unrolled c5 loops in all 3 Wave64 shaders + dual-LDS VOP3 c1 / compact XOR c5 in ffn_gu
+        # 1. Flat-unrolled lo/hi b[MAX_COLS] register-reusing _c6 loops in all Wave64 decode shaders + external GPU LutBuf4
         for sh_name, sh_txt in (("ffn_gu", fgu_text), ("mmv", mmv_text), ("qkvg", qkvg_text)):
             self.assertIn("[[unroll]] for (uint c = 0u; c < uint(MAX_COLS); ++c)", sh_txt, sh_name)
             self.assertIn("min(c, active_cols - 1u)", sh_txt, sh_name)
+            self.assertIn("LutBuf4", sh_txt, sh_name)
+            self.assertNotIn("[[dont_unroll]]", sh_txt, sh_name)
             self.assertNotIn("for (uint c = 0u; c < active_cols; ++c)", sh_txt, sh_name)
         self.assertIn("uintBitsToFloat", fgu_text)
 
@@ -694,6 +679,110 @@ class Glimmer15Phase5FusionAndSpeculativeTest(unittest.TestCase):
         self.assertEqual(sym_q8_bytes, 517_783_552)
         self.assertEqual(asym_q8_q4_bytes, 395_952_128)
         self.assertEqual(freed_bytes, 121_831_424)  # +116.19 MiB Direct RAM freed at 64K
+
+    def test_plan124_med_gemm_lutbuf_and_tree5_3seq_4gram_drafter(self) -> None:
+        hooks_text = (ROOT / "native/app/qwen_vk_fused_hooks.inc").read_text(encoding="utf-8")
+        optim_text = (ROOT / "native/app/qwen_api_optim.h").read_text(encoding="utf-8")
+        gemm_text = (ROOT / "native/app/ps5_glim_gemm_soa.comp").read_text(encoding="utf-8")
+        glim_build_text = (ROOT / "tools/build_glimmer15_openai_server.py").read_text(encoding="utf-8")
+
+        self.assertFalse((ROOT / "native/app/ps5_glim_lmhead_argmax.comp").exists())
+        self.assertNotIn("qwen_glim_lmh_am", hooks_text)
+        self.assertIn("phase_flipped", glim_build_text)
+        self.assertIn("shared f16vec2 buf_a[64 * 17];", gemm_text)
+        self.assertIn("shared f16vec2 buf_b[32 * 17];", gemm_text)
+        self.assertIn("{64u, 32u, 1u}", hooks_text)
+        self.assertIn("use_gemm   = (n_cols >= 6u || t_a->type == GGML_TYPE_IQ2_S)", hooks_text)
+        self.assertIn("use_gemm_m = (use_gemm && n_cols <= 64u)", hooks_text)
+        self.assertIn("draft_tree_width5(", optim_text)
+
+        cxx = shutil.which("clang++") or shutil.which("g++")
+        if not cxx:
+            self.skipTest("Host C++20 compiler not available")
+
+        s_beg = optim_text.index("struct GlimmerTreeDraft {")
+        s_end = optim_text.index("inline GlimmerSessionSuffixDrafter & glimmer15_session_drafter()")
+        drafter_cpp = optim_text[s_beg:s_end]
+
+        with tempfile.TemporaryDirectory() as td:
+            src = Path(td) / "plan124_test.cpp"
+            exe = Path(td) / "plan124_test"
+            src.write_text(
+                f"""
+                #include <algorithm>
+                #include <atomic>
+                #include <cassert>
+                #include <cmath>
+                #include <cstddef>
+                #include <cstdint>
+                #include <cstring>
+                #include <limits>
+                #include <mutex>
+                #include <stdexcept>
+                #include <vector>
+
+                using llama_token = int32_t;
+                struct llama_vocab {{ int dummy; }};
+                static int llama_tokenize(const llama_vocab *, const char * text, int32_t text_len,
+                                          llama_token * tokens, int32_t n_max, bool, bool) {{
+                    const int n = std::min<int>(text_len, n_max);
+                    for (int i = 0; i < n; ++i) tokens[i] = 1000 + static_cast<unsigned char>(text[i]);
+                    return n;
+                }}
+
+                {drafter_cpp}
+
+                int main() {{
+                    llama_vocab vocab{{0}};
+                    GlimmerSessionSuffixDrafter d;
+
+                    // 1. Tree-5 full 4-token linear draft when 6+-token identifier matches
+                    std::vector<llama_token> p4 = {{10, 11, 12, 13, 14, 15, 20, 21, 22, 23, 99,
+                                                   10, 11, 12, 13, 14, 15}};
+                    d.begin_request(&vocab, p4.data(), p4.size(), 32);
+                    auto td4 = d.draft_tree_width5(4, true);
+                    assert(td4.n_a == 4 && td4.n_b == 0 && td4.n_c == 0);
+                    for (int i = 0; i < 4; ++i) assert(td4.a[i] == 20 + i);
+
+                    // 2. 4-gram priority index immune to >40 noisy 3-gram collisions!
+                    std::vector<llama_token> p_crowd = {{777, 100, 101, 102, 555, 556, 557, 558, 559, 999}};
+                    for (int noise = 0; noise < 48; ++noise) {{
+                        p_crowd.push_back(800 + noise);
+                        p_crowd.push_back(100);
+                        p_crowd.push_back(101);
+                        p_crowd.push_back(102);
+                        p_crowd.push_back(900 + noise);
+                    }}
+                    p_crowd.push_back(777);
+                    p_crowd.push_back(100);
+                    p_crowd.push_back(101);
+                    p_crowd.push_back(102);
+                    d.begin_request(&vocab, p_crowd.data(), p_crowd.size(), 32);
+                    auto td_id = d.draft_tree_width5(4, true);
+                    assert(td_id.n_a >= 3);
+                    assert(td_id.a[0] == 555 && td_id.a[1] == 556 && td_id.a[2] == 557);
+
+                    // 3. 3-Branch Tree-5 (Branch A + Branch B + Branch C) across seq 0,1,2 with 1 + n_a + n_b + n_c <= 5
+                    std::vector<llama_token> p_br3 = {{
+                        40, 41, 42, 43, 601, 602, 603, 91,
+                        40, 41, 42, 43, 701, 702, 703, 92,
+                        40, 41, 42, 43, 801, 802, 803, 93,
+                        40, 41, 42, 43
+                    }};
+                    d.begin_request(&vocab, p_br3.data(), p_br3.size(), 32);
+                    auto td3 = d.draft_tree_width5(4, true);
+                    assert(td3.n_a >= 1 && td3.n_b >= 1 && td3.n_c >= 1);
+                    assert(1u + td3.n_a + td3.n_b + td3.n_c <= 5u);
+                    assert(td3.a[0] != td3.b[0] && td3.a[0] != td3.c[0] && td3.b[0] != td3.c[0]);
+                    return 0;
+                }}
+                """,
+                encoding="utf-8",
+            )
+            rc = subprocess.run([cxx, "-std=c++20", "-O2", str(src), "-o", str(exe)], capture_output=True, text=True)
+            self.assertEqual(rc.returncode, 0, rc.stderr)
+            rr = subprocess.run([str(exe)], capture_output=True, text=True)
+            self.assertEqual(rr.returncode, 0, rr.stderr)
 
 
 if __name__ == "__main__":

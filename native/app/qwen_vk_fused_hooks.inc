@@ -274,6 +274,10 @@ struct QwenGdnFusedPipelines {
     vk_pipeline glim_gemm_iq2_s;
     vk_pipeline glim_gemm_iq3_xxs;
     vk_pipeline glim_gemm_iq4_xs;
+    vk_pipeline glim_gemm_m_iq2_xs;
+    vk_pipeline glim_gemm_m_iq2_s;
+    vk_pipeline glim_gemm_m_iq3_xxs;
+    vk_pipeline glim_gemm_m_iq4_xs;
     vk_pipeline glim_pnp;
     vk_pipeline glim_qknr;
 #endif
@@ -288,6 +292,178 @@ static std::atomic<uint64_t> g_qwen_gpu_cache_rank_dispatches{0};
 static std::atomic<uint64_t> g_qwen_glim_fused_counts[3]{}; // [0]=qkvg, [1]=fgu, [2]=mmv_4wave64
 static std::atomic<uint64_t> g_qwen_glim_stage_a_counts[4]{}; // [0]=pnp, [1]=qknr, [2]=wog, [3]=coalesced_fence_waits
 static std::atomic<uint64_t> g_qwen_glim_stage_b_counts[5]{}; // [0]=soa4_tensors, [1]=soa4_bytes, [2]=soa4_us, [3]=gemm_pkf16, [4]=fgu_gemm_pkf16
+static std::atomic<uint64_t> g_qwen_glim_plan1234_counts[4]{}; // [0]=fa_subchunks, [1]=gemm_med_64x32, [2]=lut_decode_dispatches, [3]=lut_ready
+#if defined(GLIMMER15_NATIVE_TITLE)
+static vk_buffer g_qwen_glim_iq_lut_buf;
+
+static constexpr uint32_t kPs5Iq2xsPacked32[256] = {
+    0x00020000u, 0x00080005u, 0x0011000au, 0x00160014u, 0x00200019u, 0x00250022u, 0x00410028u, 0x00460044u,
+    0x00500049u, 0x00550052u, 0x00610058u, 0x00800064u, 0x00850082u, 0x00910088u, 0x00990094u, 0x010100a0u,
+    0x01060104u, 0x01100109u, 0x01150112u, 0x011a0118u, 0x01240121u, 0x01420140u, 0x01480145u, 0x01540151u,
+    0x01680160u, 0x01840181u, 0x02000190u, 0x02050202u, 0x02110208u, 0x02200214u, 0x02440241u, 0x02550250u,
+    0x028a0280u, 0x04040401u, 0x04090406u, 0x04120410u, 0x04180415u, 0x04240421u, 0x04420440u, 0x04480445u,
+    0x04540451u, 0x04600456u, 0x04840481u, 0x05000490u, 0x05050502u, 0x05110508u, 0x05200514u, 0x05440541u,
+    0x05610550u, 0x06010580u, 0x06100604u, 0x06400626u, 0x06840642u, 0x08020800u, 0x08080805u, 0x0811080au,
+    0x08200814u, 0x08410825u, 0x08500844u, 0x08800858u, 0x08aa08a0u, 0x09040901u, 0x09400910u, 0x09890981u,
+    0x0a200a00u, 0x0a960a28u, 0x10010aa0u, 0x10061004u, 0x10101009u, 0x10151012u, 0x10211018u, 0x10401024u,
+    0x10451042u, 0x10511048u, 0x10601054u, 0x1081106au, 0x10901084u, 0x11021100u, 0x11081105u, 0x11141111u,
+    0x11411120u, 0x11501144u, 0x11941180u, 0x12011196u, 0x12061204u, 0x12401210u, 0x14001260u, 0x14051402u,
+    0x14111408u, 0x14201414u, 0x14441441u, 0x14501449u, 0x14801464u, 0x15041501u, 0x15401510u, 0x16141600u,
+    0x18011649u, 0x18101804u, 0x18401812u, 0x18861854u, 0x19051900u, 0x1a511966u, 0x20001aa9u, 0x20052002u,
+    0x200a2008u, 0x20142011u, 0x20412020u, 0x20502044u, 0x20a02080u, 0x21042101u, 0x21402110u, 0x21652148u,
+    0x22222200u, 0x22a82280u, 0x24042401u, 0x24292410u, 0x25002440u, 0x25522541u, 0x26012599u, 0x26a6261au,
+    0x28082800u, 0x2820280au, 0x28882855u, 0x296828a2u, 0x2a082990u, 0x2a822a20u, 0x2a8a2a88u, 0x40044001u,
+    0x40094006u, 0x40124010u, 0x40184015u, 0x40244021u, 0x40424040u, 0x40484045u, 0x4051404au, 0x40604054u,
+    0x40814065u, 0x40904084u, 0x41024100u, 0x41084105u, 0x41144111u, 0x41414120u, 0x41504144u, 0x41854180u,
+    0x420141a2u, 0x42104204u, 0x42294212u, 0x44004240u, 0x44054402u, 0x44114408u, 0x44194414u, 0x44414420u,
+    0x44504444u, 0x44944480u, 0x45044501u, 0x45244510u, 0x459a4540u, 0x460a4600u, 0x46504644u, 0x48044801u,
+    0x48404810u, 0x48544845u, 0x49004862u, 0x49444911u, 0x49694950u, 0x50004a04u, 0x50055002u, 0x50115008u,
+    0x50205014u, 0x50415028u, 0x50505044u, 0x51015080u, 0x51105104u, 0x51405115u, 0x52005142u, 0x52aa5244u,
+    0x54045401u, 0x54215410u, 0x54605440u, 0x54a15481u, 0x55085500u, 0x55885580u, 0x56685621u, 0x580056a1u,
+    0x58415814u, 0x58995850u, 0x5940591au, 0x5a855942u, 0x60046001u, 0x60406010u, 0x60626054u, 0x60a96086u,
+    0x62246100u, 0x6292624au, 0x64166400u, 0x65406510u, 0x65a46545u, 0x686a6801u, 0x6a066925u, 0x6a626a54u,
+    0x80028000u, 0x80088005u, 0x80148011u, 0x802a8020u, 0x80448041u, 0x80808050u, 0x80a88082u, 0x810180aau,
+    0x81068104u, 0x81408110u, 0x81598151u, 0x82208200u, 0x82828280u, 0x82a882a0u, 0x84048401u, 0x84128410u,
+    0x84408415u, 0x84898460u, 0x85448500u, 0x861885a5u, 0x8800866au, 0x88258808u, 0x8880885au, 0x88a88882u,
+    0x8a228906u, 0x8a888a80u, 0x8aa88a96u, 0x90049001u, 0x90409010u, 0x90849056u, 0x91229100u, 0x92569164u,
+    0x94009289u, 0x94449405u, 0x94589450u, 0x95909529u, 0x96419592u, 0x98a69851u, 0x9a159949u, 0xa0009a60u,
+    0xa008a002u, 0xa020a00au, 0xa0a0a02au, 0xa159a151u, 0xa200a1a6u, 0xa208a202u, 0xa280a22au, 0xa440a2a0u,
+    0xa665a495u, 0xa80aa698u, 0xa822a820u, 0xa8a0a828u, 0xa904a8a8u, 0xa986a984u, 0xaa2aaa28u, 0xaaaaaa91u
+};
+
+static constexpr uint32_t kPs5Iq2sPacked32[512] = {
+    0x00020000u, 0x00080005u, 0x0011000au, 0x00160014u, 0x00200019u, 0x00250022u, 0x00410028u, 0x00460044u,
+    0x00500049u, 0x00550052u, 0x00610058u, 0x00660064u, 0x00800069u, 0x00850082u, 0x00910088u, 0x00a00094u,
+    0x00aa00a5u, 0x01040101u, 0x01090106u, 0x01120110u, 0x01180115u, 0x01240121u, 0x01420140u, 0x01480145u,
+    0x01540151u, 0x01590156u, 0x01650160u, 0x01810168u, 0x01900184u, 0x01950192u, 0x01a401a1u, 0x02020200u,
+    0x02080205u, 0x02140211u, 0x022a0220u, 0x02440241u, 0x02490246u, 0x02550250u, 0x02850280u, 0x0294028au,
+    0x040102a2u, 0x04060404u, 0x04100409u, 0x04150412u, 0x04210418u, 0x04260424u, 0x04400429u, 0x04450442u,
+    0x044a0448u, 0x04540451u, 0x04590456u, 0x04620460u, 0x04810465u, 0x04860484u, 0x04900489u, 0x04980495u,
+    0x04a404a1u, 0x05020500u, 0x05080505u, 0x0511050au, 0x05160514u, 0x05200519u, 0x05280525u, 0x05440541u,
+    0x05490546u, 0x05520550u, 0x05580555u, 0x05640561u, 0x05820580u, 0x05880585u, 0x05940591u, 0x060105a0u,
+    0x06060604u, 0x06100609u, 0x06400615u, 0x06480645u, 0x06540651u, 0x06810660u, 0x06900684u, 0x08020800u,
+    0x08080805u, 0x08140811u, 0x08190816u, 0x08250820u, 0x0841082au, 0x08460844u, 0x08500849u, 0x08550852u,
+    0x08610858u, 0x08800864u, 0x08940885u, 0x090108aau, 0x09100904u, 0x09150912u, 0x09210918u, 0x09450940u,
+    0x09510948u, 0x09600954u, 0x09900981u, 0x0a110a00u, 0x0a220a14u, 0x0a2a0a28u, 0x0a990a50u, 0x10041001u,
+    0x10091006u, 0x10121010u, 0x10181015u, 0x10241021u, 0x10401026u, 0x10451042u, 0x10511048u, 0x10561054u,
+    0x10601059u, 0x10651062u, 0x10811068u, 0x10861084u, 0x10951090u, 0x10a11098u, 0x110010a4u, 0x11051102u,
+    0x110a1108u, 0x11141111u, 0x11191116u, 0x11221120u, 0x11281125u, 0x11441141u, 0x11491146u, 0x11521150u,
+    0x11581155u, 0x11641161u, 0x11821180u, 0x11881185u, 0x11941191u, 0x12041201u, 0x12101209u, 0x12211215u,
+    0x12401224u, 0x12511245u, 0x12811254u, 0x12901284u, 0x14021400u, 0x14081405u, 0x14141411u, 0x14191416u,
+    0x14251420u, 0x14411428u, 0x14461444u, 0x14501449u, 0x14551452u, 0x14611458u, 0x14801464u, 0x14851482u,
+    0x14911488u, 0x14a01494u, 0x15041501u, 0x15091506u, 0x15121510u, 0x15181515u, 0x15241521u, 0x15421540u,
+    0x15481545u, 0x15541551u, 0x15811560u, 0x15901584u, 0x16051600u, 0x16111608u, 0x16201614u, 0x16441641u,
+    0x16801650u, 0x180116aau, 0x18061804u, 0x18101809u, 0x18181815u, 0x18401821u, 0x18451842u, 0x18511848u,
+    0x18601854u, 0x18841881u, 0x19021900u, 0x19081905u, 0x19141911u, 0x19411920u, 0x19501944u, 0x19a21969u,
+    0x1a101a04u, 0x1a561a40u, 0x20022000u, 0x20082005u, 0x20142011u, 0x20192016u, 0x20252020u, 0x2041202au,
+    0x20502044u, 0x20552052u, 0x20802064u, 0x2094208au, 0x210120aau, 0x21102104u, 0x21152112u, 0x21402121u,
+    0x21452142u, 0x21542151u, 0x21812160u, 0x21902184u, 0x220a2200u, 0x22282222u, 0x2244222au, 0x22882250u,
+    0x22a8228au, 0x24042401u, 0x24092406u, 0x24152410u, 0x24212418u, 0x24402424u, 0x24452442u, 0x24512448u,
+    0x24602454u, 0x24842481u, 0x25002490u, 0x25082505u, 0x25142511u, 0x25412520u, 0x25502544u, 0x25802566u,
+    0x26042601u, 0x26402610u, 0x28002659u, 0x28112805u, 0x28412814u, 0x28502844u, 0x28aa288au, 0x29042901u,
+    0x29952910u, 0x2a222a0au, 0x2a882a64u, 0x40012a8au, 0x40064004u, 0x40104009u, 0x40154012u, 0x401a4018u,
+    0x40244021u, 0x40404026u, 0x40454042u, 0x404a4048u, 0x40544051u, 0x40594056u, 0x40624060u, 0x40814065u,
+    0x40904084u, 0x40984095u, 0x40a440a1u, 0x41024100u, 0x41084105u, 0x41144111u, 0x41194116u, 0x41224120u,
+    0x41414125u, 0x41464144u, 0x41504149u, 0x41554152u, 0x41614158u, 0x41804164u, 0x41854182u, 0x41914188u,
+    0x41a04194u, 0x42044201u, 0x42124210u, 0x42184215u, 0x42404224u, 0x42484245u, 0x42544251u, 0x42814260u,
+    0x44004284u, 0x44054402u, 0x440a4408u, 0x44144411u, 0x44194416u, 0x44224420u, 0x44284425u, 0x44444441u,
+    0x44494446u, 0x44524450u, 0x44584455u, 0x44644461u, 0x44824480u, 0x44884485u, 0x44944491u, 0x450144a0u,
+    0x45064504u, 0x45104509u, 0x45154512u, 0x45214518u, 0x45404524u, 0x45454542u, 0x45514548u, 0x45604554u,
+    0x4581456au, 0x45904584u, 0x46024600u, 0x46084605u, 0x46144611u, 0x46414620u, 0x46504644u, 0x46a54680u,
+    0x48044801u, 0x48104809u, 0x48154812u, 0x48214818u, 0x48404824u, 0x48454842u, 0x48514848u, 0x48604854u,
+    0x48904884u, 0x49024900u, 0x49084905u, 0x49144911u, 0x49414920u, 0x49504944u, 0x49964980u, 0x4a044a01u,
+    0x4a404a10u, 0x50025000u, 0x50085005u, 0x50145011u, 0x50195016u, 0x50225020u, 0x50285025u, 0x50445041u,
+    0x50495046u, 0x50525050u, 0x50585055u, 0x50645061u, 0x50825080u, 0x50885085u, 0x50945091u, 0x51045101u,
+    0x51095106u, 0x51125110u, 0x51185115u, 0x51245121u, 0x51425140u, 0x51485145u, 0x51545151u, 0x51815160u,
+    0x51905184u, 0x52055200u, 0x52115208u, 0x52205214u, 0x52445241u, 0x52695250u, 0x54015280u, 0x54065404u,
+    0x54105409u, 0x54155412u, 0x54215418u, 0x54405424u, 0x54455442u, 0x54515448u, 0x54605454u, 0x54845481u,
+    0x55005490u, 0x55055502u, 0x55115508u, 0x55205514u, 0x55445541u, 0x55805550u, 0x56045601u, 0x56265610u,
+    0x58005640u, 0x58055802u, 0x58115808u, 0x58205814u, 0x58445841u, 0x585a5850u, 0x59015880u, 0x59105904u,
+    0x5a005940u, 0x5a855a19u, 0x60015aa8u, 0x60066004u, 0x60126010u, 0x60186015u, 0x60246021u, 0x60456040u,
+    0x60516048u, 0x60606054u, 0x60906084u, 0x61026100u, 0x61086105u, 0x61146111u, 0x61416120u, 0x61506144u,
+    0x61996180u, 0x62106204u, 0x62566240u, 0x640062a1u, 0x64086405u, 0x64146411u, 0x64416420u, 0x64506444u,
+    0x65016480u, 0x65106504u, 0x654a6540u, 0x65926568u, 0x66946600u, 0x68046801u, 0x68656810u, 0x69006898u,
+    0x6a42692au, 0x80006aa1u, 0x80058002u, 0x80118008u, 0x80198014u, 0x80258020u, 0x80448041u, 0x80528050u,
+    0x80588055u, 0x80808061u, 0x80918085u, 0x81018094u, 0x81098104u, 0x81128110u, 0x81188115u, 0x81248121u,
+    0x81428140u, 0x81488145u, 0x81548151u, 0x81848181u, 0x81a98190u, 0x82058200u, 0x8211820au, 0x82418214u,
+    0x82508244u, 0x84048401u, 0x84098406u, 0x84128410u, 0x84188415u, 0x84408421u, 0x84458442u, 0x84518448u,
+    0x84608454u, 0x84848481u, 0x85008490u, 0x85058502u, 0x85118508u, 0x85208514u, 0x85448541u, 0x85808550u,
+    0x8601858au, 0x86108604u, 0x86408629u, 0x88058800u, 0x88148811u, 0x88448841u, 0x88a28850u, 0x89048901u,
+    0x89658940u, 0x8a588a22u, 0x8a828a5au, 0x90018aa2u, 0x90099004u, 0x90129010u, 0x90189015u, 0x90409024u,
+    0x90459042u, 0x90519048u, 0x90609054u, 0x90849081u, 0x91009090u, 0x91119105u, 0x91419114u, 0x91509144u,
+    0x9201915au, 0x92109204u, 0x92a69240u, 0x94029400u, 0x94089405u, 0x94149411u, 0x94419420u, 0x94509444u,
+    0x94969480u, 0x95049501u, 0x95409510u, 0x95a19598u, 0x96469600u, 0x98019664u, 0x98109804u, 0x98409826u,
+    0x990098a9u, 0x99529949u, 0xa0009a90u, 0xa00aa005u, 0xa022a014u, 0xa041a02au, 0xa050a044u, 0xa0aaa0a2u,
+    0xa165a140u, 0xa20aa202u, 0xa228a222u, 0xa282a22au, 0xa28aa288u, 0xa401a2a8u, 0xa410a404u, 0xa489a440u,
+    0xa500a4a4u, 0xa651a519u, 0xa828a80au, 0xa954a8a2u, 0xaa08a986u, 0xaa20aa0au, 0xaa28aa22u, 0xaaaaaa88u
+};
+
+static constexpr uint32_t kPs5Iq3xxsGrid[256] = {
+    0x04040404u, 0x04040414u, 0x04040424u, 0x04040c0cu, 0x04040c1cu, 0x04040c3eu, 0x04041404u, 0x04041414u,
+    0x04041c0cu, 0x04042414u, 0x04043e1cu, 0x04043e2cu, 0x040c040cu, 0x040c041cu, 0x040c0c04u, 0x040c0c14u,
+    0x040c140cu, 0x040c142cu, 0x040c1c04u, 0x040c1c14u, 0x040c240cu, 0x040c2c24u, 0x040c3e04u, 0x04140404u,
+    0x04140414u, 0x04140424u, 0x04140c0cu, 0x04141404u, 0x04141414u, 0x04141c0cu, 0x04141c1cu, 0x04141c3eu,
+    0x04142c0cu, 0x04142c3eu, 0x04143e2cu, 0x041c040cu, 0x041c043eu, 0x041c0c04u, 0x041c0c14u, 0x041c142cu,
+    0x041c3e04u, 0x04240c1cu, 0x04241c3eu, 0x04242424u, 0x04242c3eu, 0x04243e1cu, 0x04243e2cu, 0x042c040cu,
+    0x042c043eu, 0x042c1c14u, 0x042c2c14u, 0x04341c2cu, 0x04343424u, 0x043e0c04u, 0x043e0c24u, 0x043e0c34u,
+    0x043e241cu, 0x043e340cu, 0x0c04040cu, 0x0c04041cu, 0x0c040c04u, 0x0c040c14u, 0x0c04140cu, 0x0c04141cu,
+    0x0c041c04u, 0x0c041c14u, 0x0c041c24u, 0x0c04243eu, 0x0c042c04u, 0x0c0c0404u, 0x0c0c0414u, 0x0c0c0c0cu,
+    0x0c0c1404u, 0x0c0c1414u, 0x0c14040cu, 0x0c14041cu, 0x0c140c04u, 0x0c140c14u, 0x0c14140cu, 0x0c141c04u,
+    0x0c143e14u, 0x0c1c0404u, 0x0c1c0414u, 0x0c1c1404u, 0x0c1c1c0cu, 0x0c1c2434u, 0x0c1c3434u, 0x0c24040cu,
+    0x0c24042cu, 0x0c242c04u, 0x0c2c1404u, 0x0c2c1424u, 0x0c2c2434u, 0x0c2c3e0cu, 0x0c34042cu, 0x0c3e1414u,
+    0x0c3e2404u, 0x14040404u, 0x14040414u, 0x14040c0cu, 0x14040c1cu, 0x14041404u, 0x14041414u, 0x14041434u,
+    0x14041c0cu, 0x14042414u, 0x140c040cu, 0x140c041cu, 0x140c042cu, 0x140c0c04u, 0x140c0c14u, 0x140c140cu,
+    0x140c1c04u, 0x140c341cu, 0x140c343eu, 0x140c3e04u, 0x14140404u, 0x14140414u, 0x14140c0cu, 0x14140c3eu,
+    0x14141404u, 0x14141414u, 0x14141c3eu, 0x14142404u, 0x14142c2cu, 0x141c040cu, 0x141c0c04u, 0x141c0c24u,
+    0x141c3e04u, 0x141c3e24u, 0x14241c2cu, 0x14242c1cu, 0x142c041cu, 0x142c143eu, 0x142c240cu, 0x142c3e24u,
+    0x143e040cu, 0x143e041cu, 0x143e0c34u, 0x143e242cu, 0x1c04040cu, 0x1c040c04u, 0x1c040c14u, 0x1c04140cu,
+    0x1c04141cu, 0x1c042c04u, 0x1c04342cu, 0x1c043e14u, 0x1c0c0404u, 0x1c0c0414u, 0x1c0c1404u, 0x1c0c1c0cu,
+    0x1c0c2424u, 0x1c0c2434u, 0x1c14040cu, 0x1c14041cu, 0x1c140c04u, 0x1c14142cu, 0x1c142c14u, 0x1c143e14u,
+    0x1c1c0c0cu, 0x1c1c1c1cu, 0x1c241c04u, 0x1c24243eu, 0x1c243e14u, 0x1c2c0404u, 0x1c2c0434u, 0x1c2c1414u,
+    0x1c2c2c2cu, 0x1c340c24u, 0x1c341c34u, 0x1c34341cu, 0x1c3e1c1cu, 0x1c3e3404u, 0x24040424u, 0x24040c3eu,
+    0x24041c2cu, 0x24041c3eu, 0x24042c1cu, 0x24042c3eu, 0x240c3e24u, 0x24141404u, 0x24141c3eu, 0x24142404u,
+    0x24143404u, 0x24143434u, 0x241c043eu, 0x241c242cu, 0x24240424u, 0x24242c0cu, 0x24243424u, 0x242c142cu,
+    0x242c241cu, 0x242c3e04u, 0x243e042cu, 0x243e0c04u, 0x243e0c14u, 0x243e1c04u, 0x2c040c14u, 0x2c04240cu,
+    0x2c043e04u, 0x2c0c0404u, 0x2c0c0434u, 0x2c0c1434u, 0x2c0c2c2cu, 0x2c140c24u, 0x2c141c14u, 0x2c143e14u,
+    0x2c1c0414u, 0x2c1c2c1cu, 0x2c240c04u, 0x2c24141cu, 0x2c24143eu, 0x2c243e14u, 0x2c2c0414u, 0x2c2c1c0cu,
+    0x2c342c04u, 0x2c3e1424u, 0x2c3e2414u, 0x34041424u, 0x34042424u, 0x34042434u, 0x34043424u, 0x340c140cu,
+    0x340c340cu, 0x34140c3eu, 0x34143424u, 0x341c1c04u, 0x341c1c34u, 0x34242424u, 0x342c042cu, 0x342c2c14u,
+    0x34341c1cu, 0x343e041cu, 0x343e140cu, 0x3e04041cu, 0x3e04042cu, 0x3e04043eu, 0x3e040c04u, 0x3e041c14u,
+    0x3e042c14u, 0x3e0c1434u, 0x3e0c2404u, 0x3e140c14u, 0x3e14242cu, 0x3e142c14u, 0x3e1c0404u, 0x3e1c0c2cu,
+    0x3e1c1c1cu, 0x3e1c3404u, 0x3e24140cu, 0x3e24240cu, 0x3e2c0404u, 0x3e2c0414u, 0x3e2c1424u, 0x3e341c04u
+};
+
+static inline uint64_t qwen_decode_iq2_code16_u64(uint32_t code16) noexcept {
+    uint64_t out = 0ull;
+    for (uint32_t b = 0u; b < 8u; ++b) {
+        const uint32_t t = (code16 >> (2u * b)) & 3u;
+        out |= uint64_t(8u + 17u * t + (t >> 1u)) << (8u * b);
+    }
+    return out;
+}
+
+static void qwen_fill_glim_iq_lut_16k(void * dst16k) noexcept {
+    std::memset(dst16k, 0, 16384u);
+    auto * u64 = static_cast<uint64_t *>(dst16k);
+    for (uint32_t i = 0u; i < 256u; ++i) {
+        const uint32_t p = kPs5Iq2xsPacked32[i];
+        u64[2u * i + 0u] = qwen_decode_iq2_code16_u64(p & 0xFFFFu);
+        u64[2u * i + 1u] = qwen_decode_iq2_code16_u64(p >> 16u);
+    }
+    for (uint32_t i = 0u; i < 512u; ++i) {
+        const uint32_t p = kPs5Iq2sPacked32[i];
+        u64[512u + 2u * i + 0u] = qwen_decode_iq2_code16_u64(p & 0xFFFFu);
+        u64[512u + 2u * i + 1u] = qwen_decode_iq2_code16_u64(p >> 16u);
+    }
+    std::memcpy(static_cast<uint8_t *>(dst16k) + 12288u, kPs5Iq3xxsGrid, 1024u);
+}
+
+static inline vk_subbuffer qwen_glim_lut_subbuffer(ggml_type type) noexcept {
+    if (type == GGML_TYPE_IQ2_XS)  return { g_qwen_glim_iq_lut_buf, 0u,     4096u };
+    if (type == GGML_TYPE_IQ2_S)   return { g_qwen_glim_iq_lut_buf, 4096u,  8192u };
+    return                                { g_qwen_glim_iq_lut_buf, 12288u, 1024u };
+}
+#endif
 static thread_local uint32_t g_qwen_glim_decode_op_idx = 0u;
 static thread_local bool     g_qwen_glim_is_decode_pass = false;
 
@@ -673,24 +849,38 @@ static void qwen_ensure_gdn_pipelines(ggml_backend_vk_context * ctx) {
             dev, "qwen_ps5_mtp_shortlist_q8_0", qwen_ps5_mtp_shortlist_q8_0_spv, qwen_ps5_mtp_shortlist_q8_0_spv_bytes,
             4, sizeof(QwenMtpShortlistPushConstants), {256u, 1u, 1u}, true, sg);
 #if defined(GLIMMER15_NATIVE_TITLE)
+        if (!g_qwen_glim_iq_lut_buf || g_qwen_glim_iq_lut_buf->size < 16384u) {
+            if (g_qwen_glim_iq_lut_buf) {
+                ggml_vk_destroy_buffer(g_qwen_glim_iq_lut_buf);
+            }
+            g_qwen_glim_iq_lut_buf = ggml_vk_create_buffer_check(
+                dev,
+                16384u,
+                vk::MemoryPropertyFlagBits::eDeviceLocal | vk::MemoryPropertyFlagBits::eHostVisible | vk::MemoryPropertyFlagBits::eHostCoherent,
+                vk::MemoryPropertyFlagBits::eHostVisible | vk::MemoryPropertyFlagBits::eHostCoherent);
+            GGML_ASSERT(g_qwen_glim_iq_lut_buf && g_qwen_glim_iq_lut_buf->ptr != nullptr);
+            qwen_fill_glim_iq_lut_16k(g_qwen_glim_iq_lut_buf->ptr);
+            _mm_sfence();
+            g_qwen_glim_plan1234_counts[3].store(1u, std::memory_order_relaxed);
+        }
         g_qwen_gdn_pipes.glim_fgu_iq2_xs_c1 = qwen_create_raw_spv_pipeline(
             dev, "qwen_ps5_glim_ffn_gu_iq2_xs_c1", qwen_ps5_glim_ffn_gu_iq2_xs_c1_spv, qwen_ps5_glim_ffn_gu_iq2_xs_c1_spv_bytes,
-            4, sizeof(QwenGlimMatVecPushConstants), {16u, 1u, 1u}, true, sg);
+            5, sizeof(QwenGlimMatVecPushConstants), {16u, 1u, 1u}, true, sg);
         g_qwen_gdn_pipes.glim_fgu_iq2_xs_c5 = qwen_create_raw_spv_pipeline(
             dev, "qwen_ps5_glim_ffn_gu_iq2_xs_c5", qwen_ps5_glim_ffn_gu_iq2_xs_c5_spv, qwen_ps5_glim_ffn_gu_iq2_xs_c5_spv_bytes,
-            4, sizeof(QwenGlimMatVecPushConstants), {16u, 1u, 1u}, true, sg);
+            5, sizeof(QwenGlimMatVecPushConstants), {16u, 1u, 1u}, true, sg);
         g_qwen_gdn_pipes.glim_fgu_iq2_s_c1 = qwen_create_raw_spv_pipeline(
             dev, "qwen_ps5_glim_ffn_gu_iq2_s_c1", qwen_ps5_glim_ffn_gu_iq2_s_c1_spv, qwen_ps5_glim_ffn_gu_iq2_s_c1_spv_bytes,
-            4, sizeof(QwenGlimMatVecPushConstants), {16u, 1u, 1u}, true, sg);
+            5, sizeof(QwenGlimMatVecPushConstants), {16u, 1u, 1u}, true, sg);
         g_qwen_gdn_pipes.glim_fgu_iq2_s_c5 = qwen_create_raw_spv_pipeline(
             dev, "qwen_ps5_glim_ffn_gu_iq2_s_c5", qwen_ps5_glim_ffn_gu_iq2_s_c5_spv, qwen_ps5_glim_ffn_gu_iq2_s_c5_spv_bytes,
-            4, sizeof(QwenGlimMatVecPushConstants), {16u, 1u, 1u}, true, sg);
+            5, sizeof(QwenGlimMatVecPushConstants), {16u, 1u, 1u}, true, sg);
         g_qwen_gdn_pipes.glim_qkvg_iq3_xxs_c1 = qwen_create_raw_spv_pipeline(
             dev, "qwen_ps5_glim_qkvg_iq3_xxs_c1", qwen_ps5_glim_qkvg_iq3_xxs_c1_spv, qwen_ps5_glim_qkvg_iq3_xxs_c1_spv_bytes,
-            6, sizeof(QwenGlimQkvgPushConstants), {16u, 1u, 1u}, true, sg);
+            7, sizeof(QwenGlimQkvgPushConstants), {16u, 1u, 1u}, true, sg);
         g_qwen_gdn_pipes.glim_qkvg_iq3_xxs_c5 = qwen_create_raw_spv_pipeline(
             dev, "qwen_ps5_glim_qkvg_iq3_xxs_c5", qwen_ps5_glim_qkvg_iq3_xxs_c5_spv, qwen_ps5_glim_qkvg_iq3_xxs_c5_spv_bytes,
-            6, sizeof(QwenGlimQkvgPushConstants), {16u, 1u, 1u}, true, sg);
+            7, sizeof(QwenGlimQkvgPushConstants), {16u, 1u, 1u}, true, sg);
         g_qwen_gdn_pipes.glim_qkvg_iq4_xs_c1 = qwen_create_raw_spv_pipeline(
             dev, "qwen_ps5_glim_qkvg_iq4_xs_c1", qwen_ps5_glim_qkvg_iq4_xs_c1_spv, qwen_ps5_glim_qkvg_iq4_xs_c1_spv_bytes,
             6, sizeof(QwenGlimQkvgPushConstants), {16u, 1u, 1u}, true, sg);
@@ -699,16 +889,16 @@ static void qwen_ensure_gdn_pipelines(ggml_backend_vk_context * ctx) {
             6, sizeof(QwenGlimQkvgPushConstants), {16u, 1u, 1u}, true, sg);
         g_qwen_gdn_pipes.glim_mmv_iq2_xs_c1 = qwen_create_raw_spv_pipeline(
             dev, "qwen_ps5_glim_mmv_iq2_xs_c1", qwen_ps5_glim_mmv_iq2_xs_c1_spv, qwen_ps5_glim_mmv_iq2_xs_c1_spv_bytes,
-            3, sizeof(QwenGlimMatVecPushConstants), {16u, 1u, 1u}, true, sg);
+            4, sizeof(QwenGlimMatVecPushConstants), {16u, 1u, 1u}, true, sg);
         g_qwen_gdn_pipes.glim_mmv_iq2_xs_c5 = qwen_create_raw_spv_pipeline(
             dev, "qwen_ps5_glim_mmv_iq2_xs_c5", qwen_ps5_glim_mmv_iq2_xs_c5_spv, qwen_ps5_glim_mmv_iq2_xs_c5_spv_bytes,
-            3, sizeof(QwenGlimMatVecPushConstants), {16u, 1u, 1u}, true, sg);
+            4, sizeof(QwenGlimMatVecPushConstants), {16u, 1u, 1u}, true, sg);
         g_qwen_gdn_pipes.glim_mmv_iq3_xxs_c1 = qwen_create_raw_spv_pipeline(
             dev, "qwen_ps5_glim_mmv_iq3_xxs_c1", qwen_ps5_glim_mmv_iq3_xxs_c1_spv, qwen_ps5_glim_mmv_iq3_xxs_c1_spv_bytes,
-            3, sizeof(QwenGlimMatVecPushConstants), {16u, 1u, 1u}, true, sg);
+            4, sizeof(QwenGlimMatVecPushConstants), {16u, 1u, 1u}, true, sg);
         g_qwen_gdn_pipes.glim_mmv_iq3_xxs_c5 = qwen_create_raw_spv_pipeline(
             dev, "qwen_ps5_glim_mmv_iq3_xxs_c5", qwen_ps5_glim_mmv_iq3_xxs_c5_spv, qwen_ps5_glim_mmv_iq3_xxs_c5_spv_bytes,
-            3, sizeof(QwenGlimMatVecPushConstants), {16u, 1u, 1u}, true, sg);
+            4, sizeof(QwenGlimMatVecPushConstants), {16u, 1u, 1u}, true, sg);
         g_qwen_gdn_pipes.glim_mmv_iq4_xs_c1 = qwen_create_raw_spv_pipeline(
             dev, "qwen_ps5_glim_mmv_iq4_xs_c1", qwen_ps5_glim_mmv_iq4_xs_c1_spv, qwen_ps5_glim_mmv_iq4_xs_c1_spv_bytes,
             3, sizeof(QwenGlimMatVecPushConstants), {16u, 1u, 1u}, true, sg);
@@ -717,16 +907,16 @@ static void qwen_ensure_gdn_pipelines(ggml_backend_vk_context * ctx) {
             3, sizeof(QwenGlimMatVecPushConstants), {16u, 1u, 1u}, true, sg);
         g_qwen_gdn_pipes.glim_wog_iq2_xs_c1 = qwen_create_raw_spv_pipeline(
             dev, "qwen_ps5_glim_wog_iq2_xs_c1", qwen_ps5_glim_wog_iq2_xs_c1_spv, qwen_ps5_glim_wog_iq2_xs_c1_spv_bytes,
-            4, sizeof(QwenGlimWogPushConstants), {16u, 1u, 1u}, true, sg);
+            5, sizeof(QwenGlimWogPushConstants), {16u, 1u, 1u}, true, sg);
         g_qwen_gdn_pipes.glim_wog_iq2_xs_c5 = qwen_create_raw_spv_pipeline(
             dev, "qwen_ps5_glim_wog_iq2_xs_c5", qwen_ps5_glim_wog_iq2_xs_c5_spv, qwen_ps5_glim_wog_iq2_xs_c5_spv_bytes,
-            4, sizeof(QwenGlimWogPushConstants), {16u, 1u, 1u}, true, sg);
+            5, sizeof(QwenGlimWogPushConstants), {16u, 1u, 1u}, true, sg);
         g_qwen_gdn_pipes.glim_wog_iq3_xxs_c1 = qwen_create_raw_spv_pipeline(
             dev, "qwen_ps5_glim_wog_iq3_xxs_c1", qwen_ps5_glim_wog_iq3_xxs_c1_spv, qwen_ps5_glim_wog_iq3_xxs_c1_spv_bytes,
-            4, sizeof(QwenGlimWogPushConstants), {16u, 1u, 1u}, true, sg);
+            5, sizeof(QwenGlimWogPushConstants), {16u, 1u, 1u}, true, sg);
         g_qwen_gdn_pipes.glim_wog_iq3_xxs_c5 = qwen_create_raw_spv_pipeline(
             dev, "qwen_ps5_glim_wog_iq3_xxs_c5", qwen_ps5_glim_wog_iq3_xxs_c5_spv, qwen_ps5_glim_wog_iq3_xxs_c5_spv_bytes,
-            4, sizeof(QwenGlimWogPushConstants), {16u, 1u, 1u}, true, sg);
+            5, sizeof(QwenGlimWogPushConstants), {16u, 1u, 1u}, true, sg);
         g_qwen_gdn_pipes.glim_wog_iq4_xs_c1 = qwen_create_raw_spv_pipeline(
             dev, "qwen_ps5_glim_wog_iq4_xs_c1", qwen_ps5_glim_wog_iq4_xs_c1_spv, qwen_ps5_glim_wog_iq4_xs_c1_spv_bytes,
             4, sizeof(QwenGlimWogPushConstants), {16u, 1u, 1u}, true, sg);
@@ -735,16 +925,28 @@ static void qwen_ensure_gdn_pipelines(ggml_backend_vk_context * ctx) {
             4, sizeof(QwenGlimWogPushConstants), {16u, 1u, 1u}, true, sg);
         g_qwen_gdn_pipes.glim_gemm_iq2_xs = qwen_create_raw_spv_pipeline(
             dev, "qwen_ps5_glim_gemm_iq2_xs", qwen_ps5_glim_gemm_iq2_xs_spv, qwen_ps5_glim_gemm_iq2_xs_spv_bytes,
-            3, sizeof(QwenGlimMatVecPushConstants), {128u, 128u, 1u}, true, sg);
+            4, sizeof(QwenGlimMatVecPushConstants), {128u, 128u, 1u}, true, sg);
         g_qwen_gdn_pipes.glim_gemm_iq2_s = qwen_create_raw_spv_pipeline(
             dev, "qwen_ps5_glim_gemm_iq2_s", qwen_ps5_glim_gemm_iq2_s_spv, qwen_ps5_glim_gemm_iq2_s_spv_bytes,
-            3, sizeof(QwenGlimMatVecPushConstants), {128u, 128u, 1u}, true, sg);
+            4, sizeof(QwenGlimMatVecPushConstants), {128u, 128u, 1u}, true, sg);
         g_qwen_gdn_pipes.glim_gemm_iq3_xxs = qwen_create_raw_spv_pipeline(
             dev, "qwen_ps5_glim_gemm_iq3_xxs", qwen_ps5_glim_gemm_iq3_xxs_spv, qwen_ps5_glim_gemm_iq3_xxs_spv_bytes,
-            3, sizeof(QwenGlimMatVecPushConstants), {128u, 128u, 1u}, true, sg);
+            4, sizeof(QwenGlimMatVecPushConstants), {128u, 128u, 1u}, true, sg);
         g_qwen_gdn_pipes.glim_gemm_iq4_xs = qwen_create_raw_spv_pipeline(
             dev, "qwen_ps5_glim_gemm_iq4_xs", qwen_ps5_glim_gemm_iq4_xs_spv, qwen_ps5_glim_gemm_iq4_xs_spv_bytes,
             3, sizeof(QwenGlimMatVecPushConstants), {128u, 128u, 1u}, true, sg);
+        g_qwen_gdn_pipes.glim_gemm_m_iq2_xs = qwen_create_raw_spv_pipeline(
+            dev, "qwen_ps5_glim_gemm_m_iq2_xs", qwen_ps5_glim_gemm_m_iq2_xs_spv, qwen_ps5_glim_gemm_m_iq2_xs_spv_bytes,
+            4, sizeof(QwenGlimMatVecPushConstants), {64u, 32u, 1u}, true, sg);
+        g_qwen_gdn_pipes.glim_gemm_m_iq2_s = qwen_create_raw_spv_pipeline(
+            dev, "qwen_ps5_glim_gemm_m_iq2_s", qwen_ps5_glim_gemm_m_iq2_s_spv, qwen_ps5_glim_gemm_m_iq2_s_spv_bytes,
+            4, sizeof(QwenGlimMatVecPushConstants), {64u, 32u, 1u}, true, sg);
+        g_qwen_gdn_pipes.glim_gemm_m_iq3_xxs = qwen_create_raw_spv_pipeline(
+            dev, "qwen_ps5_glim_gemm_m_iq3_xxs", qwen_ps5_glim_gemm_m_iq3_xxs_spv, qwen_ps5_glim_gemm_m_iq3_xxs_spv_bytes,
+            4, sizeof(QwenGlimMatVecPushConstants), {64u, 32u, 1u}, true, sg);
+        g_qwen_gdn_pipes.glim_gemm_m_iq4_xs = qwen_create_raw_spv_pipeline(
+            dev, "qwen_ps5_glim_gemm_m_iq4_xs", qwen_ps5_glim_gemm_m_iq4_xs_spv, qwen_ps5_glim_gemm_m_iq4_xs_spv_bytes,
+            3, sizeof(QwenGlimMatVecPushConstants), {64u, 32u, 1u}, true, sg);
         g_qwen_gdn_pipes.glim_pnp = qwen_create_raw_spv_pipeline(
             dev, "qwen_ps5_glim_pnp_eq6656", qwen_ps5_glim_pnp_eq6656_spv, qwen_ps5_glim_pnp_eq6656_spv_bytes,
             5, sizeof(QwenGlimPnpPushConstants), {1u, 1u, 1u}, true, sg);
@@ -805,6 +1007,13 @@ extern "C" __attribute__((visibility("default"))) void qwen_glim_stage_b_stats(u
     if (!out5) return;
     for (int i = 0; i < 5; ++i) {
         out5[i] = g_qwen_glim_stage_b_counts[i].load(std::memory_order_relaxed);
+    }
+}
+
+extern "C" __attribute__((visibility("default"))) void qwen_glim_plan1234_stats(uint64_t * out4) noexcept {
+    if (!out4) return;
+    for (int i = 0; i < 4; ++i) {
+        out4[i] = g_qwen_glim_plan1234_counts[i].load(std::memory_order_relaxed);
     }
 }
 
@@ -1393,11 +1602,13 @@ void __wrap__Z15ggml_vk_upscaleP23ggml_backend_vk_contextRNSt3__110shared_ptrI17
         const vk_subbuffer b_gate = _Z24ggml_vk_tensor_subbufferPK23ggml_backend_vk_contextPK11ggml_tensorb(ctx, t_gate, false);
         const vk_subbuffer b_up   = _Z24ggml_vk_tensor_subbufferPK23ggml_backend_vk_contextPK11ggml_tensorb(ctx, t_up,   false);
         const vk_subbuffer b_dst  = _Z24ggml_vk_tensor_subbufferPK23ggml_backend_vk_contextPK11ggml_tensorb(ctx, dst,    true);
+        const vk_subbuffer b_lut  = qwen_glim_lut_subbuffer(t_gate->type);
 
         ggml_vk_dispatch_pipeline(
-            ctx, subctx, pipe, { b_x, b_gate, b_up, b_dst }, pc,
+            ctx, subctx, pipe, { b_x, b_gate, b_up, b_dst, b_lut }, pc,
             { static_cast<uint32_t>(t_gate->ne[1]), 1u, 1u });
         g_qwen_glim_fused_counts[1].fetch_add(1, std::memory_order_relaxed);
+        g_qwen_glim_plan1234_counts[2].fetch_add(1, std::memory_order_relaxed);
         return;
     }
 
@@ -1441,7 +1652,13 @@ void __wrap__Z15ggml_vk_upscaleP23ggml_backend_vk_contextRNSt3__110shared_ptrI17
         const vk_subbuffer b_wg  = _Z24ggml_vk_tensor_subbufferPK23ggml_backend_vk_contextPK11ggml_tensorb(ctx, t_wg, false);
         const vk_subbuffer b_dst = _Z24ggml_vk_tensor_subbufferPK23ggml_backend_vk_contextPK11ggml_tensorb(ctx, dst,  true);
 
-        ggml_vk_dispatch_pipeline(ctx, subctx, pipe, { b_x, b_wq, b_wk, b_wv, b_wg, b_dst }, pc, { 8704u, 1u, 1u });
+        if (t_wq->type == GGML_TYPE_IQ4_XS) {
+            ggml_vk_dispatch_pipeline(ctx, subctx, pipe, { b_x, b_wq, b_wk, b_wv, b_wg, b_dst }, pc, { 8704u, 1u, 1u });
+        } else {
+            const vk_subbuffer b_lut = qwen_glim_lut_subbuffer(t_wq->type);
+            ggml_vk_dispatch_pipeline(ctx, subctx, pipe, { b_x, b_wq, b_wk, b_wv, b_wg, b_dst, b_lut }, pc, { 8704u, 1u, 1u });
+            g_qwen_glim_plan1234_counts[2].fetch_add(1, std::memory_order_relaxed);
+        }
         g_qwen_glim_fused_counts[0].fetch_add(1, std::memory_order_relaxed);
         return;
     }
@@ -1488,7 +1705,13 @@ void __wrap__Z15ggml_vk_upscaleP23ggml_backend_vk_contextRNSt3__110shared_ptrI17
         const vk_subbuffer b_dst  = _Z24ggml_vk_tensor_subbufferPK23ggml_backend_vk_contextPK11ggml_tensorb(ctx, dst,    true);
         const vk_subbuffer b_gate = _Z24ggml_vk_tensor_subbufferPK23ggml_backend_vk_contextPK11ggml_tensorb(ctx, t_gate, true);
 
-        ggml_vk_dispatch_pipeline(ctx, subctx, *pipe_ptr, { b_a, b_x, b_dst, b_gate }, pc, { static_cast<uint32_t>(t_a->ne[1]), 1u, 1u });
+        if (t_a->type == GGML_TYPE_IQ4_XS) {
+            ggml_vk_dispatch_pipeline(ctx, subctx, *pipe_ptr, { b_a, b_x, b_dst, b_gate }, pc, { static_cast<uint32_t>(t_a->ne[1]), 1u, 1u });
+        } else {
+            const vk_subbuffer b_lut = qwen_glim_lut_subbuffer(t_a->type);
+            ggml_vk_dispatch_pipeline(ctx, subctx, *pipe_ptr, { b_a, b_x, b_dst, b_gate, b_lut }, pc, { static_cast<uint32_t>(t_a->ne[1]), 1u, 1u });
+            g_qwen_glim_plan1234_counts[2].fetch_add(1, std::memory_order_relaxed);
+        }
         g_qwen_glim_fused_counts[2].fetch_add(1, std::memory_order_relaxed);
         g_qwen_glim_stage_a_counts[2].fetch_add(1, std::memory_order_relaxed);
         return;
@@ -1809,9 +2032,15 @@ void __wrap__Z15ggml_vk_mul_matP23ggml_backend_vk_contextRNSt3__110shared_ptrI17
         if (get_misalign_bytes(ctx, t_a) == 0u && (x_mis & 15u) == 0u && (d_mis & 3u) == 0u) {
             qwen_ensure_gdn_pipelines(ctx);
             const uint32_t n_cols = static_cast<uint32_t>(dst->ne[1]);
-            const bool use_gemm = (n_cols >= 6u || t_a->type == GGML_TYPE_IQ2_S);
+            const bool use_gemm   = (n_cols >= 6u || t_a->type == GGML_TYPE_IQ2_S);
+            const bool use_gemm_m = (use_gemm && n_cols <= 64u);
             vk_pipeline * pipe_ptr = nullptr;
-            if (use_gemm) {
+            if (use_gemm_m) {
+                if (t_a->type == GGML_TYPE_IQ2_XS)       pipe_ptr = &g_qwen_gdn_pipes.glim_gemm_m_iq2_xs;
+                else if (t_a->type == GGML_TYPE_IQ2_S)   pipe_ptr = &g_qwen_gdn_pipes.glim_gemm_m_iq2_s;
+                else if (t_a->type == GGML_TYPE_IQ3_XXS) pipe_ptr = &g_qwen_gdn_pipes.glim_gemm_m_iq3_xxs;
+                else                                     pipe_ptr = &g_qwen_gdn_pipes.glim_gemm_m_iq4_xs;
+            } else if (use_gemm) {
                 if (t_a->type == GGML_TYPE_IQ2_XS)       pipe_ptr = &g_qwen_gdn_pipes.glim_gemm_iq2_xs;
                 else if (t_a->type == GGML_TYPE_IQ2_S)   pipe_ptr = &g_qwen_gdn_pipes.glim_gemm_iq2_s;
                 else if (t_a->type == GGML_TYPE_IQ3_XXS) pipe_ptr = &g_qwen_gdn_pipes.glim_gemm_iq3_xxs;
@@ -1839,11 +2068,24 @@ void __wrap__Z15ggml_vk_mul_matP23ggml_backend_vk_contextRNSt3__110shared_ptrI17
                 const vk_subbuffer b_a   = _Z24ggml_vk_tensor_subbufferPK23ggml_backend_vk_contextPK11ggml_tensorb(ctx, t_a, false);
                 const vk_subbuffer b_x   = _Z24ggml_vk_tensor_subbufferPK23ggml_backend_vk_contextPK11ggml_tensorb(ctx, t_x, true);
                 const vk_subbuffer b_dst = _Z24ggml_vk_tensor_subbufferPK23ggml_backend_vk_contextPK11ggml_tensorb(ctx, dst, true);
-                ggml_vk_dispatch_pipeline(
-                    ctx, subctx, *pipe_ptr, { b_a, b_x, b_dst }, pc,
-                    { static_cast<uint32_t>(t_a->ne[1]), use_gemm ? n_cols : 1u, 1u });
+                if (t_a->type == GGML_TYPE_IQ4_XS) {
+                    ggml_vk_dispatch_pipeline(
+                        ctx, subctx, *pipe_ptr, { b_a, b_x, b_dst }, pc,
+                        { static_cast<uint32_t>(t_a->ne[1]), use_gemm ? n_cols : 1u, 1u });
+                } else {
+                    const vk_subbuffer b_lut = qwen_glim_lut_subbuffer(t_a->type);
+                    ggml_vk_dispatch_pipeline(
+                        ctx, subctx, *pipe_ptr, { b_a, b_x, b_dst, b_lut }, pc,
+                        { static_cast<uint32_t>(t_a->ne[1]), use_gemm ? n_cols : 1u, 1u });
+                    if (!use_gemm) {
+                        g_qwen_glim_plan1234_counts[2].fetch_add(1, std::memory_order_relaxed);
+                    }
+                }
                 if (use_gemm) {
                     g_qwen_glim_stage_b_counts[3].fetch_add(1, std::memory_order_relaxed);
+                    if (use_gemm_m) {
+                        g_qwen_glim_plan1234_counts[1].fetch_add(1, std::memory_order_relaxed);
+                    }
                 } else {
                     g_qwen_glim_fused_counts[2].fetch_add(1, std::memory_order_relaxed);
                 }
@@ -1948,34 +2190,40 @@ void __wrap__Z18ggml_vk_flash_attnP23ggml_backend_vk_contextRNSt3__110shared_ptr
 {
     qwen_relax_decode_submit_node_cap(ctx);
     if (ctx && q && k && v && mask && dst &&
-        q->ne[1] > 32 && (q->ne[1] % 32) == 0 && q->ne[1] <= 512 && q->ne[3] == 1 &&
+        q->ne[1] > 32 && q->ne[1] <= 2048 && q->ne[3] == 1 &&
         mask->ne[1] == q->ne[1] && mask->ne[2] == 1 && mask->ne[3] == 1 &&
         dst->ne[2] == q->ne[1] && dst->ne[3] == 1)
     {
+        const int64_t n_q = q->ne[1];
         ggml_tensor q_view = *q;
         q_view.view_src = q->view_src ? q->view_src : const_cast<ggml_tensor *>(q);
-        q_view.ne[1] = 32;
 
         ggml_tensor m_view = *mask;
         m_view.view_src = mask->view_src ? mask->view_src : const_cast<ggml_tensor *>(mask);
-        m_view.ne[1] = 32;
-        m_view.nb[2] = 32 * mask->nb[1];
-        m_view.nb[3] = m_view.nb[2];
 
         ggml_tensor d_view = *dst;
         d_view.view_src = dst->view_src ? dst->view_src : dst;
-        d_view.ne[2] = 32;
-        d_view.nb[3] = 32 * dst->nb[2];
 
-        for (int64_t off = 0; off < q->ne[1]; off += 32) {
+        for (int64_t off = 0; off < n_q; off += 32) {
+            const int64_t chunk = std::min<int64_t>(32, n_q - off);
+            q_view.ne[1]     = chunk;
             q_view.view_offs = q->view_offs + static_cast<size_t>(off) * q->nb[1];
             q_view.data      = static_cast<uint8_t *>(q_view.view_src->data) + q_view.view_offs;
+
+            m_view.ne[1]     = chunk;
+            m_view.nb[2]     = static_cast<size_t>(chunk) * mask->nb[1];
+            m_view.nb[3]     = m_view.nb[2];
             m_view.view_offs = mask->view_offs + static_cast<size_t>(off) * mask->nb[1];
             m_view.data      = static_cast<uint8_t *>(m_view.view_src->data) + m_view.view_offs;
+
+            d_view.ne[2]     = chunk;
+            d_view.nb[3]     = static_cast<size_t>(chunk) * dst->nb[2];
             d_view.view_offs = dst->view_offs + static_cast<size_t>(off) * dst->nb[2];
             d_view.data      = static_cast<uint8_t *>(d_view.view_src->data) + d_view.view_offs;
+
             __real__Z18ggml_vk_flash_attnP23ggml_backend_vk_contextRNSt3__110shared_ptrI17vk_context_structEEPK11ggml_tensorS8_S8_S8_S8_PS6_(
                 ctx, subctx, &q_view, k, v, &m_view, sinks, &d_view);
+            g_qwen_glim_plan1234_counts[0].fetch_add(1, std::memory_order_relaxed);
         }
         return;
     }

@@ -62,6 +62,7 @@ extern "C" void qwen_vk_set_ext_recurrent_ckpt_active(bool) noexcept __attribute
 extern "C" void qwen_app_moe_begin_prefill_topic() noexcept __attribute__((weak));
 extern "C" std::uint32_t qwen_app_moe_handoff_prefill_topic() noexcept __attribute__((weak));
 extern "C" void qwen_context_set_full_logits_mode(llama_context *, bool) noexcept __attribute__((weak));
+extern "C" void qwen_glim_plan1234_stats(std::uint64_t *) noexcept __attribute__((weak));
 extern "C" std::size_t qwen_context_swa_seq_get_size(llama_context *, llama_seq_id) noexcept __attribute__((weak));
 extern "C" std::size_t qwen_context_swa_seq_get_data(llama_context *, std::uint8_t *, std::size_t, llama_seq_id) noexcept __attribute__((weak));
 extern "C" bool qwen_context_swa_seq_restore_and_trim(llama_context *, const std::uint8_t *, std::size_t, llama_seq_id, llama_pos) noexcept __attribute__((weak));
@@ -749,10 +750,13 @@ struct GlimmerTreeDraft {
     std::uint32_t n_a = 0u;
     llama_token   a[4]{};
     std::uint32_t n_b = 0u;
-    llama_token   b[2]{};
+    llama_token   b[3]{};
+    std::uint32_t n_c = 0u;
+    llama_token   c[2]{};
 };
 
-// Phase 3-B + Plan C: Zero-VRAM Multi-Order (3-gram + 2-gram) Session Suffix Automaton & Tree-5 Branching Drafter
+// Phase 3-B + Plan C + Plan 4: Zero-VRAM Multi-Order (4-gram Identifier Priority + 3-gram + 2-gram)
+// Session Suffix Automaton & Unified-KV 3-Sequence Tree-5 Multi-Branch Speculative Drafter (1 + 4 = 5 columns max)
 class GlimmerSessionSuffixDrafter {
     static constexpr std::size_t kCorpusCap = 65536u;
     static constexpr llama_token kSepToken  = -1;
@@ -763,6 +767,8 @@ class GlimmerSessionSuffixDrafter {
     std::vector<std::int32_t> head_;
     std::vector<std::int32_t> prev2_;
     std::vector<std::int32_t> head2_;
+    std::vector<std::int32_t> prev4_;
+    std::vector<std::int32_t> head4_;
     std::vector<llama_token> last_turn_stream_;
     std::vector<llama_token> cur_stream_;
     std::size_t boilerplate_end_ = 0u;
@@ -792,11 +798,24 @@ class GlimmerSessionSuffixDrafter {
         return static_cast<std::size_t>(h & 65535ULL);
     }
 
+    static inline std::size_t hash4(llama_token a, llama_token b, llama_token c, llama_token d) noexcept {
+        std::uint64_t h = 14695981039346656037ULL;
+        h = (h ^ (static_cast<std::uint64_t>(static_cast<std::uint32_t>(a)) + 1ULL)) * 1099511628211ULL;
+        h = (h ^ (static_cast<std::uint64_t>(static_cast<std::uint32_t>(b)) + 1ULL)) * 1099511628211ULL;
+        h = (h ^ (static_cast<std::uint64_t>(static_cast<std::uint32_t>(c)) + 1ULL)) * 1099511628211ULL;
+        h = (h ^ (static_cast<std::uint64_t>(static_cast<std::uint32_t>(d)) + 1ULL)) * 1099511628211ULL;
+        h ^= (h >> 33);
+        h *= 0xff51afd7ed558ccdULL;
+        h ^= (h >> 33);
+        return static_cast<std::size_t>(h & 65535ULL);
+    }
+
     void push_token_unlocked(llama_token t) {
         const std::size_t pos = corpus_.size();
         corpus_.push_back(t);
         prev_.push_back(-1);
         prev2_.push_back(-1);
+        prev4_.push_back(-1);
         if (t >= 0 && pos >= 1u && corpus_[pos - 1u] >= 0) {
             const std::size_t h2 = hash2(corpus_[pos - 1u], t);
             prev2_[pos] = head2_[h2];
@@ -805,6 +824,11 @@ class GlimmerSessionSuffixDrafter {
                 const std::size_t h3 = hash3(corpus_[pos - 2u], corpus_[pos - 1u], t);
                 prev_[pos] = head_[h3];
                 head_[h3] = static_cast<std::int32_t>(pos);
+                if (pos >= 3u && corpus_[pos - 3u] >= 0) {
+                    const std::size_t h4 = hash4(corpus_[pos - 3u], corpus_[pos - 2u], corpus_[pos - 1u], t);
+                    prev4_[pos] = head4_[h4];
+                    head4_[h4] = static_cast<std::int32_t>(pos);
+                }
             }
         }
         corpus_size_atomic_.store(corpus_.size(), std::memory_order_relaxed);
@@ -827,8 +851,10 @@ class GlimmerSessionSuffixDrafter {
         corpus_.clear();
         prev_.clear();
         prev2_.clear();
+        prev4_.clear();
         head_.assign(65536u, -1);
         head2_.assign(65536u, -1);
+        head4_.assign(65536u, -1);
         for (llama_token t : kept) {
             push_token_unlocked(t);
         }
@@ -838,9 +864,11 @@ class GlimmerSessionSuffixDrafter {
         if (boilerplate_seeded_ || !vocab) return;
         head_.assign(65536u, -1);
         head2_.assign(65536u, -1);
+        head4_.assign(65536u, -1);
         corpus_.reserve(kCorpusCap);
         prev_.reserve(kCorpusCap);
         prev2_.reserve(kCorpusCap);
+        prev4_.reserve(kCorpusCap);
         static const char * const kSnippets[] = {
             "<|eom|><|start|>assistant to=user<|message|>",
             "<|eom|><|start|>assistant to=final<|message|>",
@@ -907,7 +935,7 @@ public:
     void on_emitted(llama_token tok) {
         cur_stream_.push_back(tok);
         std::lock_guard<std::mutex> lk(mtx_);
-        if (head_.size() != 65536u || head2_.size() != 65536u) return;
+        if (head_.size() != 65536u || head2_.size() != 65536u || head4_.size() != 65536u) return;
         compact_if_needed_unlocked(2u);
         push_token_unlocked(tok);
         last_turn_stream_.push_back(tok);
@@ -937,11 +965,11 @@ public:
         if (cooldown_ > 0u) --cooldown_;
 
         std::lock_guard<std::mutex> lk(mtx_);
-        if (head_.size() != 65536u || head2_.size() != 65536u || corpus_.size() < 3u) return out;
+        if (head_.size() != 65536u || head2_.size() != 65536u || head4_.size() != 65536u || corpus_.size() < 3u) return out;
 
         const std::size_t csz = cur_stream_.size();
         const std::size_t keep = std::min<std::size_t>(32u, csz);
-        llama_token vtail[40]{};
+        llama_token vtail[48]{};
         std::memcpy(vtail, cur_stream_.data() + (csz - keep), keep * sizeof(llama_token));
         std::size_t vtlen = keep;
 
@@ -950,6 +978,8 @@ public:
 
         std::int32_t primary_alt_pos = -1;
         std::uint32_t primary_alt_len = 0u;
+        std::int32_t primary_alt2_pos = -1;
+        std::uint32_t primary_alt2_len = 0u;
         bool primary_use_branch = false;
         std::uint32_t a_target_cap = cap;
 
@@ -963,10 +993,123 @@ public:
             std::int32_t alt_pos = -1;
             std::uint32_t alt_len = 0u;
             std::uint32_t alt_votes = 0u;
+            std::int32_t alt2_pos = -1;
+            std::uint32_t alt2_len = 0u;
+            std::uint32_t alt2_votes = 0u;
 
-            if (vtlen >= 3u) {
-                const std::size_t h = hash3(vtail[vtlen - 3u], vtail[vtlen - 2u], vtail[vtlen - 1u]);
-                std::int32_t pos = head_[h];
+            auto consider_match = [&](std::int32_t pos, std::uint32_t min_matched) {
+                const std::uint32_t max_back = static_cast<std::uint32_t>(
+                    std::min<std::size_t>({32u, vtlen, static_cast<std::size_t>(pos + 1)}));
+                std::uint32_t mlen = min_matched;
+                while (mlen < max_back &&
+                       corpus_[static_cast<std::size_t>(pos) - mlen] >= 0 &&
+                       corpus_[static_cast<std::size_t>(pos) - mlen] == vtail[vtlen - 1u - mlen]) {
+                    ++mlen;
+                }
+                const bool is_bp = (static_cast<std::size_t>(pos) < boilerplate_end_);
+                const bool is_recent = (!is_bp && (corpus_.size() - static_cast<std::size_t>(pos) <= 4096u));
+                const llama_token cand_next = corpus_[static_cast<std::size_t>(pos + 1)];
+                auto record_alt = [&](std::int32_t apos, std::uint32_t alen, std::uint32_t avotes) {
+                    const llama_token an = corpus_[static_cast<std::size_t>(apos + 1)];
+                    if (alt_pos < 0 || an == corpus_[static_cast<std::size_t>(alt_pos + 1)]) {
+                        if (alt_pos < 0) {
+                            alt_pos = apos;
+                            alt_len = alen;
+                            alt_votes = avotes;
+                        } else {
+                            alt_votes += avotes;
+                            if (alen > alt_len) {
+                                alt_pos = apos;
+                                alt_len = alen;
+                            }
+                        }
+                    } else if (alt2_pos < 0 || an == corpus_[static_cast<std::size_t>(alt2_pos + 1)]) {
+                        if (alt2_pos < 0) {
+                            alt2_pos = apos;
+                            alt2_len = alen;
+                            alt2_votes = avotes;
+                        } else {
+                            alt2_votes += avotes;
+                            if (alen > alt2_len) {
+                                alt2_pos = apos;
+                                alt2_len = alen;
+                            }
+                        }
+                        if (alt2_len > alt_len || (alt2_len == alt_len && alt2_votes > alt_votes)) {
+                            std::swap(alt_pos, alt2_pos);
+                            std::swap(alt_len, alt2_len);
+                            std::swap(alt_votes, alt2_votes);
+                        }
+                    } else if (alen > alt2_len) {
+                        alt2_pos = apos;
+                        alt2_len = alen;
+                        alt2_votes = avotes;
+                    }
+                };
+
+                if (best_pos < 0) {
+                    best_pos = pos;
+                    best_len = mlen;
+                    best_is_bp = is_bp;
+                    best_recent = is_recent;
+                    agree = 1u;
+                    disagree = 0u;
+                } else if (mlen > best_len && !(best_len >= 8u && best_recent && !is_recent)) {
+                    if (best_len >= 4u && mlen <= best_len + 1u) {
+                        const llama_token prev_best_next = corpus_[static_cast<std::size_t>(best_pos + 1)];
+                        if (cand_next != prev_best_next) {
+                            record_alt(best_pos, best_len, agree);
+                            disagree += agree;
+                            agree = 1u;
+                        } else {
+                            ++agree;
+                        }
+                    } else {
+                        agree = 1u;
+                        disagree = 0u;
+                        alt_pos = -1; alt_len = 0u; alt_votes = 0u;
+                        alt2_pos = -1; alt2_len = 0u; alt2_votes = 0u;
+                    }
+                    best_pos = pos;
+                    best_len = mlen;
+                    best_is_bp = is_bp;
+                    best_recent = is_recent;
+                } else if (mlen >= std::min<std::uint32_t>(best_len, 4u) &&
+                           (best_len <= 5u || mlen + 1u >= best_len)) {
+                    if (cand_next == corpus_[static_cast<std::size_t>(best_pos + 1)]) {
+                        ++agree;
+                    } else {
+                        ++disagree;
+                        record_alt(pos, mlen, 1u);
+                    }
+                }
+            };
+
+            // 1. Direct O(1) 4-gram / 5-gram+ prompt & code identifier priority lookup (immune to 3-gram chain crowding!)
+            std::int32_t seen4[32]{};
+            std::uint32_t n_seen4 = 0u;
+            if (vtlen >= 4u) {
+                const std::size_t h4 = hash4(vtail[vtlen - 4u], vtail[vtlen - 3u], vtail[vtlen - 2u], vtail[vtlen - 1u]);
+                std::int32_t pos = head4_[h4];
+                while (pos >= 3 && n_seen4 < 32u) {
+                    const std::int32_t next_pos = prev4_[static_cast<std::size_t>(pos)];
+                    if (pos < corpus_limit &&
+                        corpus_[static_cast<std::size_t>(pos + 1)] >= 0 &&
+                        corpus_[static_cast<std::size_t>(pos)]     == vtail[vtlen - 1u] &&
+                        corpus_[static_cast<std::size_t>(pos - 1)] == vtail[vtlen - 2u] &&
+                        corpus_[static_cast<std::size_t>(pos - 2)] == vtail[vtlen - 3u] &&
+                        corpus_[static_cast<std::size_t>(pos - 3)] == vtail[vtlen - 4u]) {
+                        seen4[n_seen4++] = pos;
+                        consider_match(pos, 4u);
+                    }
+                    pos = next_pos;
+                }
+            }
+
+            // 2. 3-gram scan when 4-gram had no match (or to gather 3-gram boilerplate / consensus votes)
+            if (vtlen >= 3u && best_len < 5u) {
+                const std::size_t h3 = hash3(vtail[vtlen - 3u], vtail[vtlen - 2u], vtail[vtlen - 1u]);
+                std::int32_t pos = head_[h3];
                 std::uint32_t hops = 0u;
                 while (pos >= 2 && hops < 32u) {
                     const std::int32_t next_pos = prev_[static_cast<std::size_t>(pos)];
@@ -976,71 +1119,12 @@ public:
                         corpus_[static_cast<std::size_t>(pos - 1)] == vtail[vtlen - 2u] &&
                         corpus_[static_cast<std::size_t>(pos - 2)] == vtail[vtlen - 3u]) {
                         ++hops;
-                        const std::uint32_t max_back = static_cast<std::uint32_t>(
-                            std::min<std::size_t>({32u, vtlen, static_cast<std::size_t>(pos + 1)}));
-                        std::uint32_t mlen = 3u;
-                        while (mlen < max_back &&
-                               corpus_[static_cast<std::size_t>(pos) - mlen] >= 0 &&
-                               corpus_[static_cast<std::size_t>(pos) - mlen] == vtail[vtlen - 1u - mlen]) {
-                            ++mlen;
+                        bool dup4 = false;
+                        for (std::uint32_t s = 0u; s < n_seen4; ++s) {
+                            if (seen4[s] == pos) { dup4 = true; break; }
                         }
-                        const bool is_bp = (static_cast<std::size_t>(pos) < boilerplate_end_);
-                        const bool is_recent = (!is_bp && (corpus_.size() - static_cast<std::size_t>(pos) <= 4096u));
-                        const llama_token cand_next = corpus_[static_cast<std::size_t>(pos + 1)];
-                        if (best_pos < 0) {
-                            best_pos = pos;
-                            best_len = mlen;
-                            best_is_bp = is_bp;
-                            best_recent = is_recent;
-                            agree = 1u;
-                            disagree = 0u;
-                        } else if (mlen > best_len && !(best_len >= 8u && best_recent && !is_recent)) {
-                            if (best_len >= 4u && mlen <= best_len + 1u) {
-                                const llama_token prev_best_next = corpus_[static_cast<std::size_t>(best_pos + 1)];
-                                if (cand_next != prev_best_next) {
-                                    if (alt_pos < 0 || best_len > alt_len || agree > alt_votes) {
-                                        alt_pos = best_pos;
-                                        alt_len = best_len;
-                                        alt_votes = agree;
-                                    }
-                                    disagree += agree;
-                                    agree = 1u;
-                                } else {
-                                    ++agree;
-                                }
-                            } else {
-                                agree = 1u;
-                                disagree = 0u;
-                                alt_pos = -1;
-                                alt_len = 0u;
-                                alt_votes = 0u;
-                            }
-                            best_pos = pos;
-                            best_len = mlen;
-                            best_is_bp = is_bp;
-                            best_recent = is_recent;
-                        } else if (mlen >= std::min<std::uint32_t>(best_len, 4u) &&
-                                   (best_len <= 5u || mlen + 1u >= best_len)) {
-                            if (cand_next == corpus_[static_cast<std::size_t>(best_pos + 1)]) {
-                                ++agree;
-                            } else {
-                                ++disagree;
-                                if (alt_pos < 0) {
-                                    alt_pos = pos;
-                                    alt_len = mlen;
-                                    alt_votes = 1u;
-                                } else if (cand_next == corpus_[static_cast<std::size_t>(alt_pos + 1)]) {
-                                    ++alt_votes;
-                                    if (mlen > alt_len) {
-                                        alt_pos = pos;
-                                        alt_len = mlen;
-                                    }
-                                } else if (mlen > alt_len) {
-                                    alt_pos = pos;
-                                    alt_len = mlen;
-                                    alt_votes = 1u;
-                                }
-                            }
+                        if (!dup4) {
+                            consider_match(pos, 3u);
                         }
                     }
                     pos = next_pos;
@@ -1055,7 +1139,7 @@ public:
                     } else if (!in_cooldown && best_len >= 4u &&
                                (!(best_len == 4u && disagree > agree) ||
                                 (allow_branch && cap >= 2u && alt_pos >= 0 && alt_len >= 4u &&
-                                 (agree + alt_votes) >= disagree))) {
+                                 (agree + alt_votes + alt2_votes) >= disagree))) {
                         qualified = true;
                     } else if (in_cooldown && best_len >= 6u && disagree <= agree) {
                         qualified = true;
@@ -1067,7 +1151,7 @@ public:
                 }
             }
 
-            // 2-gram backoff on seg == 0 when 3-gram did not qualify
+            // 3. Unanimous 2-gram backoff on seg == 0 when 4-gram/3-gram did not qualify
             if (!qualified && seg == 0 && !in_cooldown && vtlen >= 2u) {
                 const std::size_t h2 = hash2(vtail[vtlen - 2u], vtail[vtlen - 1u]);
                 std::int32_t pos = head2_[h2];
@@ -1087,18 +1171,12 @@ public:
                         const bool is_bp = (static_cast<std::size_t>(pos) < boilerplate_end_);
                         const bool is_rec = (!is_bp && (corpus_.size() - static_cast<std::size_t>(pos) <= 4096u));
                         if (t1_pos < 0 || cn == t1_tok) {
-                            if (t1_pos < 0) {
-                                t1_pos = pos;
-                                t1_tok = cn;
-                            }
+                            if (t1_pos < 0) { t1_pos = pos; t1_tok = cn; }
                             ++t1_votes;
                             t1_bp = t1_bp || is_bp;
                             t1_recent = t1_recent || is_rec;
                         } else if (t2_pos < 0 || cn == t2_tok) {
-                            if (t2_pos < 0) {
-                                t2_pos = pos;
-                                t2_tok = cn;
-                            }
+                            if (t2_pos < 0) { t2_pos = pos; t2_tok = cn; }
                             ++t2_votes;
                             if (t2_votes > t1_votes) {
                                 std::swap(t1_pos, t2_pos);
@@ -1114,19 +1192,11 @@ public:
                     pos = next_pos;
                 }
                 if (t1_pos >= 0 && t1_bp && t2_votes == 0u && other_votes == 0u) {
-                    best_pos = t1_pos;
-                    best_len = 2u;
-                    best_is_bp = true;
-                    agree = t1_votes;
-                    disagree = 0u;
-                    qualified = true;
+                    best_pos = t1_pos; best_len = 2u; best_is_bp = true;
+                    agree = t1_votes; disagree = 0u; qualified = true;
                 } else if (t1_pos >= 0 && t1_recent && t1_votes >= 4u && t2_votes == 0u && other_votes == 0u) {
-                    best_pos = t1_pos;
-                    best_len = 2u;
-                    best_recent = true;
-                    agree = t1_votes;
-                    disagree = 0u;
-                    qualified = true;
+                    best_pos = t1_pos; best_len = 2u; best_recent = true;
+                    agree = t1_votes; disagree = 0u; qualified = true;
                 }
             }
 
@@ -1136,17 +1206,19 @@ public:
                 primary_use_branch =
                     allow_branch && cap >= 2u && alt_pos >= 0 &&
                     best_len >= 4u && alt_len >= 4u &&
+                    !(best_len >= 8u && best_len > alt_len) &&
                     corpus_[static_cast<std::size_t>(alt_pos + 1)] >= 0 &&
                     corpus_[static_cast<std::size_t>(alt_pos + 1)] != corpus_[static_cast<std::size_t>(best_pos + 1)];
                 if (primary_use_branch) {
-                    primary_alt_pos = alt_pos;
-                    primary_alt_len = alt_len;
-                    a_target_cap = std::min<std::uint32_t>(cap, 3u);
+                    primary_alt_pos  = alt_pos;
+                    primary_alt_len  = alt_len;
+                    primary_alt2_pos = alt2_pos;
+                    primary_alt2_len = alt2_len;
+                    a_target_cap = std::min<std::uint32_t>(cap - 1u, 2u);
+                } else if (best_len >= 5u || best_is_bp || (best_len >= 4u && agree >= 2u)) {
+                    a_target_cap = cap;
                 } else {
-                    a_target_cap =
-                        (best_len >= 5u || best_is_bp || (best_len >= 4u && agree >= 2u))
-                            ? cap
-                            : std::min<std::uint32_t>(cap, (best_len == 2u ? 2u : 3u));
+                    a_target_cap = std::min<std::uint32_t>(cap, (best_len == 2u ? 2u : 3u));
                 }
             }
 
@@ -1156,7 +1228,7 @@ public:
                 const llama_token cand = corpus_[static_cast<std::size_t>(best_pos + 1) + k];
                 if (cand < 0) break;
                 out.a[out.n_a++] = cand;
-                if (vtlen < 40u) {
+                if (vtlen < 48u) {
                     vtail[vtlen++] = cand;
                 }
                 ++k;
@@ -1164,16 +1236,32 @@ public:
             if (out.n_a >= a_target_cap || best_len < 3u) break;
         }
 
-        if (primary_use_branch && out.n_a > 0u && out.n_a < 4u && primary_alt_pos >= 0) {
-            const std::uint32_t b_budget = std::min<std::uint32_t>({4u - out.n_a, 2u, cap});
+        if (primary_use_branch && out.n_a > 0u && out.n_a < cap && primary_alt_pos >= 0) {
+            const std::uint32_t rem_cap = cap - out.n_a;
+            const bool want_c =
+                (rem_cap >= 2u && primary_alt2_pos >= 0 && primary_alt2_len >= 4u &&
+                 corpus_[static_cast<std::size_t>(primary_alt2_pos + 1)] >= 0);
+            const std::uint32_t b_budget = std::min<std::uint32_t>(want_c ? (rem_cap - 1u) : rem_cap, 3u);
             const llama_token b0 = corpus_[static_cast<std::size_t>(primary_alt_pos + 1)];
             if (b0 >= 0 && b0 != out.a[0] && b_budget >= 1u) {
                 out.b[out.n_b++] = b0;
-                if (b_budget >= 2u && primary_alt_len >= 3u &&
-                    static_cast<std::size_t>(primary_alt_pos + 2) < corpus_.size()) {
-                    const llama_token b1 = corpus_[static_cast<std::size_t>(primary_alt_pos + 2)];
-                    if (b1 >= 0) {
-                        out.b[out.n_b++] = b1;
+                for (std::uint32_t j = 1u; j < b_budget && primary_alt_len >= 3u &&
+                     static_cast<std::size_t>(primary_alt_pos + 1) + j < corpus_.size(); ++j) {
+                    const llama_token bj = corpus_[static_cast<std::size_t>(primary_alt_pos + 1) + j];
+                    if (bj < 0) break;
+                    out.b[out.n_b++] = bj;
+                }
+            }
+            if (want_c && out.n_a + out.n_b < cap) {
+                const llama_token c0 = corpus_[static_cast<std::size_t>(primary_alt2_pos + 1)];
+                if (c0 >= 0 && c0 != out.a[0] && (out.n_b == 0u || c0 != out.b[0])) {
+                    out.c[out.n_c++] = c0;
+                    if (out.n_a + out.n_b + out.n_c < cap && primary_alt2_len >= 5u &&
+                        static_cast<std::size_t>(primary_alt2_pos + 2) < corpus_.size()) {
+                        const llama_token c1 = corpus_[static_cast<std::size_t>(primary_alt2_pos + 2)];
+                        if (c1 >= 0) {
+                            out.c[out.n_c++] = c1;
+                        }
                     }
                 }
             }
@@ -4376,16 +4464,18 @@ struct PrefixCacheHelper {
                         if (enable && h && m) {
                             mem = m;
                             (void)llama_memory_seq_rm(mem, 1, -1, -1);
-                            if (h->n_seq_max < 2) {
+                            (void)llama_memory_seq_rm(mem, 2, -1, -1);
+                            if (h->n_seq_max < 3) {
                                 hdr = h;
                                 saved = h->n_seq_max;
-                                hdr->n_seq_max = 2;
+                                hdr->n_seq_max = 3;
                             }
                         }
                     }
                     ~UnifiedKvBatchSeqScope() {
                         if (mem) {
                             (void)llama_memory_seq_rm(mem, 1, -1, -1);
+                            (void)llama_memory_seq_rm(mem, 2, -1, -1);
                         }
                         if (hdr) {
                             hdr->n_seq_max = saved;
@@ -4395,10 +4485,12 @@ struct PrefixCacheHelper {
 
                 struct Seq1StepCleanupGuard {
                     llama_memory_t mem = nullptr;
-                    bool active = false;
+                    bool active1 = false;
+                    bool active2 = false;
                     ~Seq1StepCleanupGuard() {
-                        if (active && mem) {
-                            (void)llama_memory_seq_rm(mem, 1, -1, -1);
+                        if (mem) {
+                            if (active1) (void)llama_memory_seq_rm(mem, 1, -1, -1);
+                            if (active2) (void)llama_memory_seq_rm(mem, 2, -1, -1);
                         }
                     }
                 };
@@ -4420,11 +4512,23 @@ struct PrefixCacheHelper {
                         ++m_a;
                     }
                     std::uint32_t m_b = 0u;
+                    std::uint32_t m_c = 0u;
                     if (can_use_tree_seq1 && m_a > 0u && m_a < 4u && td.n_b > 0u && td.b[0] != td.a[0]) {
-                        const std::uint32_t max_b = std::min<std::uint32_t>({td.n_b, 4u - m_a, max_draft});
+                        const std::uint32_t max_b = std::min<std::uint32_t>({td.n_b, 4u - m_a, max_draft - std::min(m_a, max_draft)});
                         while (m_b < max_b && td.b[m_b] >= 0 && td.b[m_b] < n_vocab &&
                                !llama_vocab_is_eog(engine.vocabulary_, td.b[m_b])) {
                             ++m_b;
+                        }
+                        if (m_b > 0u && (m_a + m_b) < 4u && td.n_c > 0u &&
+                            td.c[0] != td.a[0] && td.c[0] != td.b[0]) {
+                            const std::uint32_t max_c = std::min<std::uint32_t>({
+                                td.n_c,
+                                4u - (m_a + m_b),
+                                max_draft - std::min(m_a + m_b, max_draft)});
+                            while (m_c < max_c && td.c[m_c] >= 0 && td.c[m_c] < n_vocab &&
+                                   !llama_vocab_is_eog(engine.vocabulary_, td.c[m_c])) {
+                                ++m_c;
+                            }
                         }
                     }
                     if (m_a == 0u) {
@@ -4447,7 +4551,9 @@ struct PrefixCacheHelper {
                     if (m_b == 0u) {
                         reset_flops_cap();
                         llama_batch_ext_clear(engine.batch_);
-                        llama_token verify_toks[5]{ pending_tok, td.a[0], td.a[1], td.a[2], td.a[3] };
+                        llama_token verify_toks[5]{
+                            pending_tok, td.a[0], td.a[1], td.a[2], td.a[3]
+                        };
                         for (std::uint32_t j = 0u; j <= m_a; ++j) {
                             const int32_t bidx = llama_batch_ext_add_token(engine.batch_, 0, verify_toks[j]);
                             const llama_pos bpos = cur_pos + static_cast<llama_pos>(j);
@@ -4505,11 +4611,14 @@ struct PrefixCacheHelper {
                             }
                         }
                     } else {
-                        // Zero-VRAM Unified-KV 2-Sequence Tree-5 Speculative Verification:
-                        // seq 0 = primary linear branch [a0..a_{m_a-1}], seq 1 = alternate branch [b0..b_{m_b-1}],
+                        // Zero-VRAM Unified-KV 3-Sequence Tree-8 Speculative Verification:
+                        // seq 0 = primary branch [a0..a_{m_a-1}], seq 1 = branch B [b0..b_{m_b-1}], seq 2 = branch C [c0..c_{m_c-1}],
                         // sharing prefix [0 .. cur_pos] in stream 0 with exact tree attention mask and 0 B extra Direct RAM.
                         llama_memory_seq_cp(kv_mem, 0, 1, -1, -1);
-                        Seq1StepCleanupGuard seq1_guard{ kv_mem, true };
+                        if (m_c > 0u) {
+                            llama_memory_seq_cp(kv_mem, 0, 2, -1, -1);
+                        }
+                        Seq1StepCleanupGuard seq1_guard{ kv_mem, true, (m_c > 0u) };
 
                         reset_flops_cap();
                         llama_batch_ext_clear(engine.batch_);
@@ -4517,9 +4626,10 @@ struct PrefixCacheHelper {
                             const int32_t bidx0 = llama_batch_ext_add_token(engine.batch_, 0, pending_tok);
                             if (bidx0 < 0 ||
                                 !llama_batch_ext_add_seq(engine.batch_, bidx0, 1) ||
+                                (m_c > 0u && !llama_batch_ext_add_seq(engine.batch_, bidx0, 2)) ||
                                 !llama_batch_ext_set_pos(engine.batch_, bidx0, &cur_pos) ||
                                 !llama_batch_ext_set_output_logits(engine.batch_, bidx0, true)) {
-                                throw std::runtime_error("Failed to build Tree-5 root token");
+                                throw std::runtime_error("Failed to build Tree-8 root token");
                             }
                         }
                         for (std::uint32_t j = 0u; j < m_a; ++j) {
@@ -4528,7 +4638,7 @@ struct PrefixCacheHelper {
                             if (bidx < 0 ||
                                 !llama_batch_ext_set_pos(engine.batch_, bidx, &bpos) ||
                                 !llama_batch_ext_set_output_logits(engine.batch_, bidx, true)) {
-                                throw std::runtime_error("Failed to build Tree-5 primary branch");
+                                throw std::runtime_error("Failed to build Tree-8 primary branch");
                             }
                         }
                         for (std::uint32_t j = 0u; j < m_b; ++j) {
@@ -4537,11 +4647,20 @@ struct PrefixCacheHelper {
                             if (bidx < 0 ||
                                 !llama_batch_ext_set_pos(engine.batch_, bidx, &bpos) ||
                                 !llama_batch_ext_set_output_logits(engine.batch_, bidx, true)) {
-                                throw std::runtime_error("Failed to build Tree-5 alternate branch");
+                                throw std::runtime_error("Failed to build Tree-8 alternate branch B");
+                            }
+                        }
+                        for (std::uint32_t j = 0u; j < m_c; ++j) {
+                            const int32_t bidx = llama_batch_ext_add_token(engine.batch_, 2, td.c[j]);
+                            const llama_pos bpos = cur_pos + static_cast<llama_pos>(1u + j);
+                            if (bidx < 0 ||
+                                !llama_batch_ext_set_pos(engine.batch_, bidx, &bpos) ||
+                                !llama_batch_ext_set_output_logits(engine.batch_, bidx, true)) {
+                                throw std::runtime_error("Failed to build Tree-8 alternate branch C");
                             }
                         }
                         if (llama_process(engine.context_, LLAMA_PROCESS_TYPE_DECODE, engine.batch_) != 0) {
-                            throw std::runtime_error("Tree-5 unified-KV decode failed");
+                            throw std::runtime_error("Tree-8 unified-KV decode failed");
                         }
                         llama_synchronize(engine.context_);
                         qwen_app_protection_commit();
@@ -4550,16 +4669,85 @@ struct PrefixCacheHelper {
                         }
 
                         const float * lg_0 = llama_get_logits_ith(engine.context_, 0);
-                        if (!lg_0) throw std::runtime_error("Missing Tree-5 root logits");
+                        if (!lg_0) throw std::runtime_error("Missing Tree-8 root logits");
                         const llama_token tgt_0 = sample_and_accept_exact(lg_0);
                         if (pld_stats) {
                             ++pld_stats->drafts;
                             ++pld_stats->ngram_drafts;
                         }
 
+                        auto verify_alt_branch = [&](llama_seq_id win_seq, const llama_token * br_toks,
+                                                     std::uint32_t br_len, std::uint32_t batch_base) {
+                            (void)llama_memory_seq_rm(kv_mem, 0, cur_pos + 1, -1);
+                            llama_memory_seq_cp(kv_mem, win_seq, 0, cur_pos + 1, cur_pos + 1 + static_cast<llama_pos>(br_len));
+                            (void)llama_memory_seq_rm(kv_mem, 1, -1, -1);
+                            if (m_c > 0u) (void)llama_memory_seq_rm(kv_mem, 2, -1, -1);
+                            seq1_guard.active1 = false;
+                            seq1_guard.active2 = false;
+                            n_acc = 1u;
+                            if (pld_stats) {
+                                ++pld_stats->accepted;
+                                ++pld_stats->ngram_accepted;
+                                ++pld_stats->tree_branch_rescues;
+                            }
+                            if (!emit_checked(tgt_0)) {
+                                if (br_len > 1u) {
+                                    (void)llama_memory_seq_rm(kv_mem, 0, cur_pos + 2, -1);
+                                }
+                                cur_pos += 2;
+                                engine.position_ = cur_pos;
+                                done_loop = true;
+                            } else {
+                                for (std::uint32_t kb = 1u; kb <= br_len; ++kb) {
+                                    const float * lg_kb = llama_get_logits_ith(
+                                        engine.context_, static_cast<int32_t>(batch_base + kb));
+                                    if (!lg_kb) throw std::runtime_error("Missing Tree-8 alternate branch logits");
+                                    const llama_token tgt_kb = sample_and_accept_exact(lg_kb);
+                                    if (kb < br_len && pld_stats) {
+                                        ++pld_stats->drafts;
+                                        ++pld_stats->ngram_drafts;
+                                    }
+                                    if (kb < br_len && tgt_kb == br_toks[kb]) {
+                                        ++n_acc;
+                                        if (pld_stats) {
+                                            ++pld_stats->accepted;
+                                            ++pld_stats->ngram_accepted;
+                                        }
+                                        if (!emit_checked(tgt_kb)) {
+                                            (void)llama_memory_seq_rm(
+                                                kv_mem, 0,
+                                                cur_pos + static_cast<llama_pos>(1u + n_acc), -1);
+                                            cur_pos += static_cast<llama_pos>(1u + n_acc);
+                                            engine.position_ = cur_pos;
+                                            done_loop = true;
+                                            break;
+                                        }
+                                    } else {
+                                        if (kb < br_len && pld_stats) {
+                                            ++pld_stats->rejected;
+                                        }
+                                        if (kb < br_len) {
+                                            (void)llama_memory_seq_rm(
+                                                kv_mem, 0,
+                                                cur_pos + static_cast<llama_pos>(1u + n_acc), -1);
+                                        }
+                                        cur_pos += static_cast<llama_pos>(1u + n_acc);
+                                        engine.position_ = cur_pos;
+                                        next_pending = tgt_kb;
+                                        if (!emit_checked(next_pending)) {
+                                            done_loop = true;
+                                        }
+                                        break;
+                                    }
+                                }
+                            }
+                        };
+
                         if (tgt_0 == td.a[0]) {
                             (void)llama_memory_seq_rm(kv_mem, 1, -1, -1);
-                            seq1_guard.active = false;
+                            if (m_c > 0u) (void)llama_memory_seq_rm(kv_mem, 2, -1, -1);
+                            seq1_guard.active1 = false;
+                            seq1_guard.active2 = false;
                             n_acc = 1u;
                             if (pld_stats) {
                                 ++pld_stats->accepted;
@@ -4575,7 +4763,7 @@ struct PrefixCacheHelper {
                             } else {
                                 for (std::uint32_t k = 1u; k <= m_a; ++k) {
                                     const float * lg_k = llama_get_logits_ith(engine.context_, static_cast<int32_t>(k));
-                                    if (!lg_k) throw std::runtime_error("Missing Tree-5 Branch-A logits");
+                                    if (!lg_k) throw std::runtime_error("Missing Tree-8 Branch-A logits");
                                     const llama_token tgt_k = sample_and_accept_exact(lg_k);
                                     if (k < m_a && pld_stats) {
                                         ++pld_stats->drafts;
@@ -4616,70 +4804,14 @@ struct PrefixCacheHelper {
                                 }
                             }
                         } else if (tgt_0 == td.b[0]) {
-                            (void)llama_memory_seq_rm(kv_mem, 0, cur_pos + 1, -1);
-                            llama_memory_seq_cp(kv_mem, 1, 0, cur_pos + 1, cur_pos + 1 + static_cast<llama_pos>(m_b));
-                            (void)llama_memory_seq_rm(kv_mem, 1, -1, -1);
-                            seq1_guard.active = false;
-                            n_acc = 1u;
-                            if (pld_stats) {
-                                ++pld_stats->accepted;
-                                ++pld_stats->ngram_accepted;
-                                ++pld_stats->tree_branch_rescues;
-                            }
-                            if (!emit_checked(tgt_0)) {
-                                if (m_b > 1u) {
-                                    (void)llama_memory_seq_rm(kv_mem, 0, cur_pos + 2, -1);
-                                }
-                                cur_pos += 2;
-                                engine.position_ = cur_pos;
-                                done_loop = true;
-                            } else {
-                                for (std::uint32_t kb = 1u; kb <= m_b; ++kb) {
-                                    const float * lg_kb = llama_get_logits_ith(
-                                        engine.context_, static_cast<int32_t>(m_a + kb));
-                                    if (!lg_kb) throw std::runtime_error("Missing Tree-5 Branch-B logits");
-                                    const llama_token tgt_kb = sample_and_accept_exact(lg_kb);
-                                    if (kb < m_b && pld_stats) {
-                                        ++pld_stats->drafts;
-                                        ++pld_stats->ngram_drafts;
-                                    }
-                                    if (kb < m_b && tgt_kb == td.b[kb]) {
-                                        ++n_acc;
-                                        if (pld_stats) {
-                                            ++pld_stats->accepted;
-                                            ++pld_stats->ngram_accepted;
-                                        }
-                                        if (!emit_checked(tgt_kb)) {
-                                            (void)llama_memory_seq_rm(
-                                                kv_mem, 0,
-                                                cur_pos + static_cast<llama_pos>(1u + n_acc), -1);
-                                            cur_pos += static_cast<llama_pos>(1u + n_acc);
-                                            engine.position_ = cur_pos;
-                                            done_loop = true;
-                                            break;
-                                        }
-                                    } else {
-                                        if (kb < m_b && pld_stats) {
-                                            ++pld_stats->rejected;
-                                        }
-                                        if (kb < m_b) {
-                                            (void)llama_memory_seq_rm(
-                                                kv_mem, 0,
-                                                cur_pos + static_cast<llama_pos>(1u + n_acc), -1);
-                                        }
-                                        cur_pos += static_cast<llama_pos>(1u + n_acc);
-                                        engine.position_ = cur_pos;
-                                        next_pending = tgt_kb;
-                                        if (!emit_checked(next_pending)) {
-                                            done_loop = true;
-                                        }
-                                        break;
-                                    }
-                                }
-                            }
+                            verify_alt_branch(1, td.b, m_b, m_a);
+                        } else if (m_c > 0u && tgt_0 == td.c[0]) {
+                            verify_alt_branch(2, td.c, m_c, m_a + m_b);
                         } else {
                             (void)llama_memory_seq_rm(kv_mem, 1, -1, -1);
-                            seq1_guard.active = false;
+                            if (m_c > 0u) (void)llama_memory_seq_rm(kv_mem, 2, -1, -1);
+                            seq1_guard.active1 = false;
+                            seq1_guard.active2 = false;
                             (void)llama_memory_seq_rm(kv_mem, 0, cur_pos + 1, -1);
                             if (pld_stats) {
                                 ++pld_stats->rejected;
@@ -4693,7 +4825,7 @@ struct PrefixCacheHelper {
                         }
                     }
 
-                    pld.on_verify_result(m_a + m_b, n_acc);
+                    pld.on_verify_result(m_a + m_b + m_c, n_acc);
                     if (pld_stats) {
                         if (n_acc >= 2u) ++pld_stats->multi_accept_steps;
                         if (n_acc >= 3u) ++pld_stats->width4_accept_steps;

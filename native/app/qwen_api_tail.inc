@@ -522,7 +522,7 @@
                     {"configured", mtp_decoder.stats_.configured},
 #if defined(GLIMMER15_NATIVE_TITLE)
                     {"active", mtp_decoder.stats_.configured},
-                    {"mode", "session_suffix_automaton_width5_0vram"},
+                    {"mode", "session_suffix_automaton_tree5_3seq_0vram"},
                     {"session_corpus_tokens", qwen_api_opt::glimmer15_session_drafter().corpus_size()},
 #else
                     {"active", mtp_decoder.active()},
@@ -556,6 +556,20 @@
                         {"uploaded_bytes", c->uploaded_bytes}};
                 }
             }
+#if defined(GLIMMER15_NATIVE_TITLE)
+            {
+                std::uint64_t p1234[4]{};
+                if (qwen_glim_plan1234_stats) {
+                    qwen_glim_plan1234_stats(p1234);
+                }
+                ex["glim_plan1234"] = {
+                    {"fa_subchunks", p1234[0]},
+                    {"gemm_med_64x32", p1234[1]},
+                    {"lut_decode_dispatches", p1234[2]},
+                    {"lut_ready", p1234[3]}
+                };
+            }
+#endif
             return ex;
         };
         std::mutex runtime_status_mutex;
