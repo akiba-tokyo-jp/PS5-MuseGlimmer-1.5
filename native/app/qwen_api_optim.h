@@ -923,6 +923,24 @@ class GlimmerSessionSuffixDrafter {
     }
 
 public:
+    void reset_session() {
+        consec_zero_ = 0u;
+        cooldown_ = 0u;
+        cur_stream_.clear();
+        std::lock_guard<std::mutex> lk(mtx_);
+        corpus_.clear();
+        prev_.clear();
+        prev2_.clear();
+        prev4_.clear();
+        head_.clear();
+        head2_.clear();
+        head4_.clear();
+        last_turn_stream_.clear();
+        boilerplate_end_ = 0u;
+        boilerplate_seeded_ = false;
+        corpus_size_atomic_.store(0u, std::memory_order_relaxed);
+    }
+
     void begin_request(const llama_vocab * vocab, const llama_token * prompt, std::size_t len, std::size_t reserve_extra = 256u) {
         consec_zero_ = 0u;
         cooldown_ = 0u;
@@ -1839,6 +1857,32 @@ public:
         }
         *out_id = static_cast<llama_token>(best_id);
         return true;
+    }
+
+    static llama_token greedy_argmax_with_margin_any(const float * logits, int count, float * out_margin) {
+        if (!logits || count <= 0) throw std::runtime_error("Missing logits for greedy argmax");
+        llama_token gpu_tok = 0;
+        if (try_decode_gpu_argmax_packet(logits, count, &gpu_tok, out_margin)) {
+            return gpu_tok;
+        }
+        float best1 = -std::numeric_limits<float>::infinity();
+        float best2 = -std::numeric_limits<float>::infinity();
+        int best_id = 0;
+        for (int i = 0; i < count; ++i) {
+            const float v = logits[i];
+            if (!std::isfinite(v)) throw std::runtime_error("Non-finite model logits");
+            if (v > best1) {
+                best2 = best1;
+                best1 = v;
+                best_id = i;
+            } else if (v > best2) {
+                best2 = v;
+            }
+        }
+        if (out_margin) {
+            *out_margin = std::isfinite(best2) ? (best1 - best2) : 0.0f;
+        }
+        return static_cast<llama_token>(best_id);
     }
 
     static llama_token greedy_argmax(const float * logits, int count) {
@@ -3682,7 +3726,8 @@ struct PrefixCacheHelper {
                         std::uint32_t context_tokens,
                         const std::string & rendered_prefix,
                         std::uint32_t max_out = 2u,
-                        const std::string & rendered_system_prefix = "") {
+                        const std::string & rendered_system_prefix = "",
+                        bool force_cold = false) {
         engine.require_healthy();
         if (engine.speculative_stats_.enabled && (engine.ready_ || engine.speculative_bonus_ready_)) {
             throw std::invalid_argument("A speculative request cannot prefill again before cleanup");
@@ -3714,25 +3759,27 @@ struct PrefixCacheHelper {
 
             // 1. Check exact full-prompt match first
             qwen_api_opt::PrefixSlot * exact_cand = nullptr;
-            for (auto & s : slots_) {
-                if (s.valid && s.has_logits && s.tokens == engine.prompt_) {
-                    if (!exact_cand || s.last_used > exact_cand->last_used) {
-                        exact_cand = &s;
-                    }
-                }
-            }
-            if (!exact_cand && ssd_enabled_) {
-                int best_ssd_exact = -1;
-                for (std::size_t si = 0; si < kMaxSsdSlots; ++si) {
-                    const auto & se = ssd_index_[si];
-                    if (se.valid && se.has_logits && se.tokens == engine.prompt_) {
-                        if (best_ssd_exact < 0 || se.last_used > ssd_index_[std::size_t(best_ssd_exact)].last_used) {
-                            best_ssd_exact = static_cast<int>(si);
+            if (!force_cold) {
+                for (auto & s : slots_) {
+                    if (s.valid && s.has_logits && s.tokens == engine.prompt_) {
+                        if (!exact_cand || s.last_used > exact_cand->last_used) {
+                            exact_cand = &s;
                         }
                     }
                 }
-                if (best_ssd_exact >= 0) {
-                    exact_cand = promote_ssd_slot_to_ram(static_cast<std::size_t>(best_ssd_exact));
+                if (!exact_cand && ssd_enabled_) {
+                    int best_ssd_exact = -1;
+                    for (std::size_t si = 0; si < kMaxSsdSlots; ++si) {
+                        const auto & se = ssd_index_[si];
+                        if (se.valid && se.has_logits && se.tokens == engine.prompt_) {
+                            if (best_ssd_exact < 0 || se.last_used > ssd_index_[std::size_t(best_ssd_exact)].last_used) {
+                                best_ssd_exact = static_cast<int>(si);
+                            }
+                        }
+                    }
+                    if (best_ssd_exact >= 0) {
+                        exact_cand = promote_ssd_slot_to_ram(static_cast<std::size_t>(best_ssd_exact));
+                    }
                 }
             }
             if (exact_cand) {
@@ -3766,7 +3813,7 @@ struct PrefixCacheHelper {
             qwen_api_opt::PrefixSlot * part_cand = nullptr;
 
 #if defined(GLIMMER15_NATIVE_TITLE)
-            {
+            if (!force_cold) {
                 std::size_t live_lcp = 0u;
                 if (!live_kv_tokens_.empty() && prompt_len > 1u) {
                     const std::size_t max_cmp = std::min<std::size_t>(live_kv_tokens_.size(), prompt_len - 1u);
@@ -3887,7 +3934,7 @@ struct PrefixCacheHelper {
             }
 #endif
 
-            if (!used_live_kv) {
+            if (!force_cold && !used_live_kv) {
                 for (std::size_t idx = 0; idx < kMaxSlots; ++idx) {
                     auto & s = slots_[idx];
                     const int ii = static_cast<int>(idx);
@@ -4010,7 +4057,7 @@ struct PrefixCacheHelper {
                     snap_pos = cand_snap;
                 }
             }
-            bool want_prefix_capture = (snap_pos > 0);
+            bool want_prefix_capture = (!force_cold && snap_pos > 0);
             int snap_slot_idx = (protected_sys_slot_idx >= 0) ? protected_sys_slot_idx : restored_slot_idx;
             if (want_prefix_capture) {
                 for (std::size_t i = 0; i < kMaxSlots; ++i) {
@@ -4039,7 +4086,7 @@ struct PrefixCacheHelper {
                     tail_canon_pos = cand_tail;
                 }
             }
-            bool want_tail_capture = (tail_canon_pos > 0);
+            bool want_tail_capture = (!force_cold && tail_canon_pos > 0);
             int tail_slot_idx = -1;
             if (want_tail_capture) {
                 for (std::size_t i = 0; i < kMaxSlots; ++i) {
@@ -4185,7 +4232,7 @@ struct PrefixCacheHelper {
                     }
                 }
             }
-            if (context_tokens <= 4096u || prompt_len <= 1024u) {
+            if (!force_cold && (context_tokens <= 4096u || prompt_len <= 1024u)) {
                 const bool full_canon_32 = cur_canonical_32 && ((prompt_len % chunk) == 0) && is_kpool_aligned(prompt_len);
                 active_full_idx_ = upsert_slot(
                     engine, engine.prompt_.data(), prompt_len, true, 2, full_canon_32,
@@ -4320,7 +4367,9 @@ struct PrefixCacheHelper {
         bool & stopped_eos,
         bool & stopped_cancel,
         const std::string & gbnf_grammar = "",
-        qwen_api_opt::MtpSpeculativeStats * pld_stats = nullptr)
+        qwen_api_opt::MtpSpeculativeStats * pld_stats = nullptr,
+        std::uint8_t spec_mode = 2u,
+        std::function<void(std::int32_t, float, std::uint8_t, std::uint8_t)> on_trace = nullptr)
     {
 #if __has_include("llama-ext.h")
         engine.require_healthy();
@@ -4379,10 +4428,14 @@ struct PrefixCacheHelper {
                 }
                 constexpr llama_token kGlimmerEomTokenId = 200007;
 
-                auto sample_and_accept_exact = [&](const float * lg) -> llama_token {
+                auto sample_and_accept_exact = [&](const float * lg, float * out_margin = nullptr) -> llama_token {
                     if (!gram_guard.chain) {
+                        if (out_margin) {
+                            return qwen_api_opt::MtpSpeculativeDecoder::greedy_argmax_with_margin_any(lg, n_vocab, out_margin);
+                        }
                         return qwen_api_opt::MtpSpeculativeDecoder::greedy_argmax(lg, n_vocab);
                     }
+                    if (out_margin) *out_margin = 0.0f;
                     llama_token tok_id = LLAMA_TOKEN_NULL;
                     constexpr std::size_t kShortlistK = 64u;
                     if (static_cast<std::size_t>(n_vocab) > kShortlistK) {
@@ -4444,14 +4497,23 @@ struct PrefixCacheHelper {
                 };
 
                 auto & pld = qwen_api_opt::glimmer15_session_drafter();
-                pld.begin_request(engine.vocabulary_, engine.prompt_.data(), engine.prompt_.size(), max_out + 8u);
+                const bool allow_suffix_spec = (spec_mode >= 1u);
+                const bool allow_eagle_spec  = (spec_mode >= 2u);
+                if (allow_suffix_spec) {
+                    pld.begin_request(engine.vocabulary_, engine.prompt_.data(), engine.prompt_.size(), max_out + 8u);
+                }
                 std::uint32_t generated = 0u;
-                auto emit_checked = [&](llama_token tid) -> bool {
+                auto emit_checked = [&](llama_token tid, float tr_margin, std::uint8_t tr_cols, std::uint8_t tr_src) -> bool {
                     if (llama_vocab_is_eog(engine.vocabulary_, tid)) {
                         stopped_eos = true;
                         return false;
                     }
-                    pld.on_emitted(tid);
+                    if (allow_suffix_spec) {
+                        pld.on_emitted(tid);
+                    }
+                    if (on_trace && generated < 2048u) {
+                        on_trace(static_cast<std::int32_t>(tid), tr_margin, tr_cols, tr_src);
+                    }
                     std::string piece = render_tok(tid);
                     ++generated;
                     emit_token(tid, piece);
@@ -4462,18 +4524,19 @@ struct PrefixCacheHelper {
                     return generated < max_out;
                 };
 
-                llama_token pending_tok = sample_and_accept_exact(cur_logits);
+                float init_margin = 0.0f;
+                llama_token pending_tok = sample_and_accept_exact(cur_logits, on_trace ? &init_margin : nullptr);
                 const bool prefill_ran_gpu = !engine.restored_logits_active_;
                 engine.restored_logits_active_ = false;
                 engine.pending_ = LLAMA_TOKEN_NULL;
                 llama_pos cur_pos = engine.position_;
-                if (!emit_checked(pending_tok)) {
+                if (!emit_checked(pending_tok, init_margin, 0u, 0u)) {
                     return true;
                 }
 
                 bool eagle_ready = false;
 #if defined(__ELF__)
-                if (qwen_glim_eagle1l_is_ready && qwen_glim_eagle1l_reset_kv && qwen_glim_eagle1l_draft) {
+                if (allow_eagle_spec && qwen_glim_eagle1l_is_ready && qwen_glim_eagle1l_reset_kv && qwen_glim_eagle1l_draft) {
                     eagle_ready = qwen_glim_eagle1l_is_ready();
                     if (eagle_ready) {
                         qwen_glim_eagle1l_reset_kv();
@@ -4565,7 +4628,7 @@ struct PrefixCacheHelper {
                 while (generated < max_out && std::uint64_t(cur_pos) + 1u <= n_ctx_live) {
                     const std::uint32_t rem_out = max_out - generated;
                     const std::uint32_t rem_ctx = static_cast<std::uint32_t>(n_ctx_live - std::uint32_t(cur_pos));
-                    const std::uint32_t max_draft = (rem_out > 1u && rem_ctx > 1u)
+                    const std::uint32_t max_draft = (allow_suffix_spec && rem_out > 1u && rem_ctx > 1u)
                         ? std::min<std::uint32_t>({4u, rem_out - 1u, rem_ctx - 1u})
                         : 0u;
                     bool can_prune_swa_64k = false;
@@ -4675,13 +4738,14 @@ struct PrefixCacheHelper {
                         qwen_app_protection_commit();
                         const float * lg = llama_get_logits_ith(engine.context_, 0);
                         if (!lg) throw std::runtime_error("Missing target decode logits");
-                        pending_tok = sample_and_accept_exact(lg);
+                        float step_margin = 0.0f;
+                        pending_tok = sample_and_accept_exact(lg, on_trace ? &step_margin : nullptr);
                         if (eagle_ready) {
                             eagle_avail_taps = 1u;
                             eagle_tap_cols[0] = 0u;
                             eagle_ver_toks[0] = static_cast<std::int32_t>(pending_tok);
                         }
-                        if (!emit_checked(pending_tok)) break;
+                        if (!emit_checked(pending_tok, step_margin, 1u, 0u)) break;
                         continue;
                     }
 
@@ -4762,9 +4826,12 @@ struct PrefixCacheHelper {
                                 ++pld_stats->tree_branch_steps;
                             }
 
+                            const std::uint8_t tree_cols = static_cast<std::uint8_t>(1u + m_a + m_b + m_c);
+                            const std::uint8_t draft_src_tag = drafted_by_eagle ? 2u : 1u;
                             const float * lg_0 = llama_get_logits_ith(engine.context_, 0);
                             if (!lg_0) throw std::runtime_error("Missing Tree-8 root logits");
-                            const llama_token tgt_0 = sample_and_accept_exact(lg_0);
+                            float mg_0 = 0.0f;
+                            const llama_token tgt_0 = sample_and_accept_exact(lg_0, on_trace ? &mg_0 : nullptr);
                             if (pld_stats) {
                                 ++pld_stats->drafts;
                                 if (drafted_by_eagle) ++pld_stats->eagle_drafts;
@@ -4786,7 +4853,7 @@ struct PrefixCacheHelper {
                                     else ++pld_stats->ngram_accepted;
                                     ++pld_stats->tree_branch_rescues;
                                 }
-                                if (!emit_checked(tgt_0)) {
+                                if (!emit_checked(tgt_0, mg_0, tree_cols, draft_src_tag)) {
                                     if (br_len > 1u) {
                                         (void)llama_memory_seq_rm(kv_mem, 0, cur_pos + 2, -1);
                                     }
@@ -4798,7 +4865,8 @@ struct PrefixCacheHelper {
                                         const float * lg_kb = llama_get_logits_ith(
                                             engine.context_, static_cast<int32_t>(batch_base + kb));
                                         if (!lg_kb) throw std::runtime_error("Missing Tree-8 alternate branch logits");
-                                        const llama_token tgt_kb = sample_and_accept_exact(lg_kb);
+                                        float mg_kb = 0.0f;
+                                        const llama_token tgt_kb = sample_and_accept_exact(lg_kb, on_trace ? &mg_kb : nullptr);
                                         if (kb < br_len && pld_stats) {
                                             ++pld_stats->drafts;
                                             if (drafted_by_eagle) ++pld_stats->eagle_drafts;
@@ -4811,7 +4879,7 @@ struct PrefixCacheHelper {
                                                 if (drafted_by_eagle) ++pld_stats->eagle_accepted;
                                                 else ++pld_stats->ngram_accepted;
                                             }
-                                            if (!emit_checked(tgt_kb)) {
+                                            if (!emit_checked(tgt_kb, mg_kb, tree_cols, draft_src_tag)) {
                                                 (void)llama_memory_seq_rm(
                                                     kv_mem, 0,
                                                     cur_pos + static_cast<llama_pos>(1u + n_acc), -1);
@@ -4832,7 +4900,7 @@ struct PrefixCacheHelper {
                                             cur_pos += static_cast<llama_pos>(1u + n_acc);
                                             engine.position_ = cur_pos;
                                             next_pending = tgt_kb;
-                                            if (!emit_checked(next_pending)) {
+                                            if (!emit_checked(next_pending, mg_kb, tree_cols, 3u)) {
                                                 done_loop = true;
                                             }
                                             break;
@@ -4853,7 +4921,7 @@ struct PrefixCacheHelper {
                                     if (drafted_by_eagle) ++pld_stats->eagle_accepted;
                                     else ++pld_stats->ngram_accepted;
                                 }
-                                if (!emit_checked(tgt_0)) {
+                                if (!emit_checked(tgt_0, mg_0, tree_cols, draft_src_tag)) {
                                     if (m_a > 1u) {
                                         (void)llama_memory_seq_rm(kv_mem, 0, cur_pos + 2, -1);
                                     }
@@ -4864,7 +4932,8 @@ struct PrefixCacheHelper {
                                     for (std::uint32_t k = 1u; k <= m_a; ++k) {
                                         const float * lg_k = llama_get_logits_ith(engine.context_, static_cast<int32_t>(k));
                                         if (!lg_k) throw std::runtime_error("Missing Tree-8 Branch-A logits");
-                                        const llama_token tgt_k = sample_and_accept_exact(lg_k);
+                                        float mg_k = 0.0f;
+                                        const llama_token tgt_k = sample_and_accept_exact(lg_k, on_trace ? &mg_k : nullptr);
                                         if (k < m_a && pld_stats) {
                                             ++pld_stats->drafts;
                                             if (drafted_by_eagle) ++pld_stats->eagle_drafts;
@@ -4877,7 +4946,7 @@ struct PrefixCacheHelper {
                                                 if (drafted_by_eagle) ++pld_stats->eagle_accepted;
                                                 else ++pld_stats->ngram_accepted;
                                             }
-                                            if (!emit_checked(tgt_k)) {
+                                            if (!emit_checked(tgt_k, mg_k, tree_cols, draft_src_tag)) {
                                                 (void)llama_memory_seq_rm(
                                                     kv_mem, 0,
                                                     cur_pos + static_cast<llama_pos>(1u + n_acc), -1);
@@ -4898,7 +4967,7 @@ struct PrefixCacheHelper {
                                             cur_pos += static_cast<llama_pos>(1u + n_acc);
                                             engine.position_ = cur_pos;
                                             next_pending = tgt_k;
-                                            if (!emit_checked(next_pending)) {
+                                            if (!emit_checked(next_pending, mg_k, tree_cols, 3u)) {
                                                 done_loop = true;
                                             }
                                             break;
@@ -4923,7 +4992,7 @@ struct PrefixCacheHelper {
                                 cur_pos += 1;
                                 engine.position_ = cur_pos;
                                 next_pending = tgt_0;
-                                if (!emit_checked(next_pending)) {
+                                if (!emit_checked(next_pending, mg_0, tree_cols, 3u)) {
                                     done_loop = true;
                                 }
                             }
@@ -4951,10 +5020,13 @@ struct PrefixCacheHelper {
                         llama_synchronize(engine.context_);
                         qwen_app_protection_commit();
 
+                        const std::uint8_t lin_cols = static_cast<std::uint8_t>(1u + m_a);
+                        const std::uint8_t lin_src_tag = drafted_by_eagle ? 2u : 1u;
                         for (std::uint32_t k = 0u; k <= m_a; ++k) {
                             const float * lg_k = llama_get_logits_ith(engine.context_, static_cast<int32_t>(k));
                             if (!lg_k) throw std::runtime_error("Missing PLD verification logits");
-                            const llama_token tgt_k = sample_and_accept_exact(lg_k);
+                            float mg_k = 0.0f;
+                            const llama_token tgt_k = sample_and_accept_exact(lg_k, on_trace ? &mg_k : nullptr);
                             if (k < m_a && pld_stats) {
                                 ++pld_stats->drafts;
                                 if (drafted_by_eagle) ++pld_stats->eagle_drafts;
@@ -4967,7 +5039,7 @@ struct PrefixCacheHelper {
                                     if (drafted_by_eagle) ++pld_stats->eagle_accepted;
                                     else ++pld_stats->ngram_accepted;
                                 }
-                                if (!emit_checked(tgt_k)) {
+                                if (!emit_checked(tgt_k, mg_k, lin_cols, lin_src_tag)) {
                                     (void)llama_memory_seq_rm(
                                         kv_mem, 0,
                                         cur_pos + static_cast<llama_pos>(1u + n_acc), -1);
@@ -4988,7 +5060,7 @@ struct PrefixCacheHelper {
                                 cur_pos += static_cast<llama_pos>(1u + n_acc);
                                 engine.position_ = cur_pos;
                                 next_pending = tgt_k;
-                                if (!emit_checked(next_pending)) {
+                                if (!emit_checked(next_pending, mg_k, lin_cols, 3u)) {
                                     done_loop = true;
                                 }
                                 break;
@@ -5150,6 +5222,7 @@ struct PrefixCacheHelper {
         (void)engine; (void)max_out; (void)n_ctx_live;
         (void)is_cancelled; (void)emit_token; (void)reset_flops_cap;
         (void)stopped_eos; (void)stopped_cancel; (void)gbnf_grammar; (void)pld_stats;
+        (void)spec_mode; (void)on_trace;
         return false;
 #endif
     }

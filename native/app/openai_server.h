@@ -99,6 +99,16 @@ struct ApiRequest {
     bool include_usage = false;
     std::vector<std::string> stop;
     std::int64_t created = 0;
+    std::uint8_t ps5_spec_mode = 2; // 0 = off (Mode A), 1 = suffix_only (Mode B), 2 = suffix_plus_eagle (Mode C)
+    bool ps5_reset_session = false;
+    bool ps5_return_token_trace = false;
+};
+
+struct Ps5TokenTraceEntry {
+    std::int32_t id = 0;
+    float margin = 0.0f;
+    std::uint8_t batch_cols = 0;
+    std::uint8_t src = 0;
 };
 
 struct ApiJob {
@@ -117,6 +127,7 @@ struct ApiJob {
     std::string finish_reason = "stop";
     qwen_app::Metrics metrics;
     std::deque<std::string> sse_chunks;
+    std::vector<Ps5TokenTraceEntry> ps5_token_trace;
 };
 
 using ExecuteFn = std::function<void(
@@ -552,6 +563,33 @@ inline void serve_openai_api(
                 job->req.max_tokens = std::min<std::uint32_t>(is_chat ? 16384u : 512u, n_ctx);
             }
             job->req.stop = parse_stop(body);
+            if (body.contains("ps5_spec_mode") && !body["ps5_spec_mode"].is_null()) {
+                if (!body["ps5_spec_mode"].is_string()) {
+                    throw std::invalid_argument("ps5_spec_mode must be a string (off | suffix | eagle)");
+                }
+                const auto sm = body["ps5_spec_mode"].get<std::string>();
+                if (sm == "off" || sm == "none" || sm == "A") {
+                    job->req.ps5_spec_mode = 0u;
+                } else if (sm == "suffix" || sm == "B") {
+                    job->req.ps5_spec_mode = 1u;
+                } else if (sm == "eagle" || sm == "hybrid" || sm == "C") {
+                    job->req.ps5_spec_mode = 2u;
+                } else {
+                    throw std::invalid_argument("Unsupported ps5_spec_mode: " + sm);
+                }
+            }
+            if (body.contains("ps5_reset_session") && !body["ps5_reset_session"].is_null()) {
+                if (!body["ps5_reset_session"].is_boolean()) {
+                    throw std::invalid_argument("ps5_reset_session must be a boolean");
+                }
+                job->req.ps5_reset_session = body["ps5_reset_session"].get<bool>();
+            }
+            if (body.contains("ps5_return_token_trace") && !body["ps5_return_token_trace"].is_null()) {
+                if (!body["ps5_return_token_trace"].is_boolean()) {
+                    throw std::invalid_argument("ps5_return_token_trace must be a boolean");
+                }
+                job->req.ps5_return_token_trace = body["ps5_return_token_trace"].get<bool>();
+            }
 
             if (is_chat) {
                 if (!body.contains("messages")) {
@@ -861,6 +899,20 @@ inline void serve_openai_api(
                 {"usage", make_usage(job->metrics)},
                 {"timings", make_timings(job->metrics)}
             };
+        }
+        if (job->req.ps5_return_token_trace) {
+            payload["ps5_spec_mode"] =
+                (job->req.ps5_spec_mode == 0u) ? "off" : ((job->req.ps5_spec_mode == 1u) ? "suffix" : "eagle");
+            Json tr = Json::array();
+            for (const auto & e : job->ps5_token_trace) {
+                tr.push_back({
+                    {"id", e.id},
+                    {"margin", e.margin},
+                    {"cols", e.batch_cols},
+                    {"src", e.src}
+                });
+            }
+            payload["ps5_token_trace"] = std::move(tr);
         }
         res.set_content(safe_json_dump(payload), "application/json; charset=utf-8");
     };

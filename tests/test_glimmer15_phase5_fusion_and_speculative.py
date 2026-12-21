@@ -856,10 +856,13 @@ class Glimmer15Phase5FusionAndSpeculativeTest(unittest.TestCase):
             self.assertNotIn("f16vec2 b0_lo", comp)
             self.assertIn("dot(b0[c],", comp)
 
-        # Plan B: Q4AM Top-2 + gap23 decoder, 64K SWA masked-cell pruning for Unified-KV Tree-5, and dead EMA rejection gate fix
-        self.assertIn("float * out_gap23", eagle_text)
+        # Plan B: Q4AM Top-2 decoder (dead out_gap23 removed), 64K SWA masked-cell pruning for Unified-KV Tree-5, and EMA rejection gate fix
+        self.assertNotIn("out_gap23", eagle_text)
+        self.assertNotIn("gap23_0", eagle_text)
+        self.assertIn("eg.subctx.reset();", eagle_text)
         self.assertIn("qwen_context_iswa_prune_swa_before", glim_build_text)
         self.assertIn("eagle_consec_reject >= 4u && eagle_acc_ema < 0.40f", optim_text)
+        self.assertIn("ps5_spec_mode", (ROOT / "native/app/openai_server.h").read_text(encoding="utf-8"))
 
         # Plan C & D: Cached KQ mask row staging (0 WC reads), 32-q FA Direct-RAM protection, prefill 1024-node cap, persistent Eagle cmd_pool
         self.assertIn("tl_kq_row_cache_bytes", glim_build_text)
@@ -970,7 +973,7 @@ class Glimmer15Phase5FusionAndSpeculativeTest(unittest.TestCase):
                         assert(best_ref == best_pk);
                     }}
 
-                    // 2. Plan B Q4AM Top-2 + exact gap23 dominance verification (including same-WG collision rejection)
+                    // 2. Plan B Q4AM Top-2 + margin verification (including same-WG collision margin accuracy)
                     std::vector<uint32_t> pkt(1088, 0u);
                     pkt[0] = 0x5134414Du; pkt[1] = 0x34514D41u; pkt[2] = 202048u; pkt[3] = 0xA55AA55Au;
                     auto set_wg = [&](uint32_t wg, float v1, float v2, int32_t id) {{
@@ -980,23 +983,21 @@ class Glimmer15Phase5FusionAndSpeculativeTest(unittest.TestCase):
                         pkt[4u + wg * 4u + 3u] = 0u;
                     }};
                     for (uint32_t wg = 0u; wg < 256u; ++wg) set_wg(wg, 10.0f, 9.0f, int32_t(wg * 4u));
-                    // Bimodal split across WG 17 (31.0) and WG 99 (27.5), while all other tokens <= 16.0 -> gap23 = 11.5
+                    // Bimodal split across WG 17 (31.0) and WG 99 (27.5) -> margin = 3.5
                     set_wg(17u, 31.0f, 15.0f, 1234);
                     set_wg(99u, 27.5f, 16.0f, 5678);
                     set_wg(42u, 15.8f, 12.0f, 9012);
                     int32_t t1 = -1, t2 = -1;
-                    float m0 = 0.0f, g23 = 0.0f;
-                    assert(qwen_glim_decode_q4am_top2(pkt.data(), 202048u, &t1, &t2, &m0, &g23));
+                    float m0 = 0.0f;
+                    assert(qwen_glim_decode_q4am_top2(pkt.data(), 202048u, &t1, &t2, &m0));
                     assert(t1 == 1234 && t2 == 5678);
                     assert(std::abs(m0 - 3.5f) < 1e-5f);
-                    assert(std::abs(g23 - 11.5f) < 1e-5f);
 
-                    // Same-WG collision: runner-up 29.0 hides inside WG 17's v2, while WG 99 only has 20.0 -> gap23 = -9.0 < 0!
+                    // Same-WG collision: runner-up 29.0 inside WG 17's v2 still yields exact margin = 2.0!
                     set_wg(17u, 31.0f, 29.0f, 1234);
                     set_wg(99u, 20.0f, 16.0f, 5678);
-                    assert(qwen_glim_decode_q4am_top2(pkt.data(), 202048u, &t1, &t2, &m0, &g23));
+                    assert(qwen_glim_decode_q4am_top2(pkt.data(), 202048u, &t1, &t2, &m0));
                     assert(std::abs(m0 - 2.0f) < 1e-5f);
-                    assert(g23 < 0.0f);
 
                     // 3. Plan C KQ-mask L1/L2 cached staging bit-exactness & 0-destination-read proof at n_kv=4096, Tree-8 + prefill
                     const int n_kv = 4096;

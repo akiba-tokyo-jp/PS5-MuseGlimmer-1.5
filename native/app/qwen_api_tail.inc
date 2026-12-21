@@ -731,8 +731,19 @@
                 n_ctx_live - prompt_tokens);
 
             const auto t_pre = qwen_app::ProfileClock::now();
+            bool force_cold_prefill = false;
+#if defined(GLIMMER15_NATIVE_TITLE)
+            if (job->req.ps5_reset_session) {
+                force_cold_prefill = true;
+                prefix_cache.invalidate_live_kv();
+                qwen_api_opt::glimmer15_session_drafter().reset_session();
+                if (qwen_glim_eagle1l_reset_kv) {
+                    qwen_glim_eagle1l_reset_kv();
+                }
+            }
+#endif
             prefix_cache.prefill_cached(
-                *engine, n_ctx_live, job->req.rendered_prefix, max_out, job->req.rendered_system_prefix);
+                *engine, n_ctx_live, job->req.rendered_prefix, max_out, job->req.rendered_system_prefix, force_cold_prefill);
             job->metrics.prefill_ms = double(qwen_app::profile_elapsed_ns(t_pre)) / 1e6;
             qwen_app_route_phase(true);
             publish_runtime_status();
@@ -778,6 +789,14 @@
                 }
 
                 if (!ran_mtp) {
+                    std::function<void(std::int32_t, float, std::uint8_t, std::uint8_t)> trace_cb = nullptr;
+                    if (job->req.ps5_return_token_trace) {
+                        job->ps5_token_trace.clear();
+                        job->ps5_token_trace.reserve(std::min<std::uint32_t>(max_out, 2048u));
+                        trace_cb = [&job](std::int32_t tid, float mg, std::uint8_t cols, std::uint8_t src) {
+                            job->ps5_token_trace.push_back(qwen_api::Ps5TokenTraceEntry{ tid, mg, cols, src });
+                        };
+                    }
                     const bool ran_target_greedy = qwen_app::PrefixCacheHelper::generate_target_only(
                         *engine,
                         max_out,
@@ -792,7 +811,9 @@
                         stopped_eos,
                         stopped_cancel,
                         job->req.gbnf_grammar,
-                        &mtp_decoder.stats_);
+                        &mtp_decoder.stats_,
+                        job->req.ps5_spec_mode,
+                        std::move(trace_cb));
                     if (!ran_target_greedy) {
                         for (std::uint32_t step = 0; step < max_out; ++step) {
                             if (job->cancelled.load() || job->disconnected.load()) {
@@ -818,10 +839,14 @@
                 }
             }
 #if defined(GLIMMER15_NATIVE_TITLE)
-            if (!stopped_cancel && !generated_ids.empty() && n_ctx_live <= 4096u) {
+            if (!stopped_cancel && !job->req.ps5_reset_session && !generated_ids.empty() && n_ctx_live <= 4096u) {
                 (void)prefix_cache.capture_turn_end(*engine, generated_ids, n_ctx_live);
             }
             prefix_cache.finish_request(*engine, generated_ids, stopped_cancel);
+            if (job->req.ps5_reset_session) {
+                prefix_cache.invalidate_live_kv();
+                llama_memory_clear(llama_get_memory(context), true);
+            }
 #else
             if (!stopped_cancel && !generated_ids.empty()) {
                 (void)prefix_cache.capture_turn_end(*engine, generated_ids, n_ctx_live);
