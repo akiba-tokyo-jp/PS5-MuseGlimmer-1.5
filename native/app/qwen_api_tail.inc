@@ -545,6 +545,8 @@
                     {"eagle1l_loaded", (qwen_glim_eagle1l_is_ready ? qwen_glim_eagle1l_is_ready() : false)},
                     {"eagle_drafts", mtp_decoder.stats_.eagle_drafts},
                     {"eagle_accepted", mtp_decoder.stats_.eagle_accepted},
+                    {"loop_escapes", mtp_decoder.stats_.loop_escapes},
+                    {"thought_loop_closures", mtp_decoder.stats_.thought_loop_closures},
 #else
                     {"active", mtp_decoder.active()},
 #endif
@@ -774,7 +776,7 @@
                 };
 
                 bool ran_mtp = false;
-                if (job->req.gbnf_grammar.empty() && mtp_decoder.is_synced_at(llama_pos(prompt_tokens))) {
+                if (job->req.gbnf_grammar.empty() && job->req.sampling.is_pure_greedy() && mtp_decoder.is_synced_at(llama_pos(prompt_tokens))) {
                     ran_mtp = qwen_app::PrefixCacheHelper::generate_with_mtp(
                         *engine,
                         mtp_decoder,
@@ -813,7 +815,9 @@
                         job->req.gbnf_grammar,
                         &mtp_decoder.stats_,
                         job->req.ps5_spec_mode,
-                        std::move(trace_cb));
+                        std::move(trace_cb),
+                        job->req.sampling,
+                        job->req.seq_num);
                     if (!ran_target_greedy) {
                         for (std::uint32_t step = 0; step < max_out; ++step) {
                             if (job->cancelled.load() || job->disconnected.load()) {

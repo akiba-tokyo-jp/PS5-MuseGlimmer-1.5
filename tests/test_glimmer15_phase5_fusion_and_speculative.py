@@ -1101,6 +1101,157 @@ class Glimmer15Phase5FusionAndSpeculativeTest(unittest.TestCase):
             rr = subprocess.run([str(exe)], capture_output=True, text=True)
             self.assertEqual(rr.returncode, 0, rr.stderr)
 
+    def test_loop_breaker_and_softcapped_sampling_controller_cpp20(self) -> None:
+        cxx = shutil.which("clang++") or shutil.which("g++")
+        if not cxx:
+            self.skipTest("Host C++20 compiler not available")
+        hdr = ROOT / "native/glimmer15/glimmer15_loop_and_sampler.h"
+        self.assertTrue(hdr.is_file())
+
+        with tempfile.TemporaryDirectory() as td:
+            tdir = Path(td)
+            src = tdir / "test_loop_sampler.cpp"
+            exe = tdir / "test_loop_sampler"
+            src.write_text(
+                r"""
+                #include "glimmer15_loop_and_sampler.h"
+                #include <cassert>
+                #include <cmath>
+                #include <string>
+                #include <vector>
+
+                int main() {
+                    using namespace glimmer15;
+                    constexpr int V = 2048;
+
+                    // 1. Verify exact Muse-Glimmer-1.5 softcap scaling (20 * tanh(0.196116135 * x / 20)) & repeat_penalty
+                    {
+                        GlimmerSamplingParams p{};
+                        p.temperature = 0.0f;
+                        p.repeat_penalty = 1.5f;
+                        p.repeat_last_n = 64;
+                        GlimmerSamplerAndLoopController ctrl;
+                        ctrl.reset(p, V, 42u);
+                        assert(!ctrl.allow_speculative_drafting());
+
+                        std::vector<float> lg(V, -50.0f);
+                        lg[100] = 60.0f; // softcap ~ 20*tanh(0.58835) = 10.574 -> / 1.5 = 7.049 when penalized
+                        lg[101] = 52.0f; // softcap ~ 20*tanh(0.50990) = 9.398  -> wins once 100 is penalized!
+
+                        const int t0 = ctrl.sample_from_full_or_q4am(lg.data(), V);
+                        assert(t0 == 100);
+                        ctrl.on_token_emitted(t0, "tok100", false, false);
+
+                        const int t1 = ctrl.sample_from_full_or_q4am(lg.data(), V);
+                        assert(t1 == 101);
+                    }
+
+                    // 2. Verify temperature + top_k + top_p sampling stays strictly within top_k
+                    {
+                        GlimmerSamplingParams p{};
+                        p.temperature = 1.0f;
+                        p.top_k = 3;
+                        p.top_p = 0.95f;
+                        p.seed = 12345u;
+                        GlimmerSamplerAndLoopController ctrl;
+                        ctrl.reset(p, V, 7u);
+
+                        std::vector<float> lg(V, -20.0f);
+                        lg[10] = 45.0f;
+                        lg[20] = 44.0f;
+                        lg[30] = 43.0f;
+                        lg[40] = 35.0f; // 4th rank -> excluded by top_k = 3!
+                        int seen10 = 0, seen20 = 0, seen30 = 0;
+                        for (int step = 0; step < 64; ++step) {
+                            const int s = ctrl.sample_from_full_or_q4am(lg.data(), V);
+                            assert(s == 10 || s == 20 || s == 30);
+                            if (s == 10) ++seen10;
+                            if (s == 20) ++seen20;
+                            if (s == 30) ++seen30;
+                        }
+                        assert(seen10 > 0 && seen20 > 0 && seen30 > 0);
+                    }
+
+                    // 3. Verify ATEM `to=self` 16-token draft-rewrite loop detection, continuation ban, and 2nd-loop `<|eom|>` closure
+                    {
+                        GlimmerSamplingParams p{}; // default greedy + loop_breaker = true
+                        GlimmerSamplerAndLoopController ctrl;
+                        ctrl.reset(p, 202048, 1u);
+                        assert(ctrl.allow_speculative_drafting());
+
+                        // Enter ATEM `to=self` reasoning channel
+                        ctrl.on_token_emitted(301, " to=self", false, false);
+                        ctrl.on_token_emitted(302, "<|message|>", false, false);
+                        assert(ctrl.in_self_thought());
+
+                        // Emit a 20-token draft sentence [500..519], then "No. Let's rewrite:" [600..604]
+                        for (int i = 0; i < 20; ++i) {
+                            assert(ctrl.on_token_emitted(500 + i, "w", false, false) == GlimmerLoopAction::None);
+                        }
+                        for (int i = 0; i < 5; ++i) {
+                            assert(ctrl.on_token_emitted(600 + i, "n", false, false) == GlimmerLoopAction::None);
+                        }
+
+                        // Start repeating the same draft [500..515]: at i=15 (16th matching token), EscapeBatch MUST fire
+                        // and ban continuation token 516!
+                        GlimmerLoopAction act1 = GlimmerLoopAction::None;
+                        for (int i = 0; i < 16; ++i) {
+                            act1 = ctrl.on_token_emitted(500 + i, "w", false, false);
+                        }
+                        assert(act1 == GlimmerLoopAction::EscapeBatch);
+                        assert(!ctrl.allow_speculative_drafting());
+
+                        // Even if token 516 has overwhelmingly highest raw logit, it MUST be banned on the immediate escape step!
+                        std::vector<float> lg(2048, -30.0f);
+                        lg[516] = 200.0f;
+                        lg[777] = 10.0f;
+                        const int escaped_tok = ctrl.sample_from_full_or_q4am(lg.data(), 2048);
+                        assert(escaped_tok != 516);
+                        assert(escaped_tok == 777);
+
+                        // Advance cooldown (>= 10 tokens) and simulate a 2nd `to=self` draft loop -> MUST trigger ForceCloseThought!
+                        for (int i = 0; i < 12; ++i) {
+                            ctrl.on_token_emitted(800 + i, "x", false, false);
+                        }
+                        GlimmerLoopAction act2 = GlimmerLoopAction::None;
+                        for (int i = 0; i < 16; ++i) {
+                            act2 = ctrl.on_token_emitted(500 + i, "w", false, false, [](const std::string &) {
+                                return std::vector<int32_t>{ 200005, 901, 902, 200006 };
+                            });
+                            if (act2 != GlimmerLoopAction::None) break;
+                        }
+                        assert(act2 == GlimmerLoopAction::ForceCloseThought);
+                        assert(ctrl.has_forced_token());
+                        assert(ctrl.peek_forced_token() == GlimmerSamplerAndLoopController::kGlimmerEomTokenId);
+                    }
+
+                    // 4. Verify structured JSON array items (differing at bank_id / max_mib) do NOT false-trigger outside `to=self`
+                    {
+                        GlimmerSamplingParams p{};
+                        GlimmerSamplerAndLoopController ctrl;
+                        ctrl.reset(p, 202048, 2u);
+                        for (int bank = 0; bank < 5; ++bank) {
+                            const int item[12] = { 10, 11, 12, 100 + bank, 14, 15, 200 + bank, 17, 18, 19, 20, 21 };
+                            for (int t : item) {
+                                assert(ctrl.on_token_emitted(t, "j", false, false) == GlimmerLoopAction::None);
+                            }
+                        }
+                        assert(ctrl.total_escapes() == 0u);
+                    }
+                    return 0;
+                }
+                """,
+                encoding="utf-8",
+            )
+            rc = subprocess.run(
+                [cxx, "-std=c++20", "-O2", f"-I{ROOT / 'native/glimmer15'}", str(src), "-o", str(exe)],
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(rc.returncode, 0, rc.stderr)
+            rr = subprocess.run([str(exe)], capture_output=True, text=True)
+            self.assertEqual(rr.returncode, 0, rr.stderr)
+
 
 if __name__ == "__main__":
     unittest.main()

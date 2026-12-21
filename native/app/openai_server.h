@@ -19,6 +19,14 @@
 #define QWEN_HAS_GLIMMER15_ATEM 0
 #endif
 
+#if __has_include("../glimmer15/glimmer15_loop_and_sampler.h")
+#include "../glimmer15/glimmer15_loop_and_sampler.h"
+#elif __has_include("glimmer15_loop_and_sampler.h")
+#include "glimmer15_loop_and_sampler.h"
+#elif __has_include("glimmer15/glimmer15_loop_and_sampler.h")
+#include "glimmer15/glimmer15_loop_and_sampler.h"
+#endif
+
 #include <algorithm>
 #include <atomic>
 #include <chrono>
@@ -102,6 +110,7 @@ struct ApiRequest {
     std::uint8_t ps5_spec_mode = 2; // 0 = off (Mode A), 1 = suffix_only (Mode B), 2 = suffix_plus_eagle (Mode C)
     bool ps5_reset_session = false;
     bool ps5_return_token_trace = false;
+    glimmer15::GlimmerSamplingParams sampling{};
 };
 
 struct Ps5TokenTraceEntry {
@@ -563,6 +572,62 @@ inline void serve_openai_api(
                 job->req.max_tokens = std::min<std::uint32_t>(is_chat ? 16384u : 512u, n_ctx);
             }
             job->req.stop = parse_stop(body);
+            auto parse_opt_float = [&](const char * k, float lo, float hi, float & dst, bool * was_set = nullptr) {
+                if (body.contains(k) && !body[k].is_null()) {
+                    if (body[k].is_boolean() || !body[k].is_number()) {
+                        throw std::invalid_argument(std::string(k) + " must be a number");
+                    }
+                    const float v = body[k].get<float>();
+                    if (!std::isfinite(v) || v < lo || v > hi) {
+                        throw std::invalid_argument(std::string(k) + " is out of allowed range");
+                    }
+                    dst = v;
+                    if (was_set) *was_set = true;
+                }
+            };
+            parse_opt_float("temperature", 0.0f, 5.0f, job->req.sampling.temperature, &job->req.sampling.temperature_set);
+            parse_opt_float("top_p", 0.0f, 1.0f, job->req.sampling.top_p, &job->req.sampling.top_p_set);
+            parse_opt_float("min_p", 0.0f, 1.0f, job->req.sampling.min_p);
+            if (body.contains("repeat_penalty") && !body["repeat_penalty"].is_null()) {
+                parse_opt_float("repeat_penalty", 0.1f, 5.0f, job->req.sampling.repeat_penalty);
+            } else if (body.contains("repetition_penalty") && !body["repetition_penalty"].is_null()) {
+                parse_opt_float("repetition_penalty", 0.1f, 5.0f, job->req.sampling.repeat_penalty);
+            }
+            parse_opt_float("frequency_penalty", -2.0f, 2.0f, job->req.sampling.frequency_penalty);
+            parse_opt_float("presence_penalty", -2.0f, 2.0f, job->req.sampling.presence_penalty);
+            if (body.contains("top_k") && !body["top_k"].is_null()) {
+                if (body["top_k"].is_boolean() || !body["top_k"].is_number_integer()) {
+                    throw std::invalid_argument("top_k must be an integer");
+                }
+                const auto tk = body["top_k"].get<std::int64_t>();
+                if (tk < 0 || tk > 262144) throw std::invalid_argument("top_k out of range");
+                job->req.sampling.top_k = static_cast<std::int32_t>(tk);
+                job->req.sampling.top_k_set = true;
+            }
+            if (body.contains("repeat_last_n") && !body["repeat_last_n"].is_null()) {
+                if (body["repeat_last_n"].is_boolean() || !body["repeat_last_n"].is_number_integer()) {
+                    throw std::invalid_argument("repeat_last_n must be an integer");
+                }
+                const auto rln = body["repeat_last_n"].get<std::int64_t>();
+                job->req.sampling.repeat_last_n = static_cast<std::int32_t>(std::clamp<std::int64_t>(rln, -1, 65536));
+            }
+            if (body.contains("seed") && !body["seed"].is_null()) {
+                if (body["seed"].is_boolean() || !body["seed"].is_number_integer()) {
+                    throw std::invalid_argument("seed must be an integer");
+                }
+                job->req.sampling.seed = static_cast<std::uint32_t>(body["seed"].get<std::int64_t>());
+            }
+            if (body.contains("ps5_loop_breaker") && !body["ps5_loop_breaker"].is_null()) {
+                if (!body["ps5_loop_breaker"].is_boolean()) {
+                    throw std::invalid_argument("ps5_loop_breaker must be a boolean");
+                }
+                job->req.sampling.loop_breaker = body["ps5_loop_breaker"].get<bool>();
+            }
+            // Apply official Muse-Glimmer-1.5 generation_config defaults (top_p=0.95, top_k=64) when temperature > 0
+            if (job->req.sampling.temperature > 0.0f) {
+                if (!job->req.sampling.top_p_set) job->req.sampling.top_p = 0.95f;
+                if (!job->req.sampling.top_k_set) job->req.sampling.top_k = 64;
+            }
             if (body.contains("ps5_spec_mode") && !body["ps5_spec_mode"].is_null()) {
                 if (!body["ps5_spec_mode"].is_string()) {
                     throw std::invalid_argument("ps5_spec_mode must be a string (off | suffix | eagle)");
@@ -631,6 +696,9 @@ inline void serve_openai_api(
                     reasoning_strength = body["reasoning_effort"].get<std::string>();
                 } else if (body.contains("reasoning_strength") && body["reasoning_strength"].is_string()) {
                     reasoning_strength = body["reasoning_strength"].get<std::string>();
+                } else if (body.contains("reasoning") && body["reasoning"].is_object() &&
+                           body["reasoning"].contains("effort") && body["reasoning"]["effort"].is_string()) {
+                    reasoning_strength = body["reasoning"]["effort"].get<std::string>();
                 }
                 Json req_tools = Json::array();
                 std::string forced_tool_name;

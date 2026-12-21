@@ -20,10 +20,21 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <deque>
+#include <functional>
 #include <limits>
+#include <random>
 #include <stdexcept>
 #include <string>
+#include <unordered_map>
 #include <vector>
+#if __has_include("../glimmer15/glimmer15_loop_and_sampler.h")
+#include "../glimmer15/glimmer15_loop_and_sampler.h"
+#elif __has_include("glimmer15_loop_and_sampler.h")
+#include "glimmer15_loop_and_sampler.h"
+#elif __has_include("glimmer15/glimmer15_loop_and_sampler.h")
+#include "glimmer15/glimmer15_loop_and_sampler.h"
+#endif
 #if defined(__x86_64__) || defined(_M_X64)
 #include <immintrin.h>
 #endif
@@ -1362,6 +1373,8 @@ struct MtpSpeculativeStats {
     std::uint64_t tree_branch_rescues = 0;
     std::uint64_t eagle_drafts = 0;
     std::uint64_t eagle_accepted = 0;
+    std::uint64_t loop_escapes = 0;
+    std::uint64_t thought_loop_closures = 0;
 };
 
 class MtpSpeculativeDecoder {
@@ -4369,7 +4382,9 @@ struct PrefixCacheHelper {
         const std::string & gbnf_grammar = "",
         qwen_api_opt::MtpSpeculativeStats * pld_stats = nullptr,
         std::uint8_t spec_mode = 2u,
-        std::function<void(std::int32_t, float, std::uint8_t, std::uint8_t)> on_trace = nullptr)
+        std::function<void(std::int32_t, float, std::uint8_t, std::uint8_t)> on_trace = nullptr,
+        const glimmer15::GlimmerSamplingParams & sampling = {},
+        std::uint64_t request_seq = 1u)
     {
 #if __has_include("llama-ext.h")
         engine.require_healthy();
@@ -4396,45 +4411,149 @@ struct PrefixCacheHelper {
 
         struct GrammarSamplerGuard {
             llama_sampler * chain = nullptr;
-            ~GrammarSamplerGuard() { if (chain) llama_sampler_free(chain); }
+            llama_sampler * raw_grammar = nullptr;
+            ~GrammarSamplerGuard() {
+                if (chain) llama_sampler_free(chain);
+                if (raw_grammar) llama_sampler_free(raw_grammar);
+            }
         } gram_guard;
 
         if (!gbnf_grammar.empty()) {
             llama_sampler * gs = llama_sampler_init_grammar(engine.vocabulary_, gbnf_grammar.c_str(), "root");
             if (gs) {
+                gram_guard.raw_grammar = gs;
                 auto sparams = llama_sampler_chain_default_params();
                 sparams.no_perf = true;
                 gram_guard.chain = llama_sampler_chain_init(sparams);
                 if (gram_guard.chain) {
-                    llama_sampler_chain_add(gram_guard.chain, gs);
-                    llama_sampler_chain_add(gram_guard.chain, llama_sampler_init_greedy());
-                } else {
-                    llama_sampler_free(gs);
+                    llama_sampler * gs_chain = llama_sampler_init_grammar(engine.vocabulary_, gbnf_grammar.c_str(), "root");
+                    if (gs_chain) {
+                        llama_sampler_chain_add(gram_guard.chain, gs_chain);
+                        llama_sampler_chain_add(gram_guard.chain, llama_sampler_init_greedy());
+                    } else {
+                        llama_sampler_free(gram_guard.chain);
+                        gram_guard.chain = nullptr;
+                    }
                 }
             }
         }
 
 #if defined(GLIMMER15_NATIVE_TITLE)
+        glimmer15::GlimmerSamplerAndLoopController sampler_ctrl;
+        sampler_ctrl.reset(sampling, n_vocab, request_seq);
+        bool cur_full_logits_mode = (gram_guard.raw_grammar != nullptr) || sampler_ctrl.is_sampling_or_escape_active();
 #if defined(__ELF__)
         if (qwen_context_set_full_logits_mode) {
-            qwen_context_set_full_logits_mode(engine.context_, gram_guard.chain != nullptr);
+            qwen_context_set_full_logits_mode(engine.context_, cur_full_logits_mode);
         }
 #endif
+        struct FullLogitsRestoreGuard {
+            llama_context * ctx = nullptr;
+            ~FullLogitsRestoreGuard() {
+#if defined(__ELF__)
+                if (ctx && qwen_context_set_full_logits_mode) {
+                    qwen_context_set_full_logits_mode(ctx, false);
+                }
+#else
+                (void)ctx;
+#endif
+            }
+        } full_logits_restore_guard{ engine.context_ };
+
         if (engine.batch_) {
             try {
                 std::vector<llama_token_data> gram_candidates;
-                if (gram_guard.chain) {
+                if (gram_guard.raw_grammar) {
                     gram_candidates.resize(static_cast<std::size_t>(n_vocab));
                 }
                 constexpr llama_token kGlimmerEomTokenId = 200007;
 
+                auto sync_full_logits_mode = [&]() noexcept {
+                    const bool want_full = (gram_guard.raw_grammar != nullptr) || sampler_ctrl.is_sampling_or_escape_active();
+                    if (want_full != cur_full_logits_mode) {
+                        cur_full_logits_mode = want_full;
+#if defined(__ELF__)
+                        if (qwen_context_set_full_logits_mode) {
+                            qwen_context_set_full_logits_mode(engine.context_, want_full);
+                        }
+#endif
+                    }
+                };
+
+                auto accept_both_grammars = [&](llama_token tid) {
+                    if (gram_guard.raw_grammar) llama_sampler_accept(gram_guard.raw_grammar, tid);
+                    if (gram_guard.chain) llama_sampler_accept(gram_guard.chain, tid);
+                };
+
+                auto grammar_filter_cb = [&](glimmer15::GlimmerCandidate * cdata, std::size_t ccount) {
+                    if (!gram_guard.raw_grammar || ccount == 0u) return;
+                    if (gram_candidates.size() < ccount) gram_candidates.resize(ccount);
+                    for (std::size_t i = 0u; i < ccount; ++i) {
+                        gram_candidates[i] = llama_token_data{ static_cast<llama_token>(cdata[i].id), cdata[i].logit, 0.0f };
+                    }
+                    llama_token_data_array arr = { gram_candidates.data(), ccount, -1, false };
+                    llama_sampler_apply(gram_guard.raw_grammar, &arr);
+                    for (std::size_t i = 0u; i < ccount; ++i) {
+                        cdata[i].id = static_cast<std::int32_t>(arr.data[i].id);
+                        cdata[i].logit = arr.data[i].logit;
+                    }
+                };
+
+                auto tokenize_special_cb = [&](const std::string & text) -> std::vector<std::int32_t> {
+                    std::vector<llama_token> buf(32);
+                    const int n = llama_tokenize(
+                        engine.vocabulary_, text.data(), static_cast<int32_t>(text.size()),
+                        buf.data(), static_cast<int32_t>(buf.size()), /*add_special=*/false, /*parse_special=*/true);
+                    std::vector<std::int32_t> out;
+                    if (n > 0 && n <= static_cast<int>(buf.size())) {
+                        out.assign(buf.begin(), buf.begin() + n);
+                    }
+                    return out;
+                };
+
                 auto sample_and_accept_exact = [&](const float * lg, float * out_margin = nullptr) -> llama_token {
+                    // 1. Forced ATEM thought-closure token queue (`<|eom|>` + optional `to=user` header)
+                    if (sampler_ctrl.has_forced_token()) {
+                        const llama_token ftok = static_cast<llama_token>(sampler_ctrl.peek_forced_token());
+                        bool ok_forced = true;
+                        if (gram_guard.raw_grammar) {
+                            llama_token_data td_one{ ftok, 0.0f, 0.0f };
+                            llama_token_data_array arr_one{ &td_one, 1u, -1, false };
+                            llama_sampler_apply(gram_guard.raw_grammar, &arr_one);
+                            ok_forced = std::isfinite(td_one.logit);
+                        }
+                        if (ok_forced) {
+                            sampler_ctrl.pop_forced_token();
+                            accept_both_grammars(ftok);
+                            if (out_margin) *out_margin = 0.0f;
+                            return ftok;
+                        }
+                        sampler_ctrl.clear_forced_tokens();
+                    }
+
+                    // 2. Stochastic / Penalized / Loop-Escape Sampling Path (exact softcapped logits + optional GBNF)
+                    if (sampler_ctrl.is_sampling_or_escape_active()) {
+                        const llama_token chosen = static_cast<llama_token>(
+                            sampler_ctrl.sample_from_full_or_q4am(
+                                lg,
+                                n_vocab,
+                                gram_guard.raw_grammar
+                                    ? std::function<void(glimmer15::GlimmerCandidate *, std::size_t)>(grammar_filter_cb)
+                                    : nullptr,
+                                out_margin));
+                        accept_both_grammars(chosen);
+                        return chosen;
+                    }
+
+                    // 3. Fast Pure-Greedy Path (`4 KiB` GPU `Q4AM` Top-2 packet)
                     if (!gram_guard.chain) {
                         if (out_margin) {
                             return qwen_api_opt::MtpSpeculativeDecoder::greedy_argmax_with_margin_any(lg, n_vocab, out_margin);
                         }
                         return qwen_api_opt::MtpSpeculativeDecoder::greedy_argmax(lg, n_vocab);
                     }
+
+                    // 4. Fast GBNF-Constrained Greedy Top-64 Shortlist Path
                     if (out_margin) *out_margin = 0.0f;
                     llama_token tok_id = LLAMA_TOKEN_NULL;
                     constexpr std::size_t kShortlistK = 64u;
@@ -4492,31 +4611,52 @@ struct PrefixCacheHelper {
                         }
                         tok_id = cur_p.data[cur_p.selected].id;
                     }
-                    llama_sampler_accept(gram_guard.chain, tok_id);
+                    accept_both_grammars(tok_id);
                     return tok_id;
                 };
 
                 auto & pld = qwen_api_opt::glimmer15_session_drafter();
-                const bool allow_suffix_spec = (spec_mode >= 1u);
-                const bool allow_eagle_spec  = (spec_mode >= 2u);
-                if (allow_suffix_spec) {
+                const bool allow_suffix_cfg = (spec_mode >= 1u) && sampling.is_pure_greedy();
+                const bool allow_eagle_cfg  = (spec_mode >= 2u) && sampling.is_pure_greedy();
+                if (allow_suffix_cfg) {
                     pld.begin_request(engine.vocabulary_, engine.prompt_.data(), engine.prompt_.size(), max_out + 8u);
                 }
                 std::uint32_t generated = 0u;
+                bool abort_spec_batch = false;
                 auto emit_checked = [&](llama_token tid, float tr_margin, std::uint8_t tr_cols, std::uint8_t tr_src) -> bool {
-                    if (llama_vocab_is_eog(engine.vocabulary_, tid)) {
+                    const bool is_eog = llama_vocab_is_eog(engine.vocabulary_, tid);
+                    if (is_eog) {
                         stopped_eos = true;
                         return false;
                     }
-                    if (allow_suffix_spec) {
+                    if (allow_suffix_cfg) {
                         pld.on_emitted(tid);
                     }
                     if (on_trace && generated < 2048u) {
                         on_trace(static_cast<std::int32_t>(tid), tr_margin, tr_cols, tr_src);
                     }
                     std::string piece = render_tok(tid);
+                    const auto lact = sampler_ctrl.on_token_emitted(
+                        static_cast<std::int32_t>(tid),
+                        piece,
+                        /*is_eog_token=*/false,
+                        /*has_gbnf_grammar=*/(gram_guard.raw_grammar != nullptr),
+                        tokenize_special_cb);
+                    if (lact != glimmer15::GlimmerLoopAction::None) {
+                        abort_spec_batch = true;
+                        if (pld_stats) {
+                            ++pld_stats->loop_escapes;
+                            if (lact == glimmer15::GlimmerLoopAction::ForceCloseThought) {
+                                ++pld_stats->thought_loop_closures;
+                            }
+                        }
+                    }
                     ++generated;
                     emit_token(tid, piece);
+                    if (lact == glimmer15::GlimmerLoopAction::HardStopEos) {
+                        stopped_eos = true;
+                        return false;
+                    }
                     if (is_cancelled()) {
                         stopped_cancel = true;
                         return false;
@@ -4536,7 +4676,7 @@ struct PrefixCacheHelper {
 
                 bool eagle_ready = false;
 #if defined(__ELF__)
-                if (allow_eagle_spec && qwen_glim_eagle1l_is_ready && qwen_glim_eagle1l_reset_kv && qwen_glim_eagle1l_draft) {
+                if (allow_eagle_cfg && qwen_glim_eagle1l_is_ready && qwen_glim_eagle1l_reset_kv && qwen_glim_eagle1l_draft) {
                     eagle_ready = qwen_glim_eagle1l_is_ready();
                     if (eagle_ready) {
                         qwen_glim_eagle1l_reset_kv();
@@ -4626,6 +4766,10 @@ struct PrefixCacheHelper {
                 };
 
                 while (generated < max_out && std::uint64_t(cur_pos) + 1u <= n_ctx_live) {
+                    abort_spec_batch = false;
+                    sync_full_logits_mode();
+                    const bool spec_allowed_now = sampler_ctrl.allow_speculative_drafting();
+                    const bool allow_suffix_spec = allow_suffix_cfg && spec_allowed_now;
                     const std::uint32_t rem_out = max_out - generated;
                     const std::uint32_t rem_ctx = static_cast<std::uint32_t>(n_ctx_live - std::uint32_t(cur_pos));
                     const std::uint32_t max_draft = (allow_suffix_spec && rem_out > 1u && rem_ctx > 1u)
@@ -4635,10 +4779,10 @@ struct PrefixCacheHelper {
 #if defined(__ELF__)
                     can_prune_swa_64k = (qwen_context_iswa_prune_swa_before != nullptr);
 #endif
-                    const bool allow_tree_here = can_use_tree_seq1 &&
+                    const bool allow_tree_here = can_use_tree_seq1 && spec_allowed_now &&
                         ((cur_pos < 2552) || (can_prune_swa_64k && (std::uint64_t(cur_pos) + 8u < n_ctx_live)));
                     qwen_api_opt::GlimmerTreeDraft td =
-                        (gram_guard.chain && pending_tok == kGlimmerEomTokenId)
+                        (!allow_suffix_spec || (gram_guard.chain && pending_tok == kGlimmerEomTokenId))
                             ? qwen_api_opt::GlimmerTreeDraft{}
                             : pld.draft_tree_width5(max_draft, allow_tree_here);
                     std::uint32_t m_a = 0u;
@@ -4670,7 +4814,7 @@ struct PrefixCacheHelper {
 
                     bool drafted_by_eagle = false;
 #if defined(__ELF__)
-                    if (m_a == 0u && eagle_ready && eagle_avail_taps > 0u && max_draft >= 1u &&
+                    if (m_a == 0u && spec_allowed_now && eagle_ready && eagle_avail_taps > 0u && max_draft >= 1u &&
                         (!gram_guard.chain || pending_tok != kGlimmerEomTokenId)) {
                         if (eagle_cooldown > 0u) {
                             --eagle_cooldown;
@@ -4860,6 +5004,12 @@ struct PrefixCacheHelper {
                                     cur_pos += 2;
                                     engine.position_ = cur_pos;
                                     done_loop = true;
+                                } else if (abort_spec_batch) {
+                                    (void)llama_memory_seq_rm(kv_mem, 0, cur_pos + 1, -1);
+                                    cur_pos += 1;
+                                    engine.position_ = cur_pos;
+                                    next_pending = tgt_0;
+                                    eagle_avail_taps = 0u;
                                 } else {
                                     for (std::uint32_t kb = 1u; kb <= br_len; ++kb) {
                                         const float * lg_kb = llama_get_logits_ith(
@@ -4886,6 +5036,16 @@ struct PrefixCacheHelper {
                                                 cur_pos += static_cast<llama_pos>(1u + n_acc);
                                                 engine.position_ = cur_pos;
                                                 done_loop = true;
+                                                break;
+                                            }
+                                            if (abort_spec_batch) {
+                                                (void)llama_memory_seq_rm(
+                                                    kv_mem, 0,
+                                                    cur_pos + static_cast<llama_pos>(n_acc), -1);
+                                                cur_pos += static_cast<llama_pos>(n_acc);
+                                                engine.position_ = cur_pos;
+                                                next_pending = tgt_kb;
+                                                eagle_avail_taps = 0u;
                                                 break;
                                             }
                                         } else {
@@ -4928,6 +5088,12 @@ struct PrefixCacheHelper {
                                     cur_pos += 2;
                                     engine.position_ = cur_pos;
                                     done_loop = true;
+                                } else if (abort_spec_batch) {
+                                    (void)llama_memory_seq_rm(kv_mem, 0, cur_pos + 1, -1);
+                                    cur_pos += 1;
+                                    engine.position_ = cur_pos;
+                                    next_pending = tgt_0;
+                                    eagle_avail_taps = 0u;
                                 } else {
                                     for (std::uint32_t k = 1u; k <= m_a; ++k) {
                                         const float * lg_k = llama_get_logits_ith(engine.context_, static_cast<int32_t>(k));
@@ -4953,6 +5119,16 @@ struct PrefixCacheHelper {
                                                 cur_pos += static_cast<llama_pos>(1u + n_acc);
                                                 engine.position_ = cur_pos;
                                                 done_loop = true;
+                                                break;
+                                            }
+                                            if (abort_spec_batch) {
+                                                (void)llama_memory_seq_rm(
+                                                    kv_mem, 0,
+                                                    cur_pos + static_cast<llama_pos>(n_acc), -1);
+                                                cur_pos += static_cast<llama_pos>(n_acc);
+                                                engine.position_ = cur_pos;
+                                                next_pending = tgt_k;
+                                                eagle_avail_taps = 0u;
                                                 break;
                                             }
                                         } else {
@@ -5048,6 +5224,16 @@ struct PrefixCacheHelper {
                                     done_loop = true;
                                     break;
                                 }
+                                if (abort_spec_batch) {
+                                    (void)llama_memory_seq_rm(
+                                        kv_mem, 0,
+                                        cur_pos + static_cast<llama_pos>(n_acc), -1);
+                                    cur_pos += static_cast<llama_pos>(n_acc);
+                                    engine.position_ = cur_pos;
+                                    next_pending = tgt_k;
+                                    eagle_avail_taps = 0u;
+                                    break;
+                                }
                             } else {
                                 if (k < m_a && pld_stats) {
                                     ++pld_stats->rejected;
@@ -5087,7 +5273,7 @@ struct PrefixCacheHelper {
                         if (n_acc >= 3u) ++pld_stats->width4_accept_steps;
                     }
                     if (done_loop) break;
-                    if (eagle_ready) {
+                    if (eagle_ready && !abort_spec_batch && sampler_ctrl.allow_speculative_drafting()) {
                         eagle_avail_taps = 1u + n_acc;
                         eagle_tap_cols[0] = 0u;
                         const llama_token * br_src =
@@ -5099,6 +5285,8 @@ struct PrefixCacheHelper {
                             eagle_tap_cols[j + 1] = col_base + 1u + j;
                         }
                         eagle_ver_toks[n_acc] = static_cast<std::int32_t>(next_pending);
+                    } else if (eagle_ready) {
+                        eagle_avail_taps = 0u;
                     }
                     pending_tok = next_pending;
                 }
