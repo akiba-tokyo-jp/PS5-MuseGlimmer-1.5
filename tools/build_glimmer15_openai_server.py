@@ -998,6 +998,291 @@ def build_glimmer15_selfs(
     if miss_voc:
         raise RuntimeError(f"Patched llama-vocab.cpp.o missing required symbols: {sorted(miss_voc)}")
 
+    # Plan C: Patch src/llama-kv-cache.cpp to stage KQ mask rows in L1/L2-cached CPU RAM before sequential AVX2 WC copy,
+    # eliminating 100% of uncached Vulkan_Host Write-Combined reads during 16K-64K prefill and multi-column verification.
+    kv_src_raw = (llama_src / "src/llama-kv-cache.cpp").read_text(encoding="utf-8")
+    kv_old_block = """    for (uint32_t s = 0; s < n_stream; ++s) {
+        // bookkeeping of the KQ mask cells that could change for other tokens of the same sequence
+        std::unordered_map<llama_seq_id, uint32_t>              seq_srct;
+        std::unordered_map<llama_seq_id, std::vector<uint32_t>> seq_idxs;
+
+        for (uint32_t ii = 0; ii < n_tps; ++ii) {
+            const uint32_t i = s*n_tps + ii;
+
+            const llama_seq_id seq_id = ubatch->seq_id[i][0];
+
+            const auto & cells = v_cells.at(seq_to_stream[seq_id]);
+
+                  llama_pos p0 = -1;
+            const llama_pos p1 = ubatch->pos[i];
+
+            // for M-RoPE
+            const llama_pos p1_x = is_2d ? ubatch->pos[i + ubatch->n_tokens*2] : 0;
+            const llama_pos p1_y = is_2d ? ubatch->pos[i + ubatch->n_tokens]   : 0;
+
+            const uint64_t idst = n_kv*i;
+
+            // for tokens of the same sequence, the mask is mostly the same, so we can reuse it
+            // the only cells that could change are the ones that are with similar positions as the
+            //   ones in the batch (i.e. due to causal masking, SWA, etc.)
+            // keep track of those cells and shortcut the loop to save time
+            // note: this optimization is not compatible with Alibi position encoding
+            // ref:  https://github.com/ggml-org/llama.cpp/pull/18842
+            bool prev = false;
+
+            auto & idxs = seq_idxs[seq_id];
+
+            if (!alibi) {
+                if (seq_srct.find(seq_id) != seq_srct.end()) {
+                    const uint32_t srct = seq_srct[seq_id];
+
+                    const uint64_t idst_prev = n_kv*srct;
+
+                    std::copy(data + idst_prev, data + idst_prev + n_kv, data + idst);
+
+                    prev = true;
+                } else {
+                    idxs.clear();
+                    idxs.reserve(ubatch->n_tokens + n_swa + 32);
+
+                    seq_srct[seq_id] = i;
+                }
+            }
+
+            for (uint32_t jj = 0; jj < n_kv; ++jj) {
+                uint32_t j = jj;
+
+                // we have an exiting mask for this sequence -> update just seq_idxs
+                if (!alibi) {
+                    if (prev) {
+                        if (jj >= idxs.size()) {
+                            break;
+                        }
+
+                        j = idxs[jj];
+                    }
+                }
+
+                if (cells.is_empty(j)) {
+                    goto skip;
+                }
+
+                // mask the token if not the same sequence
+                if (!cells.seq_has(j, seq_id)) {
+                    goto skip;
+                }
+
+                p0 = cells.pos_get(j);
+
+                if (!alibi) {
+                    if (!prev) {
+                        // record all cells for which: p0 >= seq_pos_min[seq_id] - n_swa - 32
+                        if (p0 + (int32_t) (n_swa + 32) >= seq_pos_min[seq_id]) {
+                            idxs.push_back(j);
+                        }
+                    }
+                }
+
+                if (causal) {
+                    // mask future tokens
+                    if (p0 > p1) {
+                        goto skip;
+                    }
+
+                    // M-RoPE causal mask
+                    if (is_2d) {
+                        if (p0 == p1) {
+                            const auto & p0_ext = cells.ext_get(j);
+
+                            if (p0_ext.is_2d_gt(p1_x, p1_y)) {
+                                goto skip;
+                            }
+                        }
+                    }
+                }
+
+                // apply SWA if any
+                if (swa) {
+                    // see llama_non_causal_type
+                    const bool in_span = !causal && args.hparams.non_causal_type == LLAMA_NON_CAUSAL_TYPE_SWA_FULL && p0 >= seq_pos_min[seq_id];
+                    if (!in_span && llama_hparams::is_masked_swa(n_swa, swa_type, p0, p1)) {
+                        goto skip;
+                    }
+                }
+
+                if (alibi) {
+                    data[idst + j] = llama_cast<T>(static_cast<float>(-std::abs(p0 - p1)));
+                } else {
+                    data[idst + j] = mask_keep;
+                }
+
+                continue;
+skip:
+                data[idst + j] = mask_drop;
+            }
+        }
+    }"""
+    kv_new_block = """    static thread_local std::vector<uint8_t> tl_kq_row_cache_bytes;
+
+    for (uint32_t s = 0; s < n_stream; ++s) {
+        std::unordered_map<llama_seq_id, uint32_t>              seq_slot_map;
+        std::unordered_map<llama_seq_id, std::vector<uint32_t>> seq_idxs;
+        uint32_t next_seq_slot = 0u;
+
+        if (!alibi && n_kv > 0) {
+            uint32_t distinct_seqs = 0u;
+            uint64_t seen_mask = 0ull;
+            for (uint32_t ii = 0; ii < n_tps; ++ii) {
+                const llama_seq_id sid = ubatch->seq_id[s*n_tps + ii][0];
+                if (sid >= 0 && sid < 64) {
+                    const uint64_t bit = 1ull << uint32_t(sid);
+                    if ((seen_mask & bit) == 0ull) {
+                        seen_mask |= bit;
+                        ++distinct_seqs;
+                    }
+                } else {
+                    ++distinct_seqs;
+                }
+            }
+            const size_t need_bytes = size_t(std::max<uint32_t>(1u, distinct_seqs)) * size_t(n_kv) * sizeof(T);
+            if (tl_kq_row_cache_bytes.size() < need_bytes) {
+                tl_kq_row_cache_bytes.resize(need_bytes);
+            }
+        }
+
+        for (uint32_t ii = 0; ii < n_tps; ++ii) {
+            const uint32_t i = s*n_tps + ii;
+
+            const llama_seq_id seq_id = ubatch->seq_id[i][0];
+
+            const auto & cells = v_cells.at(seq_to_stream[seq_id]);
+
+                  llama_pos p0 = -1;
+            const llama_pos p1 = ubatch->pos[i];
+
+            const llama_pos p1_x = is_2d ? ubatch->pos[i + ubatch->n_tokens*2] : 0;
+            const llama_pos p1_y = is_2d ? ubatch->pos[i + ubatch->n_tokens]   : 0;
+
+            const uint64_t idst = n_kv*i;
+            bool prev = false;
+            auto & idxs = seq_idxs[seq_id];
+            T * row_dst = data + idst;
+
+            if (!alibi && n_kv > 0) {
+                auto it = seq_slot_map.find(seq_id);
+                uint32_t slot_idx = 0u;
+                if (it != seq_slot_map.end()) {
+                    slot_idx = it->second;
+                    prev = true;
+                } else {
+                    slot_idx = next_seq_slot++;
+                    seq_slot_map[seq_id] = slot_idx;
+                    idxs.clear();
+                    idxs.reserve(ubatch->n_tokens + n_swa + 32);
+                }
+                row_dst = reinterpret_cast<T *>(tl_kq_row_cache_bytes.data()) + uint64_t(slot_idx) * uint64_t(n_kv);
+            }
+
+            for (uint32_t jj = 0; jj < n_kv; ++jj) {
+                uint32_t j = jj;
+
+                if (!alibi) {
+                    if (prev) {
+                        if (jj >= idxs.size()) {
+                            break;
+                        }
+                        j = idxs[jj];
+                    }
+                }
+
+                if (cells.is_empty(j)) {
+                    goto skip;
+                }
+
+                if (!cells.seq_has(j, seq_id)) {
+                    goto skip;
+                }
+
+                p0 = cells.pos_get(j);
+
+                if (!alibi) {
+                    if (!prev) {
+                        if (p0 + (int32_t) (n_swa + 32) >= seq_pos_min[seq_id]) {
+                            idxs.push_back(j);
+                        }
+                    }
+                }
+
+                if (causal) {
+                    if (p0 > p1) {
+                        goto skip;
+                    }
+                    if (is_2d) {
+                        if (p0 == p1) {
+                            const auto & p0_ext = cells.ext_get(j);
+                            if (p0_ext.is_2d_gt(p1_x, p1_y)) {
+                                goto skip;
+                            }
+                        }
+                    }
+                }
+
+                if (swa) {
+                    const bool in_span = !causal && args.hparams.non_causal_type == LLAMA_NON_CAUSAL_TYPE_SWA_FULL && p0 >= seq_pos_min[seq_id];
+                    if (!in_span && llama_hparams::is_masked_swa(n_swa, swa_type, p0, p1)) {
+                        goto skip;
+                    }
+                }
+
+                if (alibi) {
+                    row_dst[j] = llama_cast<T>(static_cast<float>(-std::abs(p0 - p1)));
+                } else {
+                    row_dst[j] = mask_keep;
+                }
+
+                continue;
+skip:
+                row_dst[j] = mask_drop;
+            }
+
+            if (!alibi && n_kv > 0) {
+                std::memcpy(data + idst, row_dst, size_t(n_kv) * sizeof(T));
+            }
+        }
+    }"""
+    kv_src_patched = base._require_replace(
+        kv_src_raw, kv_old_block, kv_new_block, "glimmer15_kv_cache_kq_mask_cached_row_staging"
+    )
+    patched_kv_cpp = vocab_work_dir / "glimmer15_llama_kv_cache.private.cpp"
+    patched_kv_cpp.write_text(kv_src_patched, encoding="utf-8", newline="\n")
+    patched_kv_obj = vocab_work_dir / "llama-kv-cache.cpp.o"
+    res_kv = subprocess.run(
+        [*cc_llama_unit_base, "-c", str(patched_kv_cpp), "-o", str(patched_kv_obj)],
+        env=env,
+        capture_output=True,
+        text=True,
+        stdin=subprocess.DEVNULL,
+        timeout=180,
+    )
+    if res_kv.returncode != 0:
+        raise RuntimeError(f"Glimmer 1.5 llama-kv-cache.cpp compile failed ({res_kv.returncode}):\n{res_kv.stderr[-3000:]}")
+    orig_kv_extract = vocab_work_dir / "orig-llama-kv-cache.cpp.o"
+    res_kv_ext = subprocess.run(
+        [str(ar_exe), "p", str(orig_libllama_path), "llama-kv-cache.cpp.o"],
+        env=env,
+        capture_output=True,
+        stdin=subprocess.DEVNULL,
+        timeout=60,
+    )
+    if res_kv_ext.returncode != 0 or not res_kv_ext.stdout:
+        raise RuntimeError("Failed to extract baseline llama-kv-cache.cpp.o from libllama.a")
+    orig_kv_extract.write_bytes(res_kv_ext.stdout)
+    miss_kv = base._defined_external_symbols(nm_exe, orig_kv_extract, env) - base._defined_external_symbols(
+        nm_exe, patched_kv_obj, env
+    )
+    if miss_kv:
+        raise RuntimeError(f"Patched llama-kv-cache.cpp.o missing required symbols: {sorted(miss_kv)}")
+
     # Compile patched src/models/muse-glimmer.cpp (final-layer prefill crop) and weaken unity_6_cxx.cxx.o duplicates
     muse_src_patched = _patch_muse_glimmer_final_layer_crop(
         (llama_src / "src/models/muse-glimmer.cpp").read_text(encoding="utf-8")
@@ -1331,7 +1616,7 @@ extern "C" __attribute__((visibility("default"))) bool glimmer15_read_tok_embd_r
     glimmer_libllama = out_dir / "libllama.glimmer15.a"
     shutil.copy2(orig_libllama_path, glimmer_libllama)
     res_ar = subprocess.run(
-        [str(ar_exe), "r", str(glimmer_libllama), str(patched_vocab_obj), str(unity6_extract)],
+        [str(ar_exe), "r", str(glimmer_libllama), str(patched_vocab_obj), str(patched_kv_obj), str(unity6_extract)],
         env=env,
         capture_output=True,
         text=True,
@@ -1540,6 +1825,14 @@ extern "C" __attribute__((visibility("default"))) bool glimmer15_read_tok_embd_r
         "    if (n_read != size) return false;",
         "    swa_kv->seq_rm(seq_id, trim_from_pos, -1);",
         "    return true;",
+        "}",
+        'extern "C" __attribute__((visibility("default"))) bool qwen_context_iswa_prune_swa_before(',
+        "    llama_context * ctx, llama_seq_id seq_id, llama_pos min_keep_pos) noexcept {",
+        "    if (!ctx || min_keep_pos <= 0) return false;",
+        "    if (ctx->get_model().hparams.swa_type == LLAMA_SWA_TYPE_NONE) return false;",
+        "    auto * iswa = static_cast<llama_kv_cache_iswa *>(ctx->get_memory());",
+        "    if (!iswa || !iswa->get_swa()) return false;",
+        "    return iswa->get_swa()->seq_rm(seq_id, 0, min_keep_pos);",
         "}",
         "",
     ])

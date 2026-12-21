@@ -66,6 +66,7 @@ extern "C" void qwen_glim_plan1234_stats(std::uint64_t *) noexcept __attribute__
 extern "C" std::size_t qwen_context_swa_seq_get_size(llama_context *, llama_seq_id) noexcept __attribute__((weak));
 extern "C" std::size_t qwen_context_swa_seq_get_data(llama_context *, std::uint8_t *, std::size_t, llama_seq_id) noexcept __attribute__((weak));
 extern "C" bool qwen_context_swa_seq_restore_and_trim(llama_context *, const std::uint8_t *, std::size_t, llama_seq_id, llama_pos) noexcept __attribute__((weak));
+extern "C" bool qwen_context_iswa_prune_swa_before(llama_context *, llama_seq_id, llama_pos) noexcept __attribute__((weak));
 extern "C" bool qwen_glim_eagle1l_is_ready() noexcept __attribute__((weak));
 extern "C" void qwen_glim_eagle1l_reset_kv() noexcept __attribute__((weak));
 extern "C" void qwen_glim_eagle1l_observe_tokens(const std::int32_t *, std::uint32_t) noexcept __attribute__((weak));
@@ -4492,7 +4493,8 @@ struct PrefixCacheHelper {
                 std::uint32_t eagle_avail_taps = (eagle_ready && prefill_ran_gpu && cur_pos >= 1) ? 1u : 0u;
                 std::uint32_t eagle_tap_cols[5]{ 0u, 0u, 0u, 0u, 0u };
                 std::int32_t  eagle_ver_toks[5]{ static_cast<std::int32_t>(pending_tok), 0, 0, 0, 0 };
-                std::uint32_t eagle_consec_zero = 0u;
+                std::uint32_t eagle_consec_abstain = 0u;
+                std::uint32_t eagle_consec_reject = 0u;
                 std::uint32_t eagle_cooldown = 0u;
                 float         eagle_acc_ema = 0.68f;
 
@@ -4566,7 +4568,12 @@ struct PrefixCacheHelper {
                     const std::uint32_t max_draft = (rem_out > 1u && rem_ctx > 1u)
                         ? std::min<std::uint32_t>({4u, rem_out - 1u, rem_ctx - 1u})
                         : 0u;
-                    const bool allow_tree_here = can_use_tree_seq1 && (cur_pos < 2552);
+                    bool can_prune_swa_64k = false;
+#if defined(__ELF__)
+                    can_prune_swa_64k = (qwen_context_iswa_prune_swa_before != nullptr);
+#endif
+                    const bool allow_tree_here = can_use_tree_seq1 &&
+                        ((cur_pos < 2552) || (can_prune_swa_64k && (std::uint64_t(cur_pos) + 8u < n_ctx_live)));
                     qwen_api_opt::GlimmerTreeDraft td =
                         (gram_guard.chain && pending_tok == kGlimmerEomTokenId)
                             ? qwen_api_opt::GlimmerTreeDraft{}
@@ -4629,7 +4636,7 @@ struct PrefixCacheHelper {
                                 ea_b,
                                 &ea_nb);
                             if (ea_tot > 0u && ea_na > 0u) {
-                                eagle_consec_zero = 0u;
+                                eagle_consec_abstain = 0u;
                                 td = qwen_api_opt::GlimmerTreeDraft{};
                                 for (std::uint32_t i = 0u; i < std::min<std::uint32_t>(ea_na, 4u); ++i) {
                                     td.a[td.n_a++] = static_cast<llama_token>(ea_a[i]);
@@ -4652,9 +4659,9 @@ struct PrefixCacheHelper {
                                 }
                                 drafted_by_eagle = (m_a > 0u);
                             } else {
-                                if (++eagle_consec_zero >= 4u) {
+                                if (++eagle_consec_abstain >= 4u) {
                                     eagle_cooldown = 2u;
-                                    eagle_consec_zero = 0u;
+                                    eagle_consec_abstain = 0u;
                                 }
                             }
                         }
@@ -4685,7 +4692,13 @@ struct PrefixCacheHelper {
                     bool tree_verified = false;
 
                     if (m_b > 0u) {
-                        // Zero-VRAM Unified-KV 3-Sequence Tree-8 Speculative Verification:
+                        // Zero-VRAM Unified-KV 3-Sequence Tree-8 Speculative Verification across full 64K context:
+                        // prune already-masked SWA cells (< cur_pos - 2304) in kv_swa while keeping kv_base [0..cur_pos) intact!
+#if defined(__ELF__)
+                        if (cur_pos >= 2304 && qwen_context_iswa_prune_swa_before != nullptr) {
+                            (void)qwen_context_iswa_prune_swa_before(engine.context_, 0, cur_pos - 2304);
+                        }
+#endif
                         // seq 0 = primary branch [a0..a_{m_a-1}], seq 1 = branch B [b0..b_{m_b-1}], seq 2 = branch C [c0..c_{m_c-1}],
                         // sharing prefix [0 .. cur_pos] in stream 0 with exact tree attention mask and 0 B extra Direct RAM.
                         llama_memory_seq_cp(kv_mem, 0, 1, -1, -1);
@@ -4986,13 +4999,13 @@ struct PrefixCacheHelper {
                     if (drafted_by_eagle) {
                         eagle_acc_ema = 0.88f * eagle_acc_ema + 0.12f * ((n_acc > 0u) ? 1.0f : 0.0f);
                         if (n_acc == 0u) {
-                            ++eagle_consec_zero;
-                            if (eagle_consec_zero >= 3u && eagle_acc_ema < 0.18f) {
-                                eagle_cooldown = 4u;
-                                eagle_consec_zero = 0u;
+                            ++eagle_consec_reject;
+                            if (eagle_consec_reject >= 4u && eagle_acc_ema < 0.40f) {
+                                eagle_cooldown = 2u;
+                                eagle_consec_reject = 0u;
                             }
                         } else {
-                            eagle_consec_zero = 0u;
+                            eagle_consec_reject = 0u;
                         }
                     } else {
                         pld.on_verify_result(m_a + m_b + m_c, n_acc);

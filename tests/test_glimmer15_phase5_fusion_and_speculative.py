@@ -836,10 +836,269 @@ class Glimmer15Phase5FusionAndSpeculativeTest(unittest.TestCase):
         self.assertIn('std::memcmp(hdr.magic, "MGEAG1L1", 8) != 0', eagle_text)
         self.assertIn("qwen_glim_eagle1l_draft(", optim_text)
         self.assertIn("save_slot_to_ssd(slot, static_cast<int>(ssd_idx))", optim_text)
-        self.assertIn("const bool allow_tree_here = can_use_tree_seq1 && (cur_pos < 2552);", optim_text)
+        self.assertIn("qwen_context_iswa_prune_swa_before", optim_text)
+        self.assertIn("((cur_pos < 2552) || (can_prune_swa_64k && (std::uint64_t(cur_pos) + 8u < n_ctx_live)))", optim_text)
         self.assertIn("if (!tree_verified) {", optim_text)
         self.assertIn("hybrid_suffix_plus_eagle1l_gpu_c3_tree", tail_text)
         self.assertIn("--eagle1l-bundle", stage_text)
+
+    def test_plans_bcd_64k_swa_tree_kq_mask_wc_staging_and_eagle_cmd_pool(self) -> None:
+        fgu_comp = (ROOT / "native/app/ps5_glim_ffn_gu.comp").read_text(encoding="utf-8")
+        mmv_comp = (ROOT / "native/app/ps5_glim_mmv.comp").read_text(encoding="utf-8")
+        qkvg_comp = (ROOT / "native/app/ps5_glim_qkvg.comp").read_text(encoding="utf-8")
+        eagle_text = (ROOT / "native/app/glimmer15_eagle_vulkan.inc").read_text(encoding="utf-8")
+        hooks_text = (ROOT / "native/app/qwen_vk_fused_hooks.inc").read_text(encoding="utf-8")
+        optim_text = (ROOT / "native/app/qwen_api_optim.h").read_text(encoding="utf-8")
+        glim_build_text = (ROOT / "tools/build_glimmer15_openai_server.py").read_text(encoding="utf-8")
+
+        # Plan A empirical hardware guard: _c1/_c2/_c3/_c5 retain pure FP32 dot() without per-subblock f16vec2 pack/unpack overhead
+        for comp in (fgu_comp, mmv_comp, qkvg_comp):
+            self.assertNotIn("f16vec2 b0_lo", comp)
+            self.assertIn("dot(b0[c],", comp)
+
+        # Plan B: Q4AM Top-2 + gap23 decoder, 64K SWA masked-cell pruning for Unified-KV Tree-5, and dead EMA rejection gate fix
+        self.assertIn("float * out_gap23", eagle_text)
+        self.assertIn("qwen_context_iswa_prune_swa_before", glim_build_text)
+        self.assertIn("eagle_consec_reject >= 4u && eagle_acc_ema < 0.40f", optim_text)
+
+        # Plan C & D: Cached KQ mask row staging (0 WC reads), 32-q FA Direct-RAM protection, prefill 1024-node cap, persistent Eagle cmd_pool
+        self.assertIn("tl_kq_row_cache_bytes", glim_build_text)
+        self.assertIn("patched_kv_obj = vocab_work_dir / \"llama-kv-cache.cpp.o\"", glim_build_text)
+        self.assertIn("std::min<int64_t>(32, n_q - off)", hooks_text)
+        self.assertIn("ctx->device->max_nodes_per_submit = 1024u;", hooks_text)
+        self.assertIn("g_glim_eagle.cmd_pool.init(dev, dev->compute_queue.get());", eagle_text)
+        self.assertIn("ggml_vk_command_pool_cleanup(dev, eg.cmd_pool);", eagle_text)
+
+        cxx = shutil.which("clang++") or shutil.which("g++")
+        if not cxx:
+            self.skipTest("Host C++20 compiler not available")
+
+        q4_beg = eagle_text.index("static bool qwen_glim_decode_q4am_top2(")
+        q4_end = eagle_text.index("static bool qwen_glim_eagle_submit_step(")
+        q4_cpp = eagle_text[q4_beg:q4_end]
+
+        with tempfile.TemporaryDirectory() as td:
+            src = Path(td) / "plans_abcd_parity.cpp"
+            exe = Path(td) / "plans_abcd_parity"
+            src.write_text(
+                f"""
+                #include <algorithm>
+                #include <cassert>
+                #include <cmath>
+                #include <cstdint>
+                #include <cstring>
+                #include <random>
+                #include <unordered_map>
+                #include <vector>
+
+                {q4_cpp}
+
+                static uint16_t fp32_to_fp16(float f) {{
+                    _Float16 h = static_cast<_Float16>(f);
+                    uint16_t u = 0;
+                    std::memcpy(&u, &h, 2);
+                    return u;
+                }}
+                static float fp16_to_fp32(uint16_t u) {{
+                    _Float16 h;
+                    std::memcpy(&h, &u, 2);
+                    return static_cast<float>(h);
+                }}
+                static _Float16 h_clamp(float v) {{
+                    if (v > 65504.0f) v = 65504.0f;
+                    if (v < -65504.0f) v = -65504.0f;
+                    return static_cast<_Float16>(v);
+                }}
+
+                int main() {{
+                    // 1. Plan A numerical parity across 19,968-dim spiky SwiGLU activations (|x| up to 2500.0)
+                    // for both IQ2/IQ3 (|g|<=15, scale 1/8 * 8) and IQ4_XS (|g|<=127, scale 1/64 * 64)
+                    std::mt19937 rng(20261221u);
+                    std::normal_distribution<float> nd(0.0f, 3.0f);
+                    const int K = 19968;
+                    const int ROWS = 64;
+                    std::vector<float> x(K);
+                    for (int i = 0; i < K; ++i) {{
+                        x[i] = (i % 257 == 0) ? ((i & 1) ? 2450.0f : -2300.0f) : nd(rng);
+                    }}
+                    const int iq4_lut[16] = {{-127,-104,-83,-65,-49,-35,-22,-10,1,13,25,38,53,69,89,113}};
+                    for (int mode = 0; mode < 2; ++mode) {{
+                        const float x_scale  = (mode == 0) ? 0.125f : 0.015625f;
+                        const float db_scale = (mode == 0) ? 8.0f   : 64.0f;
+                        int best_ref = -1, best_pk = -1;
+                        double best_ref_v = -1e30, best_pk_v = -1e30;
+                        double max_rel_err = 0.0;
+                        std::vector<double> ref_rows(ROWS, 0.0);
+                        std::vector<float>  pk_rows(ROWS, 0.0f);
+                        for (int r = 0; r < ROWS; ++r) {{
+                            double ref_sum = 0.0;
+                            float pk_sum = 0.0f;
+                            for (int blk = 0; blk < K; blk += 8) {{
+                                const float db = 0.0018f * (1.0f + 0.15f * float((r + blk) % 13));
+                                _Float16 bx[8], wg[8];
+                                for (int j = 0; j < 8; ++j) {{
+                                    const int g = (mode == 0)
+                                        ? (((int((rng() % 8u) * 2u + 1u)) * ((rng() & 1u) ? -1 : 1))
+                                        )
+                                        : iq4_lut[rng() & 15u];
+                                    ref_sum += double(db) * double(g) * double(x[blk + j]);
+                                    bx[j] = h_clamp(x[blk + j] * x_scale);
+                                    wg[j] = static_cast<_Float16>(float(g));
+                                }}
+                                // Exact 2-way ILP balanced f16vec2 FMA tree + v_pk_add_f16
+                                _Float16 p2x = static_cast<_Float16>(static_cast<_Float16>(wg[0] * bx[0] + wg[2] * bx[2]) +
+                                                                     static_cast<_Float16>(wg[4] * bx[4] + wg[6] * bx[6]));
+                                _Float16 p2y = static_cast<_Float16>(static_cast<_Float16>(wg[1] * bx[1] + wg[3] * bx[3]) +
+                                                                     static_cast<_Float16>(wg[5] * bx[5] + wg[7] * bx[7]));
+                                const float pair_f = static_cast<float>(p2x) + static_cast<float>(p2y);
+                                assert(std::isfinite(pair_f));
+                                pk_sum = std::fma(db * db_scale, pair_f, pk_sum);
+                            }}
+                            assert(std::isfinite(pk_sum));
+                            ref_rows[r] = ref_sum;
+                            pk_rows[r]  = pk_sum;
+                            if (ref_sum > best_ref_v) {{ best_ref_v = ref_sum; best_ref = r; }}
+                            if (double(pk_sum) > best_pk_v) {{ best_pk_v = double(pk_sum); best_pk = r; }}
+                        }}
+                        double max_abs_row = 1.0;
+                        for (int r = 0; r < ROWS; ++r) max_abs_row = std::max(max_abs_row, std::abs(ref_rows[r]));
+                        for (int r = 0; r < ROWS; ++r) {{
+                            const double nrel = std::abs(double(pk_rows[r]) - ref_rows[r]) / max_abs_row;
+                            if (nrel > max_rel_err) max_rel_err = nrel;
+                        }}
+                        assert(max_rel_err < 1.5e-3);
+                        assert(best_ref == best_pk);
+                    }}
+
+                    // 2. Plan B Q4AM Top-2 + exact gap23 dominance verification (including same-WG collision rejection)
+                    std::vector<uint32_t> pkt(1088, 0u);
+                    pkt[0] = 0x5134414Du; pkt[1] = 0x34514D41u; pkt[2] = 202048u; pkt[3] = 0xA55AA55Au;
+                    auto set_wg = [&](uint32_t wg, float v1, float v2, int32_t id) {{
+                        std::memcpy(&pkt[4u + wg * 4u + 0u], &v1, 4);
+                        std::memcpy(&pkt[4u + wg * 4u + 1u], &v2, 4);
+                        pkt[4u + wg * 4u + 2u] = static_cast<uint32_t>(id);
+                        pkt[4u + wg * 4u + 3u] = 0u;
+                    }};
+                    for (uint32_t wg = 0u; wg < 256u; ++wg) set_wg(wg, 10.0f, 9.0f, int32_t(wg * 4u));
+                    // Bimodal split across WG 17 (31.0) and WG 99 (27.5), while all other tokens <= 16.0 -> gap23 = 11.5
+                    set_wg(17u, 31.0f, 15.0f, 1234);
+                    set_wg(99u, 27.5f, 16.0f, 5678);
+                    set_wg(42u, 15.8f, 12.0f, 9012);
+                    int32_t t1 = -1, t2 = -1;
+                    float m0 = 0.0f, g23 = 0.0f;
+                    assert(qwen_glim_decode_q4am_top2(pkt.data(), 202048u, &t1, &t2, &m0, &g23));
+                    assert(t1 == 1234 && t2 == 5678);
+                    assert(std::abs(m0 - 3.5f) < 1e-5f);
+                    assert(std::abs(g23 - 11.5f) < 1e-5f);
+
+                    // Same-WG collision: runner-up 29.0 hides inside WG 17's v2, while WG 99 only has 20.0 -> gap23 = -9.0 < 0!
+                    set_wg(17u, 31.0f, 29.0f, 1234);
+                    set_wg(99u, 20.0f, 16.0f, 5678);
+                    assert(qwen_glim_decode_q4am_top2(pkt.data(), 202048u, &t1, &t2, &m0, &g23));
+                    assert(std::abs(m0 - 2.0f) < 1e-5f);
+                    assert(g23 < 0.0f);
+
+                    // 3. Plan C KQ-mask L1/L2 cached staging bit-exactness & 0-destination-read proof at n_kv=4096, Tree-8 + prefill
+                    const int n_kv = 4096;
+                    const int n_swa = 2048;
+                    const int n_tps = 16;
+                    const uint16_t keep = fp32_to_fp16(0.0f);
+                    const uint16_t drop = fp32_to_fp16(-INFINITY);
+                    struct Cell {{ bool empty; int pos; uint8_t seq_mask; }};
+                    std::vector<Cell> cells(n_kv);
+                    for (int j = 0; j < n_kv; ++j) {{
+                        if (j < 3600) cells[j] = {{ false, j, 0x7 }};
+                        else if (j < 3610) cells[j] = {{ false, 3600 + (j - 3600), uint8_t(1u << (j % 3)) }};
+                        else cells[j] = {{ true, -1, 0 }};
+                    }}
+                    int tok_seq[n_tps];
+                    int tok_pos[n_tps];
+                    for (int i = 0; i < n_tps; ++i) {{
+                        tok_seq[i] = (i < 12) ? 0 : ((i < 14) ? 1 : 2);
+                        tok_pos[i] = 3600 + (i % 6);
+                    }}
+                    int seq_pmin[3] = {{ 3600, 3600, 3600 }};
+                    std::vector<uint16_t> ref_out(n_kv * n_tps, 0xDEADu);
+                    std::vector<uint16_t> opt_out(n_kv * n_tps, 0xBEEFu);
+
+                    // Upstream reference
+                    {{
+                        std::unordered_map<int, int> seq_srct;
+                        std::unordered_map<int, std::vector<int>> seq_idxs;
+                        for (int i = 0; i < n_tps; ++i) {{
+                            const int sid = tok_seq[i];
+                            const int p1 = tok_pos[i];
+                            const int idst = n_kv * i;
+                            bool prev = false;
+                            auto & idxs = seq_idxs[sid];
+                            if (seq_srct.count(sid)) {{
+                                const int idst_prev = n_kv * seq_srct[sid];
+                                std::copy(ref_out.begin() + idst_prev, ref_out.begin() + idst_prev + n_kv, ref_out.begin() + idst);
+                                prev = true;
+                            }} else {{
+                                seq_srct[sid] = i;
+                            }}
+                            for (int jj = 0; jj < n_kv; ++jj) {{
+                                int j = jj;
+                                if (prev) {{
+                                    if (jj >= int(idxs.size())) break;
+                                    j = idxs[jj];
+                                }}
+                                if (cells[j].empty || !(cells[j].seq_mask & (1u << sid))) {{ ref_out[idst + j] = drop; continue; }}
+                                const int p0 = cells[j].pos;
+                                if (!prev && p0 + (n_swa + 32) >= seq_pmin[sid]) idxs.push_back(j);
+                                if (p0 > p1 || (p1 - p0 >= n_swa)) {{ ref_out[idst + j] = drop; continue; }}
+                                ref_out[idst + j] = keep;
+                            }}
+                        }}
+                    }}
+
+                    // Plan C cached staging (poison opt_out before each write & never read from opt_out!)
+                    {{
+                        std::vector<uint16_t> row_cache(3 * n_kv, 0u);
+                        std::unordered_map<int, int> seq_slot;
+                        std::unordered_map<int, std::vector<int>> seq_idxs;
+                        int next_slot = 0;
+                        for (int i = 0; i < n_tps; ++i) {{
+                            const int sid = tok_seq[i];
+                            const int p1 = tok_pos[i];
+                            const int idst = n_kv * i;
+                            bool prev = false;
+                            auto & idxs = seq_idxs[sid];
+                            int slot = 0;
+                            if (seq_slot.count(sid)) {{
+                                slot = seq_slot[sid];
+                                prev = true;
+                            }} else {{
+                                slot = next_slot++;
+                                seq_slot[sid] = slot;
+                            }}
+                            uint16_t * row_dst = row_cache.data() + slot * n_kv;
+                            for (int jj = 0; jj < n_kv; ++jj) {{
+                                int j = jj;
+                                if (prev) {{
+                                    if (jj >= int(idxs.size())) break;
+                                    j = idxs[jj];
+                                }}
+                                if (cells[j].empty || !(cells[j].seq_mask & (1u << sid))) {{ row_dst[j] = drop; continue; }}
+                                const int p0 = cells[j].pos;
+                                if (!prev && p0 + (n_swa + 32) >= seq_pmin[sid]) idxs.push_back(j);
+                                if (p0 > p1 || (p1 - p0 >= n_swa)) {{ row_dst[j] = drop; continue; }}
+                                row_dst[j] = keep;
+                            }}
+                            std::memcpy(opt_out.data() + idst, row_dst, size_t(n_kv) * sizeof(uint16_t));
+                        }}
+                    }}
+                    assert(ref_out == opt_out);
+                    return 0;
+                }}
+                """,
+                encoding="utf-8",
+            )
+            rc = subprocess.run([cxx, "-std=c++20", "-O2", str(src), "-o", str(exe)], capture_output=True, text=True)
+            self.assertEqual(rc.returncode, 0, rc.stderr)
+            rr = subprocess.run([str(exe)], capture_output=True, text=True)
+            self.assertEqual(rr.returncode, 0, rr.stderr)
 
 
 if __name__ == "__main__":

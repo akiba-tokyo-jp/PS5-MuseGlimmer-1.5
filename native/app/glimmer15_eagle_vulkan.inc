@@ -112,6 +112,8 @@ struct GlimmerEagle1LVkState {
     vk_buffer tap_buf;
     vk_buffer kv_buf;
     vk_buffer work_buf;
+    vk_command_pool cmd_pool;
+    vk_context subctx;
     uint64_t total_direct_bytes = 0;
 
     std::array<GlimmerEagle1LTensorDesc, kEagleSlotCount> slots{};
@@ -248,7 +250,8 @@ static bool qwen_glim_decode_q4am_top2(
     uint32_t n_vocab,
     int32_t * out_top1,
     int32_t * out_top2,
-    float * out_margin) noexcept
+    float * out_margin,
+    float * out_gap23 = nullptr) noexcept
 {
     if (!pkt_base || pkt_base[0] != 0x5134414Du || pkt_base[1] != 0x34514D41u ||
         pkt_base[2] != n_vocab || pkt_base[3] != 0xA55AA55Au) {
@@ -256,6 +259,7 @@ static bool qwen_glim_decode_q4am_top2(
     }
     float best1 = -1.0e30f;
     float best2 = -1.0e30f;
+    float v2_best_wg = -1.0e30f;
     int32_t id1 = -1;
     uint32_t best_wg = 0u;
     uint32_t bad_acc = 0u;
@@ -272,6 +276,7 @@ static bool qwen_glim_decode_q4am_top2(
         if (id1 < 0 || v1 > best1 || (v1 == best1 && j1 < id1)) {
             best2 = std::max(best1, v2);
             best1 = v1;
+            v2_best_wg = v2;
             id1 = j1;
             best_wg = wg;
         } else {
@@ -283,6 +288,8 @@ static bool qwen_glim_decode_q4am_top2(
     }
 
     float alt_best = -1.0e30f;
+    float alt_second = -1.0e30f;
+    float v2_best2_wg = -1.0e30f;
     int32_t id2 = -1;
     for (uint32_t wg = 0u; wg < 256u; ++wg) {
         if (wg == best_wg) continue;
@@ -290,16 +297,28 @@ static bool qwen_glim_decode_q4am_top2(
         const int32_t j1 = static_cast<int32_t>(p[2]);
         if (j1 < 0 || uint32_t(j1) >= n_vocab || j1 == id1) continue;
         float v1 = 0.0f;
+        float v2 = 0.0f;
         std::memcpy(&v1, &p[0], sizeof(float));
+        std::memcpy(&v2, &p[1], sizeof(float));
         if (id2 < 0 || v1 > alt_best || (v1 == alt_best && j1 < id2)) {
+            alt_second = alt_best;
             alt_best = v1;
+            v2_best2_wg = v2;
             id2 = j1;
+        } else if (v1 > alt_second) {
+            alt_second = v1;
         }
     }
 
     if (out_top1) *out_top1 = id1;
     if (out_top2) *out_top2 = id2;
     if (out_margin) *out_margin = std::isfinite(best2) ? std::max(0.0f, best1 - best2) : 0.0f;
+    if (out_gap23) {
+        const float other_max = std::max(v2_best_wg, std::max(v2_best2_wg, alt_second));
+        *out_gap23 = (id2 >= 0 && std::isfinite(alt_best) && std::isfinite(other_max))
+            ? (alt_best - other_max)
+            : -1.0f;
+    }
     return true;
 }
 
@@ -315,7 +334,8 @@ static bool qwen_glim_eagle_submit_step(
     uint32_t swa_flags,
     int32_t * out_top1,
     int32_t * out_top2,
-    float * out_margin) noexcept
+    float * out_margin,
+    float * out_gap23 = nullptr) noexcept
 {
     auto & eg = g_glim_eagle;
     if (!eg.loaded || !eg.vk_ctx || !eg.vk_ctx->device || !eg.target_output || !eg.target_tok_embd ||
@@ -394,7 +414,10 @@ static bool qwen_glim_eagle_submit_step(
     }
 
     try {
-        vk_context subctx = ggml_vk_create_temporary_context(dev->compute_queue->cmd_pool);
+        if (!eg.subctx) {
+            eg.subctx = ggml_vk_create_temporary_context(eg.cmd_pool.pool ? eg.cmd_pool : dev->compute_queue->cmd_pool);
+        }
+        vk_context & subctx = eg.subctx;
         ggml_vk_ctx_begin(dev, subctx);
         vk::CommandBuffer & cmd = subctx->s->buffer->buf;
 
@@ -752,8 +775,11 @@ static bool qwen_glim_eagle_submit_step(
         ggml_vk_submit(subctx, dev->fence);
         VK_CHECK(dev->device.waitForFences({ dev->fence }, true, UINT64_MAX), "glimmer15_eagle1l_step", dev);
         dev->device.resetFences({ dev->fence });
-        subctx.reset();
-        ggml_vk_queue_command_pools_cleanup(dev);
+        if (eg.cmd_pool.pool) {
+            ggml_vk_command_pool_cleanup(dev, eg.cmd_pool);
+        } else {
+            ggml_vk_queue_command_pools_cleanup(dev);
+        }
     } catch (...) {
         ctx->descriptor_set_idx = saved_ds_idx;
         ctx->pipeline_descriptor_set_requirements = saved_ds_req;
@@ -771,7 +797,8 @@ static bool qwen_glim_eagle_submit_step(
                 eg.n_vocab,
                 out_top1 ? &out_top1[q] : nullptr,
                 out_top2 ? &out_top2[q] : nullptr,
-                out_margin ? &out_margin[q] : nullptr)) {
+                out_margin ? &out_margin[q] : nullptr,
+                out_gap23 ? &out_gap23[q] : nullptr)) {
             return false;
         }
     }
@@ -906,19 +933,19 @@ extern "C" __attribute__((visibility("default"))) bool qwen_glim_eagle1l_init(
 
         {
             std::lock_guard<std::recursive_mutex> dev_lk(dev->mutex);
-            vk_context subctx = ggml_vk_create_temporary_context(dev->compute_queue->cmd_pool);
-            ggml_vk_ctx_begin(dev, subctx);
+            g_glim_eagle.cmd_pool.init(dev, dev->compute_queue.get());
+            g_glim_eagle.subctx = ggml_vk_create_temporary_context(g_glim_eagle.cmd_pool);
+            ggml_vk_ctx_begin(dev, g_glim_eagle.subctx);
             vk::MemoryBarrier mb(vk::AccessFlagBits::eHostWrite, vk::AccessFlagBits::eShaderRead);
-            subctx->s->buffer->buf.pipelineBarrier(
+            g_glim_eagle.subctx->s->buffer->buf.pipelineBarrier(
                 vk::PipelineStageFlagBits::eHost,
                 vk::PipelineStageFlagBits::eComputeShader,
                 {}, { mb }, {}, {});
-            ggml_vk_ctx_end(subctx);
-            ggml_vk_submit(subctx, dev->fence);
+            ggml_vk_ctx_end(g_glim_eagle.subctx);
+            ggml_vk_submit(g_glim_eagle.subctx, dev->fence);
             VK_CHECK(dev->device.waitForFences({ dev->fence }, true, UINT64_MAX), "glimmer15_eagle1l_upload", dev);
             dev->device.resetFences({ dev->fence });
-            subctx.reset();
-            ggml_vk_queue_command_pools_cleanup(dev);
+            ggml_vk_command_pool_cleanup(dev, g_glim_eagle.cmd_pool);
         }
 
         g_glim_eagle.vk_be = vk_be;
@@ -995,7 +1022,6 @@ extern "C" __attribute__((visibility("default"))) uint32_t qwen_glim_eagle1l_dra
     int32_t * out_b,
     uint32_t * out_nb) noexcept
 {
-    (void)allow_tree_branch;
     if (out_na) *out_na = 0u;
     if (out_nb) *out_nb = 0u;
     if (!g_glim_eagle.loaded || cur_pos < 1 || avail_taps == 0u || avail_taps > 5u ||
@@ -1044,6 +1070,7 @@ extern "C" __attribute__((visibility("default"))) uint32_t qwen_glim_eagle1l_dra
     int32_t d0_top1 = -1;
     int32_t d0_top2 = -1;
     float margin0 = 0.0f;
+    float gap23_0 = -1.0f;
     if (!qwen_glim_eagle_submit_step(
             /*is_step0=*/true,
             M,
@@ -1056,7 +1083,8 @@ extern "C" __attribute__((visibility("default"))) uint32_t qwen_glim_eagle1l_dra
             /*swa_flags=*/0u,
             &d0_top1,
             &d0_top2,
-            &margin0)) {
+            &margin0,
+            &gap23_0)) {
         return 0u;
     }
 

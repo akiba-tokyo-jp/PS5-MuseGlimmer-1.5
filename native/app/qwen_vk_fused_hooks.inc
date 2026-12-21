@@ -584,8 +584,10 @@ static inline void qwen_relax_decode_submit_node_cap(ggml_backend_vk_context * c
     // Upstream ggml_backend_vk_graph_compute asserts device->max_nodes_per_submit == 1 on entry, sets it to 256
     // during node recording, and resets it to 1 on exit. On Glimmer 1.5 Decode, kick off Layers 0..1 (~24 GPU nodes)
     // immediately so CPU recording of Layers 2..51 overlaps behind GPU execution, then coalesce the rest into 4096.
-    if (ctx && ctx->device &&
-        (g_qwen_spec_sel_trace_active || g_qwen_glim_is_decode_pass || qwen_app_route_is_decode())) {
+    if (!ctx || !ctx->device) {
+        return;
+    }
+    if (g_qwen_spec_sel_trace_active || g_qwen_glim_is_decode_pass || qwen_app_route_is_decode()) {
 #if defined(GLIMMER15_NATIVE_TITLE)
         if (ctx->device->max_nodes_per_submit == 256u) {
             ctx->device->max_nodes_per_submit = 4096u;
@@ -596,6 +598,14 @@ static inline void qwen_relax_decode_submit_node_cap(ggml_backend_vk_context * c
         }
 #endif
     }
+#if defined(GLIMMER15_NATIVE_TITLE)
+    else if ((ctx->submit_pending || ctx->almost_ready_fence_pending) &&
+             ctx->device->max_nodes_per_submit == 256u) {
+        // Prefill Plan D: after initial 256-node kick-off submission keeps all 18 WGPs active, coalesce remaining
+        // prefill nodes into 1024-node command buffers (cutting vk_node_cap_splits by ~75% without delaying kick-off).
+        ctx->device->max_nodes_per_submit = 1024u;
+    }
+#endif
 }
 
 static inline void qwen_mark_layer_bndry_captured(unsigned il) noexcept {
