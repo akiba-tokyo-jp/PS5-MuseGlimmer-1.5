@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: MIT
 // PS5 gfx1013 2-Wave64 (128-thread) 2D Register-Blocked Outer-Product Packed-FP16 (v_pk_fma_f16, 20.55 TFLOPS)
 // Coalesced SOA4 GEMM with Direct L0/GL2 GPU LUT Buffer (0 B LDS LUT, 0 startup barriers):
-// - Default Large Tile (N >= 65): BM=128 rows x BN=128 tokens x BK=32 features/WG (17.0 KiB LDS -> 3 WGs/WGP across all quants)
-// - GLIM_GEMM_MED Medium/Small Tile (N = 9..64): BM=64 rows x BN=32 tokens x BK=32 features/WG (6.375 KiB LDS -> up to 8 WGs/WGP,
+// - Default Large Tile (N >= 97): BM=128 rows x BN=128 tokens x BK=32 features/WG (17.0 KiB LDS -> 2 Waves/SIMD, 165+ tok/s)
+// - GLIM_GEMM_MED Medium/Small Tile (N = 6..96): BM=64 rows x BN=32 tokens x BK=32 features/WG (6.375 KiB LDS -> 3 Waves/SIMD,
 //   Wave 0 dequantizes A [64x32] concurrently while Wave 1 loads B [32x32], 4x4=16 outputs/thread in 8 VGPR accumulators)
 #version 450
 #extension GL_EXT_control_flow_attributes : enable
@@ -132,7 +132,11 @@ void dequant_soa4_row4_to_lds(const uint row4_u32_base, const uint k32, const ui
         db_arr[r] = d_r * float(int(sl | (sh << 4u)) - 32);
     }
 #endif
+#if defined(GLIM_GEMM_MED)
+    [[unroll]] for (uint r = 0u; r < 4u; ++r) {
+#else
     [[dont_unroll]] for (uint r = 0u; r < 4u; ++r) {
+#endif
 #if defined(GLIM_IQ2_XS)
         const uint qs    = q_arr[r];
         const uint sign  = qs >> 9u;
@@ -221,7 +225,11 @@ void main() {
             if (a_row_ok) {
                 dequant_soa4_row4_to_lds(row4_u32_base, k32, l4, local_r0, kp0, kp1, kp2, kp3);
             } else {
-                [[unroll]] for (uint r = 0u; r < 4u; ++r) {
+            #if defined(GLIM_GEMM_MED)
+    [[unroll]] for (uint r = 0u; r < 4u; ++r) {
+#else
+    [[dont_unroll]] for (uint r = 0u; r < 4u; ++r) {
+#endif
                     const uint a_off = (local_r0 + r) * 17u;
                     buf_a[a_off + kp0] = f16vec2(0.0hf);
                     buf_a[a_off + kp1] = f16vec2(0.0hf);
@@ -329,7 +337,11 @@ void main() {
         if (a_row_ok) {
             dequant_soa4_row4_to_lds(row4_u32_base, k32, l4, local_r0, kp0, kp1, kp2, kp3);
         } else {
-            [[unroll]] for (uint r = 0u; r < 4u; ++r) {
+        #if defined(GLIM_GEMM_MED)
+    [[unroll]] for (uint r = 0u; r < 4u; ++r) {
+#else
+    [[dont_unroll]] for (uint r = 0u; r < 4u; ++r) {
+#endif
                 const uint a_off = (local_r0 + r) * 17u;
                 buf_a[a_off + kp0] = f16vec2(0.0hf);
                 buf_a[a_off + kp1] = f16vec2(0.0hf);

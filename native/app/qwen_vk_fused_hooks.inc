@@ -2033,7 +2033,7 @@ void __wrap__Z15ggml_vk_mul_matP23ggml_backend_vk_contextRNSt3__110shared_ptrI17
             qwen_ensure_gdn_pipelines(ctx);
             const uint32_t n_cols = static_cast<uint32_t>(dst->ne[1]);
             const bool use_gemm   = (n_cols >= 6u || t_a->type == GGML_TYPE_IQ2_S);
-            const bool use_gemm_m = (use_gemm && n_cols <= 64u);
+            const bool use_gemm_m = (use_gemm && n_cols <= 96u);
             vk_pipeline * pipe_ptr = nullptr;
             if (use_gemm_m) {
                 if (t_a->type == GGML_TYPE_IQ2_XS)       pipe_ptr = &g_qwen_gdn_pipes.glim_gemm_m_iq2_xs;

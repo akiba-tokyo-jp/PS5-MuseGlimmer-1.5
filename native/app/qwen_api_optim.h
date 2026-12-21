@@ -4046,9 +4046,11 @@ struct PrefixCacheHelper {
                     step_limit = tail_canon_pos - i;
                 }
                 std::size_t raw_count = std::min<std::size_t>(engine.prefill_tokens_, step_limit);
+#if !defined(GLIMMER15_NATIVE_TITLE)
                 if (raw_count > chunk) {
                     raw_count = (raw_count / chunk) * chunk;
                 }
+#endif
                 const auto count = std::uint32_t(raw_count);
                 const bool is_final_prompt_step = (i + count >= prompt_len);
                 {

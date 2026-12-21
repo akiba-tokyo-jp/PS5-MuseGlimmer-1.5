@@ -686,6 +686,8 @@ class Glimmer15Phase5FusionAndSpeculativeTest(unittest.TestCase):
         gemm_text = (ROOT / "native/app/ps5_glim_gemm_soa.comp").read_text(encoding="utf-8")
         glim_build_text = (ROOT / "tools/build_glimmer15_openai_server.py").read_text(encoding="utf-8")
 
+        app_cfg = json.loads((ROOT / "config/app.json").read_text(encoding="utf-8"))
+        self.assertEqual(app_cfg.get("prefill_tokens"), 512)
         self.assertFalse((ROOT / "native/app/ps5_glim_lmhead_argmax.comp").exists())
         self.assertNotIn("qwen_glim_lmh_am", hooks_text)
         self.assertIn("phase_flipped", glim_build_text)
@@ -693,7 +695,8 @@ class Glimmer15Phase5FusionAndSpeculativeTest(unittest.TestCase):
         self.assertIn("shared f16vec2 buf_b[32 * 17];", gemm_text)
         self.assertIn("{64u, 32u, 1u}", hooks_text)
         self.assertIn("use_gemm   = (n_cols >= 6u || t_a->type == GGML_TYPE_IQ2_S)", hooks_text)
-        self.assertIn("use_gemm_m = (use_gemm && n_cols <= 64u)", hooks_text)
+        self.assertIn("use_gemm_m = (use_gemm && n_cols <= 96u)", hooks_text)
+        self.assertIn("#if !defined(GLIMMER15_NATIVE_TITLE)\n                if (raw_count > chunk)", optim_text)
         self.assertIn("draft_tree_width5(", optim_text)
 
         cxx = shutil.which("clang++") or shutil.which("g++")
