@@ -800,7 +800,9 @@ class GlimmerSessionSuffixDrafter {
     std::vector<std::int32_t> head4_;
     std::vector<llama_token> last_turn_stream_;
     std::vector<llama_token> cur_stream_;
+    std::vector<std::int32_t> eagle_seed_toks_;
     std::size_t boilerplate_end_ = 0u;
+    std::size_t conv_seed_end_ = 0u;
     bool boilerplate_seeded_ = false;
     std::uint32_t consec_zero_ = 0u;
     std::uint32_t cooldown_ = 0u;
@@ -865,11 +867,12 @@ class GlimmerSessionSuffixDrafter {
 
     void compact_if_needed_unlocked(std::size_t incoming) {
         if (corpus_.size() + incoming + 32u <= kCorpusCap) return;
-        const std::size_t session_len = (corpus_.size() > boilerplate_end_) ? (corpus_.size() - boilerplate_end_) : 0u;
+        const std::size_t static_end = std::max(boilerplate_end_, conv_seed_end_);
+        const std::size_t session_len = (corpus_.size() > static_end) ? (corpus_.size() - static_end) : 0u;
         const std::size_t keep_tail = std::min<std::size_t>(session_len, 32768u);
         std::vector<llama_token> kept;
         kept.reserve(kCorpusCap);
-        kept.insert(kept.end(), corpus_.begin(), corpus_.begin() + static_cast<std::ptrdiff_t>(boilerplate_end_));
+        kept.insert(kept.end(), corpus_.begin(), corpus_.begin() + static_cast<std::ptrdiff_t>(static_end));
         if (keep_tail > 0u) {
             kept.push_back(kSepToken);
             kept.insert(
@@ -930,10 +933,73 @@ class GlimmerSessionSuffixDrafter {
             }
         }
         boilerplate_end_ = corpus_.size();
+
+        // Plan D: Conversational Japanese/English & ATEM `to=self` reasoning phrases placed strictly
+        // after `boilerplate_end_` (`is_bp == false`, `is_recent == false`), so Suffix Automaton only
+        // fires on high-certainty >= 4-gram matches while `eagle_seed_toks_` pre-warms GlimmerEagle1L's
+        // GPU vocabulary shortlist with essential Japanese conversational kanji/kana/auxiliaries on Turn 1.
+        static const char * const kConvSeedPhrases[] = {
+            "The user is asking ",
+            "The user wants to know ",
+            "No tools are needed for this ",
+            "We don't need to call any tools.",
+            "Let's respond clearly and concisely in Japanese.",
+            "Let's provide a clear, well-structured explanation ",
+            "Let's organize the response into ",
+            "unified memory architecture ",
+            "memory bandwidth ",
+            "こんにちは！何かお手伝いできることはありますか？",
+            "ご質問ありがとうございます。分かりやすく説明しますね。",
+            "具体的には、次のようなポイントが挙げられます。",
+            "たとえば、以下のような方法がおすすめです。",
+            "というメリットがあります。一方で、注意点として",
+            "という特徴があります。そのため、",
+            "することができます。これにより、効率よく",
+            "に大きく影響します。適切なバランスを意識することで、",
+            "ぜひ試してみてください！他にも気になる点があれば、いつでも気軽に聞いてくださいね。",
+            "まとめると、最も重要なポイントは次の通りです。",
+            "まず最初に確認しておきたいのは、設定と環境の違いです。",
+            "温度や時間、バランスを意識することで、より良い結果が得られます。",
+            "リラックスして睡眠の質を高めるためには、照明や呼吸、室温を整えるのが効果的です。",
+            "\n\n### 1. ",
+            "\n\n### 2. ",
+            "\n\n### 3. ",
+            "\n1. **",
+            "\n2. **",
+            "\n3. **",
+            "\n- **",
+        };
+        for (const char * s : kConvSeedPhrases) {
+            const int n = llama_tokenize(vocab, s, static_cast<int32_t>(std::strlen(s)), tmp, 128, false, true);
+            if (n >= 4) {
+                for (int i = 0; i < n; ++i) {
+                    push_token_unlocked(tmp[i]);
+                }
+                push_token_unlocked(kSepToken);
+            }
+        }
+        conv_seed_end_ = corpus_.size();
+        eagle_seed_toks_.clear();
+        eagle_seed_toks_.reserve(conv_seed_end_);
+        for (std::size_t i = 0u; i < conv_seed_end_; ++i) {
+            if (corpus_[i] >= 0) {
+                eagle_seed_toks_.push_back(static_cast<std::int32_t>(corpus_[i]));
+            }
+        }
         boilerplate_seeded_ = true;
     }
 
 public:
+    void ensure_seeded(const llama_vocab * vocab) {
+        std::lock_guard<std::mutex> lk(mtx_);
+        ensure_boilerplate_unlocked(vocab);
+    }
+
+    void copy_eagle_seed_tokens(std::vector<std::int32_t> & dst) const {
+        std::lock_guard<std::mutex> lk(mtx_);
+        dst = eagle_seed_toks_;
+    }
+
     void reset_session() {
         consec_zero_ = 0u;
         cooldown_ = 0u;
@@ -947,7 +1013,9 @@ public:
         head2_.clear();
         head4_.clear();
         last_turn_stream_.clear();
+        eagle_seed_toks_.clear();
         boilerplate_end_ = 0u;
+        conv_seed_end_ = 0u;
         boilerplate_seeded_ = false;
         corpus_size_atomic_.store(0u, std::memory_order_relaxed);
     }
@@ -1054,7 +1122,8 @@ public:
                     ++mlen;
                 }
                 const bool is_bp = (static_cast<std::size_t>(pos) < boilerplate_end_);
-                const bool is_recent = (!is_bp && (corpus_.size() - static_cast<std::size_t>(pos) <= 4096u));
+                const bool is_recent = (static_cast<std::size_t>(pos) >= conv_seed_end_ &&
+                                        (corpus_.size() - static_cast<std::size_t>(pos) <= 4096u));
                 const llama_token cand_next = corpus_[static_cast<std::size_t>(pos + 1)];
                 auto record_alt = [&](std::int32_t apos, std::uint32_t alen, std::uint32_t avotes) {
                     const llama_token an = corpus_[static_cast<std::size_t>(apos + 1)];
@@ -1190,7 +1259,8 @@ public:
                         qualified = true;
                     } else if (in_cooldown && best_len >= 6u && disagree <= agree) {
                         qualified = true;
-                    } else if (!in_cooldown && best_len == 3u && agree >= 3u && disagree == 0u) {
+                    } else if (!in_cooldown && best_len == 3u &&
+                               ((agree >= 3u) || (best_recent && agree >= 2u)) && disagree == 0u) {
                         qualified = true;
                     }
                 } else {
@@ -1216,7 +1286,8 @@ public:
                         ++hops;
                         const llama_token cn = corpus_[static_cast<std::size_t>(pos + 1)];
                         const bool is_bp = (static_cast<std::size_t>(pos) < boilerplate_end_);
-                        const bool is_rec = (!is_bp && (corpus_.size() - static_cast<std::size_t>(pos) <= 4096u));
+                        const bool is_rec = (static_cast<std::size_t>(pos) >= conv_seed_end_ &&
+                                             (corpus_.size() - static_cast<std::size_t>(pos) <= 4096u));
                         if (t1_pos < 0 || cn == t1_tok) {
                             if (t1_pos < 0) { t1_pos = pos; t1_tok = cn; }
                             ++t1_votes;
@@ -1265,7 +1336,9 @@ public:
                 } else if (best_len >= 5u || best_is_bp || (best_len >= 4u && agree >= 2u)) {
                     a_target_cap = cap;
                 } else {
-                    a_target_cap = std::min<std::uint32_t>(cap, (best_len == 2u ? 2u : 3u));
+                    a_target_cap = std::min<std::uint32_t>(
+                        cap,
+                        (best_len == 2u || (best_len == 3u && agree < 3u)) ? 2u : 3u);
                 }
             }
 
@@ -1378,6 +1451,7 @@ struct MtpSpeculativeStats {
     std::uint64_t cross_turn_escapes = 0;
     std::uint64_t prior_reasoning_pruned = 0;
     std::uint64_t duplicate_turns_collapsed = 0;
+    std::uint64_t lazy_gbnf_activations = 0;
 };
 
 class MtpSpeculativeDecoder {
@@ -4391,7 +4465,8 @@ struct PrefixCacheHelper {
         const std::vector<std::string> & prior_assistant_replies = {},
         bool prior_rut_detected = false,
         const std::string & latest_user_content = "",
-        bool direct_user_prefill = false)
+        bool direct_user_prefill = false,
+        const std::string & lazy_tool_gbnf_grammar = "")
     {
 #if __has_include("llama-ext.h")
         engine.require_healthy();
@@ -4662,7 +4737,51 @@ struct PrefixCacheHelper {
                 const bool allow_eagle_cfg  = (spec_mode >= 2u) && sampling.is_pure_greedy();
                 if (allow_suffix_cfg) {
                     pld.begin_request(engine.vocabulary_, engine.prompt_.data(), engine.prompt_.size(), max_out + 8u);
+                } else if (allow_eagle_cfg) {
+                    pld.ensure_seeded(engine.vocabulary_);
                 }
+
+                bool eagle_ready = false;
+#if defined(__ELF__)
+                if (allow_eagle_cfg && qwen_glim_eagle1l_is_ready && qwen_glim_eagle1l_reset_kv && qwen_glim_eagle1l_draft) {
+                    eagle_ready = qwen_glim_eagle1l_is_ready();
+                    if (eagle_ready) {
+                        qwen_glim_eagle1l_reset_kv();
+                        static_assert(sizeof(llama_token) == sizeof(std::int32_t), "llama_token int32");
+                        if (qwen_glim_eagle1l_observe_tokens) {
+                            std::vector<std::int32_t> seed_toks;
+                            pld.copy_eagle_seed_tokens(seed_toks);
+                            if (!seed_toks.empty()) {
+                                qwen_glim_eagle1l_observe_tokens(
+                                    seed_toks.data(),
+                                    static_cast<std::uint32_t>(seed_toks.size()));
+                            }
+                            if (!engine.prompt_.empty()) {
+                                qwen_glim_eagle1l_observe_tokens(
+                                    reinterpret_cast<const std::int32_t *>(engine.prompt_.data()),
+                                    static_cast<std::uint32_t>(engine.prompt_.size()));
+                            }
+                        }
+                    }
+                }
+#endif
+
+                // Plan A: Lazy Tool GBNF Activation.
+                // When `tool_choice` is `"auto"` / unset (OpenCode's default), keep GBNF dormant during
+                // `to=self` (`思考`), `to=commentary`, and `to=user` (normal conversation) so GPU 4 KiB Q4AM
+                // Top-2 reduction and Unified-KV 3-Sequence Tree-5 run at full speed, arming `lazy_tool_gbnf_grammar`
+                // on the exact token where an assistant sub-message header diverges into a tool recipient.
+                struct LazyToolHeaderState {
+                    bool enabled = false;
+                    bool awaiting_assistant_prefix = false;
+                    bool in_header = false;
+                    std::string prefix_buf;
+                    std::string hdr_text;
+                    std::vector<llama_token> hdr_toks;
+                } lazy_hdr;
+                lazy_hdr.enabled = (!lazy_tool_gbnf_grammar.empty() && gram_guard.raw_grammar == nullptr);
+                lazy_hdr.in_header = (lazy_hdr.enabled && !direct_user_prefill);
+
                 std::uint32_t generated = 0u;
                 bool abort_spec_batch = false;
                 auto emit_checked = [&](llama_token tid, float tr_margin, std::uint8_t tr_cols, std::uint8_t tr_src) -> bool {
@@ -4674,10 +4793,124 @@ struct PrefixCacheHelper {
                     if (allow_suffix_cfg) {
                         pld.on_emitted(tid);
                     }
+#if defined(__ELF__)
+                    if (eagle_ready && qwen_glim_eagle1l_observe_tokens) {
+                        const std::int32_t obs_t = static_cast<std::int32_t>(tid);
+                        qwen_glim_eagle1l_observe_tokens(&obs_t, 1u);
+                    }
+#endif
                     if (on_trace && generated < 2048u) {
                         on_trace(static_cast<std::int32_t>(tid), tr_margin, tr_cols, tr_src);
                     }
                     std::string piece = render_tok(tid);
+                    if (lazy_hdr.enabled && gram_guard.raw_grammar == nullptr) {
+                        if (tid == kGlimmerEomTokenId || piece == "<|eom|>") {
+                            lazy_hdr.in_header = false;
+                            lazy_hdr.awaiting_assistant_prefix = true;
+                            lazy_hdr.prefix_buf.clear();
+                            lazy_hdr.hdr_text.clear();
+                            lazy_hdr.hdr_toks.clear();
+                        } else if (lazy_hdr.awaiting_assistant_prefix) {
+                            constexpr std::string_view kAsstStart = "<|start|>assistant";
+                            lazy_hdr.prefix_buf += piece;
+                            if (lazy_hdr.prefix_buf.size() < kAsstStart.size()) {
+                                if (kAsstStart.substr(0, lazy_hdr.prefix_buf.size()) != lazy_hdr.prefix_buf) {
+                                    lazy_hdr.awaiting_assistant_prefix = false;
+                                    lazy_hdr.prefix_buf.clear();
+                                }
+                            } else {
+                                if (lazy_hdr.prefix_buf.compare(0, kAsstStart.size(), kAsstStart) == 0) {
+                                    const std::string rem = lazy_hdr.prefix_buf.substr(kAsstStart.size());
+                                    lazy_hdr.awaiting_assistant_prefix = false;
+                                    lazy_hdr.prefix_buf.clear();
+                                    lazy_hdr.in_header = rem.empty();
+                                    lazy_hdr.hdr_text.clear();
+                                    lazy_hdr.hdr_toks.clear();
+                                } else {
+                                    lazy_hdr.awaiting_assistant_prefix = false;
+                                    lazy_hdr.prefix_buf.clear();
+                                }
+                            }
+                        } else if (lazy_hdr.in_header) {
+                            static constexpr std::string_view kNonToolHeaders[] = {
+                                " to=self<|message|>",
+                                " to=user<|message|>",
+                                " to=commentary<|message|>",
+                                "<|message|>",
+                            };
+                            lazy_hdr.hdr_text += piece;
+                            lazy_hdr.hdr_toks.push_back(tid);
+                            bool exact_non_tool = false;
+                            bool prefix_non_tool = false;
+                            for (std::string_view nh : kNonToolHeaders) {
+                                if (lazy_hdr.hdr_text == nh) {
+                                    exact_non_tool = true;
+                                    break;
+                                }
+                                if (lazy_hdr.hdr_text.size() < nh.size() &&
+                                    nh.compare(0, lazy_hdr.hdr_text.size(), lazy_hdr.hdr_text) == 0) {
+                                    prefix_non_tool = true;
+                                }
+                            }
+                            if (exact_non_tool) {
+                                lazy_hdr.in_header = false;
+                                lazy_hdr.hdr_text.clear();
+                                lazy_hdr.hdr_toks.clear();
+                            } else if (!prefix_non_tool) {
+                                lazy_hdr.in_header = false;
+                                llama_sampler * gs = llama_sampler_init_grammar(
+                                    engine.vocabulary_, lazy_tool_gbnf_grammar.c_str(), "root");
+                                bool can_arm = (gs != nullptr);
+                                if (can_arm) {
+                                    for (llama_token ht : lazy_hdr.hdr_toks) {
+                                        llama_token_data td_chk{ ht, 0.0f, 0.0f };
+                                        llama_token_data_array arr_chk{ &td_chk, 1u, -1, false };
+                                        llama_sampler_apply(gs, &arr_chk);
+                                        if (!std::isfinite(td_chk.logit)) {
+                                            can_arm = false;
+                                            break;
+                                        }
+                                        llama_sampler_accept(gs, ht);
+                                    }
+                                }
+                                if (can_arm) {
+                                    auto sparams = llama_sampler_chain_default_params();
+                                    sparams.no_perf = true;
+                                    llama_sampler * ch = llama_sampler_chain_init(sparams);
+                                    llama_sampler * gs_ch = ch
+                                        ? llama_sampler_init_grammar(
+                                              engine.vocabulary_, lazy_tool_gbnf_grammar.c_str(), "root")
+                                        : nullptr;
+                                    if (ch && gs_ch) {
+                                        llama_sampler_chain_add(ch, gs_ch);
+                                        llama_sampler_chain_add(ch, llama_sampler_init_greedy());
+                                        for (llama_token ht : lazy_hdr.hdr_toks) {
+                                            llama_sampler_accept(ch, ht);
+                                        }
+                                        gram_guard.raw_grammar = gs;
+                                        gram_guard.chain = ch;
+                                        if (gram_candidates.size() < static_cast<std::size_t>(n_vocab)) {
+                                            gram_candidates.resize(static_cast<std::size_t>(n_vocab));
+                                        }
+                                        lazy_hdr.enabled = false;
+                                        abort_spec_batch = true;
+                                        sync_full_logits_mode();
+                                        if (pld_stats) {
+                                            ++pld_stats->lazy_gbnf_activations;
+                                        }
+                                    } else {
+                                        if (gs_ch) llama_sampler_free(gs_ch);
+                                        if (ch) llama_sampler_free(ch);
+                                        llama_sampler_free(gs);
+                                    }
+                                } else if (gs) {
+                                    llama_sampler_free(gs);
+                                }
+                                lazy_hdr.hdr_text.clear();
+                                lazy_hdr.hdr_toks.clear();
+                            }
+                        }
+                    }
                     const std::uint32_t prev_ct_esc = sampler_ctrl.total_cross_turn_escapes();
                     const auto lact = sampler_ctrl.on_token_emitted(
                         static_cast<std::int32_t>(tid),
@@ -4720,26 +4953,8 @@ struct PrefixCacheHelper {
                     return true;
                 }
 
-                bool eagle_ready = false;
-#if defined(__ELF__)
-                if (allow_eagle_cfg && qwen_glim_eagle1l_is_ready && qwen_glim_eagle1l_reset_kv && qwen_glim_eagle1l_draft) {
-                    eagle_ready = qwen_glim_eagle1l_is_ready();
-                    if (eagle_ready) {
-                        qwen_glim_eagle1l_reset_kv();
-                        static_assert(sizeof(llama_token) == sizeof(std::int32_t), "llama_token int32");
-                        if (qwen_glim_eagle1l_observe_tokens && !engine.prompt_.empty()) {
-                            qwen_glim_eagle1l_observe_tokens(
-                                reinterpret_cast<const std::int32_t *>(engine.prompt_.data()),
-                                static_cast<std::uint32_t>(engine.prompt_.size()));
-                        }
-                        if (qwen_glim_eagle1l_observe_tokens) {
-                            const std::int32_t pt = static_cast<std::int32_t>(pending_tok);
-                            qwen_glim_eagle1l_observe_tokens(&pt, 1u);
-                        }
-                    }
-                }
-#endif
-                std::uint32_t eagle_avail_taps = (eagle_ready && prefill_ran_gpu && cur_pos >= 1) ? 1u : 0u;
+                std::uint32_t eagle_avail_taps =
+                    (eagle_ready && prefill_ran_gpu && cur_pos >= 1 && !abort_spec_batch) ? 1u : 0u;
                 std::uint32_t eagle_tap_cols[5]{ 0u, 0u, 0u, 0u, 0u };
                 std::int32_t  eagle_ver_toks[5]{ static_cast<std::int32_t>(pending_tok), 0, 0, 0, 0 };
                 std::uint32_t eagle_consec_abstain = 0u;
@@ -4825,7 +5040,7 @@ struct PrefixCacheHelper {
 #if defined(__ELF__)
                     can_prune_swa_64k = (qwen_context_iswa_prune_swa_before != nullptr);
 #endif
-                    const bool allow_tree_here = can_use_tree_seq1 && spec_allowed_now &&
+                    const bool allow_tree_here = can_use_tree_seq1 && (gram_guard.chain == nullptr) && spec_allowed_now &&
                         ((cur_pos < 2552) || (can_prune_swa_64k && (std::uint64_t(cur_pos) + 8u < n_ctx_live)));
                     qwen_api_opt::GlimmerTreeDraft td =
                         (!allow_suffix_spec || (gram_guard.chain && pending_tok == kGlimmerEomTokenId))
@@ -4866,10 +5081,10 @@ struct PrefixCacheHelper {
                             --eagle_cooldown;
                         } else {
                             // Muse-Glimmer-1.5 raw model.output logits have logit_scale = 0.196116 (1 nat = 5.10 raw units).
-                            // Sunk-cost-optimal 3-regime thresholds (_c1 < 8.0 <= _c2 < 16.5 <= _c3 when Step-1 margin >= 9.5):
-                            const float tau_min    = (eagle_acc_ema >= 0.52f) ? 7.8f : 9.2f;
-                            const float tau_branch = (eagle_acc_ema >= 0.58f) ? 16.0f : 17.5f;
-                            const float tau_c5     = 9.5f;
+                            // Sunk-cost-optimal linear _c2 / _c3 / _c4 thresholds calibrated to PS5 step costs + Top-3 tail gap:
+                            const float tau_min    = (eagle_acc_ema >= 0.48f) ? 6.2f : 7.5f;
+                            const float tau_branch = (eagle_acc_ema >= 0.54f) ? 15.2f : 17.0f;
+                            const float tau_c5     = 9.6f;
                             std::int32_t ea_a[4]{};
                             std::int32_t ea_b[4]{};
                             std::uint32_t ea_na = 0u;
@@ -4880,7 +5095,7 @@ struct PrefixCacheHelper {
                                 eagle_tap_cols,
                                 eagle_ver_toks,
                                 max_draft,
-                                allow_tree_here,
+                                /*allow_tree_branch=*/false,
                                 tau_min,
                                 tau_branch,
                                 tau_c5,
@@ -4936,6 +5151,7 @@ struct PrefixCacheHelper {
                             eagle_ver_toks[0] = static_cast<std::int32_t>(pending_tok);
                         }
                         if (!emit_checked(pending_tok, step_margin, 1u, 0u)) break;
+                        if (abort_spec_batch) eagle_avail_taps = 0u;
                         continue;
                     }
 

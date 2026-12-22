@@ -101,6 +101,7 @@ struct ApiRequest {
     std::string rendered_prefix;
     std::string rendered_system_prefix;
     std::string gbnf_grammar;
+    std::string lazy_tool_gbnf_grammar;
     Json tools = Json::array();
     bool uses_atem_protocol = false;
     bool atem_direct_user_prefill = false;
@@ -915,9 +916,22 @@ inline void serve_openai_api(
                             }
                             if (!filtered.empty()) gbnf_tools = std::move(filtered);
                         }
-                        const bool allow_analysis = enable_thinking || !tool_choice_required;
-                        job->req.gbnf_grammar = glimmer15::build_atem_tool_gbnf_grammar(
-                            gbnf_tools, tool_choice_required, allow_analysis);
+                        const bool use_lazy_grammar =
+                            !tool_choice_required &&
+                            (!body.contains("lazy_tool_grammar") ||
+                             !body["lazy_tool_grammar"].is_boolean() ||
+                             body["lazy_tool_grammar"].get<bool>());
+                        if (use_lazy_grammar) {
+                            job->req.lazy_tool_gbnf_grammar = glimmer15::build_atem_tool_gbnf_grammar(
+                                gbnf_tools,
+                                /*require_tool_call=*/true,
+                                /*allow_analysis=*/false,
+                                /*allow_generic_tool_recipient=*/true);
+                        } else {
+                            const bool allow_analysis = enable_thinking || !tool_choice_required;
+                            job->req.gbnf_grammar = glimmer15::build_atem_tool_gbnf_grammar(
+                                gbnf_tools, tool_choice_required, allow_analysis);
+                        }
                     }
                 }
 #endif

@@ -37,6 +37,7 @@ layout(binding = 4) readonly  buffer LutBuf4 { uvec4 lut4[];      };
 shared float s_b1[4];
 shared float s_b2[4];
 shared int   s_i1[4];
+shared int   s_i2[4];
 shared uint  s_bad[4];
 
 void main() {
@@ -55,6 +56,7 @@ void main() {
     float b1  = uintBitsToFloat(0xFF800000u); // -inf
     float b2  = uintBitsToFloat(0xFF800000u); // -inf
     int   i1  = 2147483647;
+    int   i2  = 2147483647;
     uint  bad = (gl_SubgroupSize == 64u) ? 0u : 1u;
 
     // 256 workgroups * 4 Wave64 subgroups = 1,024 subgroups striding across n_groups 4-row SOA4 tiles
@@ -123,10 +125,12 @@ void main() {
                         const int j = int(tok);
                         if (s > b1 || (s == b1 && j < i1)) {
                             b2 = b1;
+                            i2 = i1;
                             b1 = s;
                             i1 = j;
-                        } else if (s > b2) {
+                        } else if (s > b2 || (s == b2 && j < i2)) {
                             b2 = s;
+                            i2 = j;
                         }
                     }
                 }
@@ -138,6 +142,7 @@ void main() {
         s_b1[wave_id]  = b1;
         s_b2[wave_id]  = b2;
         s_i1[wave_id]  = i1;
+        s_i2[wave_id]  = i2;
         s_bad[wave_id] = bad;
     }
     barrier();
@@ -146,18 +151,27 @@ void main() {
         float cb1  = s_b1[0];
         float cb2  = s_b2[0];
         int   ci1  = s_i1[0];
+        int   ci2  = s_i2[0];
         uint  cbad = s_bad[0];
         [[unroll]] for (uint k = 1u; k < 4u; ++k) {
             cbad |= s_bad[k];
             const float v1 = s_b1[k];
             const float v2 = s_b2[k];
             const int   j1 = s_i1[k];
+            const int   j2 = s_i2[k];
             if (v1 > cb1 || (v1 == cb1 && j1 < ci1)) {
-                cb2 = max(cb1, v2);
+                if (cb1 > v2 || (cb1 == v2 && ci1 < j2)) {
+                    cb2 = cb1;
+                    ci2 = ci1;
+                } else {
+                    cb2 = v2;
+                    ci2 = j2;
+                }
                 cb1 = v1;
                 ci1 = j1;
-            } else {
-                cb2 = max(cb2, v1);
+            } else if (v1 > cb2 || (v1 == cb2 && j1 < ci2)) {
+                cb2 = v1;
+                ci2 = j1;
             }
         }
 
@@ -172,6 +186,6 @@ void main() {
         dst_u[pkt + 0u] = floatBitsToUint(cb1);
         dst_u[pkt + 1u] = floatBitsToUint(cb2);
         dst_u[pkt + 2u] = uint(ci1);
-        dst_u[pkt + 3u] = cbad;
+        dst_u[pkt + 3u] = (cbad != 0u) ? 0x80000000u : (uint(ci2) & 0x7FFFFFFFu);
     }
 }

@@ -536,7 +536,17 @@ public:
                             if (pr[off + j] != gen_ids_[n - 8u + j]) { eq8 = false; break; }
                         }
                         if (!eq8) continue;
-                        if (!in_self_thought_) {
+                        if (pr.size() > 64u) {
+                            // Long multi-paragraph prior explanation: allow short <=15-token heading/topic
+                            // references on follow-up turns so Suffix Automaton stays active, only escaping
+                            // if >= 16 consecutive tokens are copied verbatim.
+                            if (n < 16u || off < 8u) continue;
+                            bool eq_pre8 = true;
+                            for (std::size_t j = 1u; j <= 8u; ++j) {
+                                if (pr[off - j] != gen_ids_[n - 8u - j]) { eq_pre8 = false; break; }
+                            }
+                            if (!eq_pre8) continue;
+                        } else if (!in_self_thought_) {
                             if (n < 10u || off < 2u ||
                                 pr[off - 1u] != gen_ids_[n - 9u] ||
                                 pr[off - 2u] != gen_ids_[n - 10u]) {

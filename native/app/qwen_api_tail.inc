@@ -550,6 +550,7 @@
                     {"cross_turn_escapes", mtp_decoder.stats_.cross_turn_escapes},
                     {"prior_reasoning_pruned", mtp_decoder.stats_.prior_reasoning_pruned},
                     {"duplicate_turns_collapsed", mtp_decoder.stats_.duplicate_turns_collapsed},
+                    {"lazy_gbnf_activations", mtp_decoder.stats_.lazy_gbnf_activations},
 #else
                     {"active", mtp_decoder.active()},
 #endif
@@ -833,7 +834,8 @@
                         job->req.prior_assistant_replies,
                         job->req.prior_rut_detected,
                         job->req.latest_user_content,
-                        job->req.atem_direct_user_prefill);
+                        job->req.atem_direct_user_prefill,
+                        job->req.lazy_tool_gbnf_grammar);
                     if (!ran_target_greedy) {
                         for (std::uint32_t step = 0; step < max_out; ++step) {
                             if (job->cancelled.load() || job->disconnected.load()) {

@@ -516,7 +516,8 @@ inline std::string gbnf_escape_literal(std::string_view s) {
 inline std::string build_atem_tool_gbnf_grammar(
     const Json & tools,
     bool require_tool_call = false,
-    bool allow_analysis = true)
+    bool allow_analysis = true,
+    bool allow_generic_tool_recipient = false)
 {
     if (!tools.is_array() || tools.empty()) return "";
 
@@ -577,10 +578,19 @@ inline std::string build_atem_tool_gbnf_grammar(
             args_expr = choice;
         }
 
-        g += trule + " ::= " +
-             gbnf_escape_literal(" to=" + name + "<|message|><atem:function_calls>\n<atem:invoke name=\"" + name + "\">\n") +
-             " " + args_expr + " " +
-             gbnf_escape_literal("</atem:invoke>\n</atem:function_calls>") + "\n";
+        if (allow_generic_tool_recipient) {
+            g += trule + " ::= (" +
+                 gbnf_escape_literal(" to=" + name) +
+                 " | \" to=tool\" | \" to=functions\") " +
+                 gbnf_escape_literal("<|message|><atem:function_calls>\n<atem:invoke name=\"" + name + "\">\n") +
+                 " " + args_expr + " " +
+                 gbnf_escape_literal("</atem:invoke>\n</atem:function_calls>") + "\n";
+        } else {
+            g += trule + " ::= " +
+                 gbnf_escape_literal(" to=" + name + "<|message|><atem:function_calls>\n<atem:invoke name=\"" + name + "\">\n") +
+                 " " + args_expr + " " +
+                 gbnf_escape_literal("</atem:invoke>\n</atem:function_calls>") + "\n";
+        }
     }
 
     if (tool_rule_names.empty()) return "";

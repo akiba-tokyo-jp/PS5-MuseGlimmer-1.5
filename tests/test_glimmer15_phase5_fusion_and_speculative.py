@@ -50,7 +50,7 @@ class Glimmer15Phase5FusionAndSpeculativeTest(unittest.TestCase):
             self.assertTrue(hdr.is_file())
             hdr_txt = hdr.read_text(encoding="utf-8")
             spv_files = sorted((out_dir / "ps5_gdn_shaders").glob("qwen_ps5_glim_*.spv"))
-            self.assertEqual(len(spv_files), 53)
+            self.assertEqual(len(spv_files), 63)
             for spv in spv_files:
                 sz = spv.stat().st_size
                 self.assertGreater(sz, 0)
@@ -818,6 +818,16 @@ class Glimmer15Phase5FusionAndSpeculativeTest(unittest.TestCase):
             "glim_wog_iq2_xs_c3",
             "glim_wog_iq3_xxs_c3",
             "glim_wog_iq4_xs_c3",
+            "glim_fgu_iq2_xs_c4",
+            "glim_fgu_iq2_s_c4",
+            "glim_qkvg_iq3_xxs_c4",
+            "glim_qkvg_iq4_xs_c4",
+            "glim_mmv_iq2_xs_c4",
+            "glim_mmv_iq3_xxs_c4",
+            "glim_mmv_iq4_xs_c4",
+            "glim_wog_iq2_xs_c4",
+            "glim_wog_iq3_xxs_c4",
+            "glim_wog_iq4_xs_c4",
             "glim_eagle_prep",
             "glim_eagle_swa",
             "glim_eagle_lmh_sl",
@@ -840,6 +850,10 @@ class Glimmer15Phase5FusionAndSpeculativeTest(unittest.TestCase):
         self.assertIn("((cur_pos < 2552) || (can_prune_swa_64k && (std::uint64_t(cur_pos) + 8u < n_ctx_live)))", optim_text)
         self.assertIn("if (!tree_verified) {", optim_text)
         self.assertIn("hybrid_suffix_plus_eagle1l_gpu_c3_tree", tail_text)
+        self.assertIn("lazy_gbnf_activations", tail_text)
+        self.assertIn("lazy_tool_gbnf_grammar", (ROOT / "native/app/openai_server.h").read_text(encoding="utf-8"))
+        self.assertIn("LazyToolHeaderState", optim_text)
+        self.assertIn("kConvSeedPhrases", optim_text)
         self.assertIn("--eagle1l-bundle", stage_text)
 
     def test_plans_bcd_64k_swa_tree_kq_mask_wc_staging_and_eagle_cmd_pool(self) -> None:
@@ -993,11 +1007,15 @@ class Glimmer15Phase5FusionAndSpeculativeTest(unittest.TestCase):
                     assert(t1 == 1234 && t2 == 5678);
                     assert(std::abs(m0 - 3.5f) < 1e-5f);
 
-                    // Same-WG collision: runner-up 29.0 inside WG 17's v2 still yields exact margin = 2.0!
+                    // Same-WG collision: runner-up 29.0 (id=7777 packed in p[3]) inside WG 17's v2 yields exact Top-2 id & top2_margin!
                     set_wg(17u, 31.0f, 29.0f, 1234);
+                    pkt[4u + 17u * 4u + 3u] = 7777u;
                     set_wg(99u, 20.0f, 16.0f, 5678);
-                    assert(qwen_glim_decode_q4am_top2(pkt.data(), 202048u, &t1, &t2, &m0));
+                    float tm2 = 0.0f;
+                    assert(qwen_glim_decode_q4am_top2(pkt.data(), 202048u, &t1, &t2, &m0, &tm2));
+                    assert(t1 == 1234 && t2 == 7777);
                     assert(std::abs(m0 - 2.0f) < 1e-5f);
+                    assert(std::abs(tm2 - 9.0f) < 1e-5f);
 
                     // 3. Plan C KQ-mask L1/L2 cached staging bit-exactness & 0-destination-read proof at n_kv=4096, Tree-8 + prefill
                     const int n_kv = 4096;

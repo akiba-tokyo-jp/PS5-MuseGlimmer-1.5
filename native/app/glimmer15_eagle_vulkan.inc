@@ -250,7 +250,8 @@ static bool qwen_glim_decode_q4am_top2(
     uint32_t n_vocab,
     int32_t * out_top1,
     int32_t * out_top2,
-    float * out_margin) noexcept
+    float * out_margin,
+    float * out_top2_margin = nullptr) noexcept
 {
     if (!pkt_base || pkt_base[0] != 0x5134414Du || pkt_base[1] != 0x34514D41u ||
         pkt_base[2] != n_vocab || pkt_base[3] != 0xA55AA55Au) {
@@ -258,50 +259,67 @@ static bool qwen_glim_decode_q4am_top2(
     }
     float best1 = -1.0e30f;
     float best2 = -1.0e30f;
+    float best3 = -1.0e30f;
     int32_t id1 = -1;
-    uint32_t best_wg = 0u;
+    int32_t id2 = -1;
     uint32_t bad_acc = 0u;
+
+    auto push_cand = [&](float val, int32_t cid) noexcept {
+        if (!std::isfinite(val) || cid < 0 || uint32_t(cid) >= n_vocab) return;
+        if (cid == id1) {
+            if (val > best1) best1 = val;
+            return;
+        }
+        if (cid == id2) {
+            if (val > best1 || (val == best1 && cid < id1)) {
+                best2 = best1;
+                id2   = id1;
+                best1 = val;
+                id1   = cid;
+            } else if (val > best2) {
+                best2 = val;
+            }
+            return;
+        }
+        if (id1 < 0 || val > best1 || (val == best1 && cid < id1)) {
+            best3 = best2;
+            best2 = best1;
+            id2   = id1;
+            best1 = val;
+            id1   = cid;
+        } else if (id2 < 0 || val > best2 || (val == best2 && cid < id2)) {
+            best3 = best2;
+            best2 = val;
+            id2   = cid;
+        } else if (val > best3) {
+            best3 = val;
+        }
+    };
 
     for (uint32_t wg = 0u; wg < 256u; ++wg) {
         const uint32_t * p = pkt_base + 4u + wg * 4u;
-        bad_acc |= p[3];
+        bad_acc |= (p[3] & 0x80000000u);
         const int32_t j1 = static_cast<int32_t>(p[2]);
-        if (j1 < 0 || uint32_t(j1) >= n_vocab) continue;
+        const int32_t j2 = static_cast<int32_t>(p[3] & 0x7FFFFFFFu);
         float v1 = 0.0f;
         float v2 = 0.0f;
         std::memcpy(&v1, &p[0], sizeof(float));
         std::memcpy(&v2, &p[1], sizeof(float));
-        if (id1 < 0 || v1 > best1 || (v1 == best1 && j1 < id1)) {
-            best2 = std::max(best1, v2);
-            best1 = v1;
-            id1 = j1;
-            best_wg = wg;
-        } else {
-            best2 = std::max(best2, v1);
-        }
+        push_cand(v1, j1);
+        push_cand(v2, j2);
     }
     if (bad_acc != 0u || id1 < 0 || !std::isfinite(best1)) {
         return false;
     }
 
-    float alt_best = -1.0e30f;
-    int32_t id2 = -1;
-    for (uint32_t wg = 0u; wg < 256u; ++wg) {
-        if (wg == best_wg) continue;
-        const uint32_t * p = pkt_base + 4u + wg * 4u;
-        const int32_t j1 = static_cast<int32_t>(p[2]);
-        if (j1 < 0 || uint32_t(j1) >= n_vocab || j1 == id1) continue;
-        float v1 = 0.0f;
-        std::memcpy(&v1, &p[0], sizeof(float));
-        if (id2 < 0 || v1 > alt_best || (v1 == alt_best && j1 < id2)) {
-            alt_best = v1;
-            id2 = j1;
-        }
-    }
-
     if (out_top1) *out_top1 = id1;
     if (out_top2) *out_top2 = id2;
     if (out_margin) *out_margin = std::isfinite(best2) ? std::max(0.0f, best1 - best2) : 0.0f;
+    if (out_top2_margin) {
+        *out_top2_margin = (id2 >= 0 && std::isfinite(best2) && std::isfinite(best3))
+            ? std::max(0.0f, best2 - best3)
+            : 0.0f;
+    }
     return true;
 }
 
@@ -317,7 +335,8 @@ static bool qwen_glim_eagle_submit_step(
     uint32_t swa_flags,
     int32_t * out_top1,
     int32_t * out_top2,
-    float * out_margin) noexcept
+    float * out_margin,
+    float * out_top2_margin = nullptr) noexcept
 {
     auto & eg = g_glim_eagle;
     if (!eg.loaded || !eg.vk_ctx || !eg.vk_ctx->device || !eg.target_output || !eg.target_tok_embd ||
@@ -366,13 +385,15 @@ static bool qwen_glim_eagle_submit_step(
         return (cols == 1u) ? g_qwen_gdn_pipes.glim_mmv_iq3_xxs_c1
                             : ((cols == 2u) ? g_qwen_gdn_pipes.glim_mmv_iq3_xxs_c2
                                             : ((cols == 3u) ? g_qwen_gdn_pipes.glim_mmv_iq3_xxs_c3
-                                                            : g_qwen_gdn_pipes.glim_mmv_iq3_xxs_c5));
+                                                            : ((cols == 4u) ? g_qwen_gdn_pipes.glim_mmv_iq3_xxs_c4
+                                                                            : g_qwen_gdn_pipes.glim_mmv_iq3_xxs_c5)));
     };
     auto pick_mmv_q2 = [&](uint32_t cols) -> vk_pipeline & {
         return (cols == 1u) ? g_qwen_gdn_pipes.glim_mmv_iq2_xs_c1
                             : ((cols == 2u) ? g_qwen_gdn_pipes.glim_mmv_iq2_xs_c2
                                             : ((cols == 3u) ? g_qwen_gdn_pipes.glim_mmv_iq2_xs_c3
-                                                            : g_qwen_gdn_pipes.glim_mmv_iq2_xs_c5));
+                                                            : ((cols == 4u) ? g_qwen_gdn_pipes.glim_mmv_iq2_xs_c4
+                                                                            : g_qwen_gdn_pipes.glim_mmv_iq2_xs_c5)));
     };
     auto pick_mmv_slot = [&](uint32_t slot, uint32_t cols) -> vk_pipeline & {
         return (eg.slots[slot].ggml_type_id == uint32_t(GGML_TYPE_IQ3_XXS))
@@ -542,7 +563,8 @@ static bool qwen_glim_eagle_submit_step(
             vk_pipeline & p_qkvg = (M == 1u) ? g_qwen_gdn_pipes.glim_qkvg_iq3_xxs_c1
                                              : ((M == 2u) ? g_qwen_gdn_pipes.glim_qkvg_iq3_xxs_c2
                                                           : ((M == 3u) ? g_qwen_gdn_pipes.glim_qkvg_iq3_xxs_c3
-                                                                       : g_qwen_gdn_pipes.glim_qkvg_iq3_xxs_c5));
+                                                                       : ((M == 4u) ? g_qwen_gdn_pipes.glim_qkvg_iq3_xxs_c4
+                                                                                    : g_qwen_gdn_pipes.glim_qkvg_iq3_xxs_c5)));
             req_ds(p_qkvg);
             QwenGlimQkvgPushConstants pc_qkvg{
                 6656u, M,
@@ -783,7 +805,8 @@ static bool qwen_glim_eagle_submit_step(
                 eg.n_vocab,
                 out_top1 ? &out_top1[q] : nullptr,
                 out_top2 ? &out_top2[q] : nullptr,
-                out_margin ? &out_margin[q] : nullptr)) {
+                out_margin ? &out_margin[q] : nullptr,
+                out_top2_margin ? &out_top2_margin[q] : nullptr)) {
             return false;
         }
     }
@@ -1023,6 +1046,16 @@ extern "C" __attribute__((visibility("default"))) uint32_t qwen_glim_eagle1l_dra
 
     const auto t0 = std::chrono::steady_clock::now();
 
+    // Live per-step observation: ensure every newly verified target token is immediately in the LM-head shortlist!
+    {
+        std::lock_guard<std::mutex> lk(g_glim_eagle.mtx);
+        const uint32_t prev_grps = g_glim_eagle.sl_active_groups;
+        qwen_glim_eagle_observe_tokens_unlocked(verified_toks, avail_taps);
+        if (g_glim_eagle.sl_active_groups != prev_grps) {
+            _mm_sfence();
+        }
+    }
+
     const bool has_prior_kv =
         (g_glim_eagle.kv_min_pos <= g_glim_eagle.kv_max_pos) &&
         (g_glim_eagle.kv_max_pos < cur_pos);
@@ -1055,6 +1088,7 @@ extern "C" __attribute__((visibility("default"))) uint32_t qwen_glim_eagle1l_dra
     int32_t d0_top1 = -1;
     int32_t d0_top2 = -1;
     float margin0 = 0.0f;
+    float top2_margin0 = 0.0f;
     if (!qwen_glim_eagle_submit_step(
             /*is_step0=*/true,
             M,
@@ -1067,7 +1101,8 @@ extern "C" __attribute__((visibility("default"))) uint32_t qwen_glim_eagle1l_dra
             /*swa_flags=*/0u,
             &d0_top1,
             &d0_top2,
-            &margin0)) {
+            &margin0,
+            &top2_margin0)) {
         return 0u;
     }
 
@@ -1075,30 +1110,40 @@ extern "C" __attribute__((visibility("default"))) uint32_t qwen_glim_eagle1l_dra
     g_glim_eagle.kv_max_pos = new_kv_max;
     g_glim_eagle.step0_calls.fetch_add(1u, std::memory_order_relaxed);
 
-    if (d0_top1 < 0 || uint32_t(d0_top1) >= g_glim_eagle.n_vocab || margin0 < tau_min) {
+    auto finish_us = [&]() noexcept -> uint32_t {
         const uint64_t us = static_cast<uint64_t>(
             std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - t0).count());
         g_glim_eagle.total_us.fetch_add(us, std::memory_order_relaxed);
-        return 0u;
+        return (*out_na) + (*out_nb);
+    };
+
+    if (d0_top1 < 0 || uint32_t(d0_top1) >= g_glim_eagle.n_vocab) {
+        return finish_us();
+    }
+
+    (void)allow_tree_branch;
+    // Use Top-1 margin (`margin0 = L1 - L2`) + exact GPU intra-WG Top-3 gap (`top2_margin0 = L2 - L3`)
+    // to reject flat-tail high-entropy distributions (where 10+ tokens share L2) without paying 64K multi-seq tree overhead!
+    const float eff_conf0 = margin0 + std::min(top2_margin0, 3.5f) * 0.40f;
+    if (margin0 < tau_min || eff_conf0 < (tau_min + 0.8f)) {
+        return finish_us();
     }
 
     out_a[0] = d0_top1;
-    *out_na = 1u;
+    *out_na  = 1u;
 
-    // Regime B (tau_min <= margin0 < tau_branch): verify 1 high-confidence draft in _c2 ([pending_tok, a0]) with 0 Step-1 cost!
+    // Regime 1 (tau_min <= margin0 < tau_branch): fast single-sequence linear _c2 verification `[pending, a0]`
     if (max_draft == 1u || margin0 < tau_branch) {
-        const uint64_t us = static_cast<uint64_t>(
-            std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - t0).count());
-        g_glim_eagle.total_us.fetch_add(us, std::memory_order_relaxed);
-        return 1u;
+        return finish_us();
     }
 
-    // Regime C (margin0 >= tau_branch): run Step 1 (~0.65 ms) and verify 2 drafts in _c3 ONLY when margin1 >= tau_c5!
+    // Regime 2 (margin0 >= tau_branch): run Step 1 (~0.65 ms, saving K_draft0/V_draft0 via swa_flags=1|4)
     const int32_t pos_s1 = cur_pos + 1;
     const int32_t min_kv_s1 = std::max<int32_t>(new_kv_min, pos_s1 - 1023);
     int32_t d1_top1 = -1;
     int32_t d1_top2 = -1;
     float margin1 = 0.0f;
+    float top2_margin1 = 0.0f;
 
     if (qwen_glim_eagle_submit_step(
             /*is_step0=*/false,
@@ -1109,21 +1154,52 @@ extern "C" __attribute__((visibility("default"))) uint32_t qwen_glim_eagle1l_dra
             &d0_top1,
             min_kv_s1,
             new_kv_max,
-            /*swa_flags=*/1u,
+            /*swa_flags=*/(1u | 4u),
             &d1_top1,
             &d1_top2,
-            &margin1)) {
+            &margin1,
+            &top2_margin1)) {
         g_glim_eagle.step1_calls.fetch_add(1u, std::memory_order_relaxed);
-        if (d1_top1 >= 0 && uint32_t(d1_top1) < g_glim_eagle.n_vocab && margin1 >= tau_c5) {
+        const float eff_conf1 = margin1 + std::min(top2_margin1, 3.5f) * 0.40f;
+        if (d1_top1 >= 0 && uint32_t(d1_top1) < g_glim_eagle.n_vocab &&
+            margin1 >= tau_c5 && eff_conf1 >= (tau_c5 + 0.7f)) {
             out_a[1] = d1_top1;
-            *out_na = 2u;
+            *out_na  = 2u;
+
+            // Regime 3 (Rock-solid deterministic chain -> run Step 2 for 3rd draft token into dedicated _c4!)
+            if (max_draft >= 3u && margin0 >= (tau_branch + 4.0f) && margin1 >= (tau_c5 + 4.0f)) {
+                const int32_t pos_s2 = cur_pos + 2;
+                const int32_t min_kv_s2 = std::max<int32_t>(new_kv_min, pos_s2 - 1023);
+                int32_t d2_top1 = -1;
+                int32_t d2_top2 = -1;
+                float margin2 = 0.0f;
+                float top2_margin2 = 0.0f;
+                if (qwen_glim_eagle_submit_step(
+                        /*is_step0=*/false,
+                        /*M=*/1u,
+                        /*n_q=*/1u,
+                        /*col_map=*/0u,
+                        &pos_s2,
+                        &d1_top1,
+                        min_kv_s2,
+                        new_kv_max,
+                        /*swa_flags=*/(1u | 2u),
+                        &d2_top1,
+                        &d2_top2,
+                        &margin2,
+                        &top2_margin2)) {
+                    g_glim_eagle.step2_calls.fetch_add(1u, std::memory_order_relaxed);
+                    if (d2_top1 >= 0 && uint32_t(d2_top1) < g_glim_eagle.n_vocab &&
+                        margin2 >= (tau_c5 + 1.0f)) {
+                        out_a[2] = d2_top1;
+                        *out_na  = 3u;
+                    }
+                }
+            }
         }
     }
 
-    const uint64_t us = static_cast<uint64_t>(
-        std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - t0).count());
-    g_glim_eagle.total_us.fetch_add(us, std::memory_order_relaxed);
-    return *out_na;
+    return finish_us();
 }
 
 extern "C" __attribute__((visibility("default"))) void qwen_glim_eagle1l_stats(uint64_t * out6) noexcept {

@@ -112,36 +112,6 @@ void main() {
 #endif
 
     for (uint p_idx = 0u; p_idx < n_pairs; ++p_idx) {
-#if defined(DATA_A_IQ4_XS)
-        const uint b_v4_idx = (p_idx << 7u) + (ix2 << 6u) + (ib32 << 3u) + (itid32 & 3u);
-        const uint b1_off   = 4u;
-#else
-        const uint b_v4_idx = (p_idx << 7u) + (ix2 << 6u) + (itid32 << 1u);
-        const uint b1_off   = 1u;
-#endif
-#if MAX_COLS == 1
-        vec4 b0 = data_b_v4[p.x_v4_off + b_v4_idx];
-        vec4 b1 = data_b_v4[p.x_v4_off + b_v4_idx + b1_off];
-#if defined(HAS_GATE)
-        b0 *= eval_sigmoid4(data_g_v4[p.g_v4_off + b_v4_idx]);
-        b1 *= eval_sigmoid4(data_g_v4[p.g_v4_off + b_v4_idx + b1_off]);
-#endif
-#else
-        vec4 b0[MAX_COLS];
-        vec4 b1[MAX_COLS];
-        [[unroll]] for (uint c = 0u; c < uint(MAX_COLS); ++c) {
-            const uint c_eff = min(c, active_cols - 1u);
-            const uint base  = p.x_v4_off + c_eff * p.x_v4_stride + b_v4_idx;
-            b0[c] = data_b_v4[base];
-            b1[c] = data_b_v4[base + b1_off];
-#if defined(HAS_GATE)
-            const uint gbase = p.g_v4_off + c_eff * p.g_v4_stride + b_v4_idx;
-            b0[c] *= eval_sigmoid4(data_g_v4[gbase]);
-            b1[c] *= eval_sigmoid4(data_g_v4[gbase + b1_off]);
-#endif
-        }
-#endif
-
         float db_arr[4];
         uint  q_arr[4];
 #if defined(GLIM_IQ2_XS)
@@ -188,6 +158,36 @@ void main() {
             const uint  sh  = (dsh  >> (16u + 2u * ib32)) & 3u;
             const uint  sl  = (sl32 >> (4u * ib32)) & 0xFu;
             db_arr[r] = d_r * float(int(sl | (sh << 4u)) - 32);
+        }
+#endif
+
+#if defined(DATA_A_IQ4_XS)
+        const uint b_v4_idx = (p_idx << 7u) + (ix2 << 6u) + (ib32 << 3u) + (itid32 & 3u);
+        const uint b1_off   = 4u;
+#else
+        const uint b_v4_idx = (p_idx << 7u) + (ix2 << 6u) + (itid32 << 1u);
+        const uint b1_off   = 1u;
+#endif
+#if MAX_COLS == 1
+        vec4 b0 = data_b_v4[p.x_v4_off + b_v4_idx];
+        vec4 b1 = data_b_v4[p.x_v4_off + b_v4_idx + b1_off];
+#if defined(HAS_GATE)
+        b0 *= eval_sigmoid4(data_g_v4[p.g_v4_off + b_v4_idx]);
+        b1 *= eval_sigmoid4(data_g_v4[p.g_v4_off + b_v4_idx + b1_off]);
+#endif
+#else
+        vec4 b0[MAX_COLS];
+        vec4 b1[MAX_COLS];
+        [[unroll]] for (uint c = 0u; c < uint(MAX_COLS); ++c) {
+            const uint c_eff = min(c, active_cols - 1u);
+            const uint base  = p.x_v4_off + c_eff * p.x_v4_stride + b_v4_idx;
+            b0[c] = data_b_v4[base];
+            b1[c] = data_b_v4[base + b1_off];
+#if defined(HAS_GATE)
+            const uint gbase = p.g_v4_off + c_eff * p.g_v4_stride + b_v4_idx;
+            b0[c] *= eval_sigmoid4(data_g_v4[gbase]);
+            b1[c] *= eval_sigmoid4(data_g_v4[gbase + b1_off]);
+#endif
         }
 #endif
 

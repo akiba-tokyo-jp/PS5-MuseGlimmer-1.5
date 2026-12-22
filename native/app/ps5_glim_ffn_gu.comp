@@ -46,7 +46,7 @@ layout(binding = 3) writeonly buffer DstBuf  { float data_d[];    };
 layout(binding = 4) readonly  buffer LutBuf4 { uvec4 iq2_lut4[];  };
 
 void apply_sign8(const uvec2 gr, const uint sg, const uint last_bit, out vec4 g0, out vec4 g1) {
-#if MAX_COLS == 1
+#if MAX_COLS <= 4
     const vec4 v0 = vec4(unpack8(gr.x));
     const vec4 v1 = vec4(unpack8(gr.y));
     g0 = vec4((sg & 1u)  != 0u ? -v0.x : v0.x,
@@ -112,21 +112,6 @@ void main() {
 #endif
 
     for (uint p_idx = 0u; p_idx < n_pairs; ++p_idx) {
-        const uint b_v4_idx = (p_idx << 7u) + (ix2 << 6u) + (itid32 << 1u);
-#if MAX_COLS == 1
-        const vec4 b0 = data_b_v4[p.x_v4_off + b_v4_idx];
-        const vec4 b4 = data_b_v4[p.x_v4_off + b_v4_idx + 1u];
-#else
-        vec4 b0[MAX_COLS];
-        vec4 b4[MAX_COLS];
-        [[unroll]] for (uint c = 0u; c < uint(MAX_COLS); ++c) {
-            const uint c_eff = min(c, active_cols - 1u);
-            const uint base  = p.x_v4_off + c_eff * p.x_v4_stride + b_v4_idx;
-            b0[c] = data_b_v4[base];
-            b4[c] = data_b_v4[base + 1u];
-        }
-#endif
-
         float gdb_arr[4];
         float udb_arr[4];
         uint  gqs_arr[4];
@@ -189,6 +174,21 @@ void main() {
         }
 #endif
 
+        const uint b_v4_idx = (p_idx << 7u) + (ix2 << 6u) + (itid32 << 1u);
+#if MAX_COLS == 1
+        const vec4 b0 = data_b_v4[p.x_v4_off + b_v4_idx];
+        const vec4 b4 = data_b_v4[p.x_v4_off + b_v4_idx + 1u];
+#else
+        vec4 b0[MAX_COLS];
+        vec4 b4[MAX_COLS];
+        [[unroll]] for (uint c = 0u; c < uint(MAX_COLS); ++c) {
+            const uint c_eff = min(c, active_cols - 1u);
+            const uint base  = p.x_v4_off + c_eff * p.x_v4_stride + b_v4_idx;
+            b0[c] = data_b_v4[base];
+            b4[c] = data_b_v4[base + 1u];
+        }
+#endif
+
 #if MAX_COLS == 1
         [[unroll]] for (uint r = 0u; r < 4u; ++r) {
             vec4 gg0, gg1, ug0, ug1;
@@ -244,7 +244,7 @@ void main() {
 #else
     [[unroll]] for (uint c = 0u; c < uint(MAX_COLS); ++c) {
         if (c < active_cols) {
-            for (uint r = 0u; r < 4u; ++r) {
+            [[unroll]] for (uint r = 0u; r < 4u; ++r) {
                 const float gs = subgroupAdd(gate_acc[c][r]);
                 const float us = subgroupAdd(up_acc[c][r]);
                 if (lane == 0u) {
