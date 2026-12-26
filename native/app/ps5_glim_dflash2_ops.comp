@@ -1,0 +1,365 @@
+// SPDX-License-Identifier: MIT
+// PS5 gfx1013 4-Wave64 (256-thread) Fused Multi-Op Compute Kernel for 5-Layer DFlash-2 Block-Diffusion Drafter:
+//   mode 0 (RMSNORM_6656)        : {n_cols, 1, 1}       - Optional residual add (u = b0 + b2 -> dst1) + 6656-dim RMSNorm(u) * w -> dst0
+//   mode 1 (FP16_MATMUL_6656)    : {(nrows+3)/4, 1, 1}  - 4-row/WG coalesced FP16x2 matmul [6656 -> nrows] across 1..16 cols
+//   mode 2 (DFLASH2_CONV_2TAP)   : {26, n_cols, 1}      - 2-tap grouped (G=416, group=16) dynamic causal block conv (side 0 or 1)
+//   mode 3 (QKNORM_NEOX_ROPE_KV) : {n_wgs, n_cols, 1}   - 4-head/WG 128-dim RMSNorm + NEOX rotate_half RoPE (theta=500000) + optional SWA-2560 KV ring write
+//   mode 4 (TOP16_STAGE1)        : {64, n_cols, 1}      - Stage-1 256-thread WG Top-16 over [202048] raw logits -> 64*16 (val,id) pairs/col
+//   mode 5 (TOP16_STAGE2)        : {1, n_cols, 1}       - Stage-2 256-thread WG exact global Top-16 reduction over 1024 Stage-1 pairs/col
+//   mode 6 (SWIGLU_19968)        : {78, n_cols, 1}      - Elementwise SwiGLU(gate[19968, B], up[19968, B]) -> dst[19968, B]
+#version 450
+
+#extension GL_EXT_control_flow_attributes : enable
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant) uniform Parameters {
+    uint mode;
+    uint n_cols;
+    uint nrows;
+    uint flags;
+    uint src0_off;
+    uint w0_u32_off;
+    uint src2_off;
+    uint dst0_off;
+    uint dst1_off;
+    int  pos_base;
+} p;
+
+layout(binding = 0) readonly buffer Src0Buf { float b0[];    };
+layout(binding = 1) readonly buffer WBufU32 { uint  w_u32[]; };
+layout(binding = 2) readonly buffer Src2Buf { float b2[];    };
+layout(binding = 3)          buffer DstBuf  { uint  d_u32[]; };
+
+shared float s_f32[4];
+shared uint  s_u32[4];
+
+float reduce256_sum(const float v) {
+    const float ws = subgroupAdd(v);
+    if (gl_SubgroupInvocationID == 0u) {
+        s_f32[gl_SubgroupID] = ws;
+    }
+    barrier();
+    const float total = s_f32[0] + s_f32[1] + s_f32[2] + s_f32[3];
+    barrier();
+    return total;
+}
+
+void reduce256_argmax(const float my_val, const uint my_id, out float out_val, out uint out_id) {
+    const uint lane = gl_SubgroupInvocationID;
+    const uint wid  = gl_SubgroupID;
+
+    const float wmax = subgroupMax(my_val);
+    const uint  cand = (my_val == wmax) ? my_id : 0xFFFFFFFFu;
+    const uint  wmin_id = subgroupMin(cand);
+    if (lane == 0u) {
+        s_f32[wid] = wmax;
+        s_u32[wid] = wmin_id;
+    }
+    barrier();
+
+    float b_val = s_f32[0];
+    uint  b_id  = s_u32[0];
+    [[unroll]] for (uint w = 1u; w < 4u; ++w) {
+        const float v = s_f32[w];
+        const uint  i = s_u32[w];
+        if (v > b_val || (v == b_val && i < b_id)) {
+            b_val = v;
+            b_id  = i;
+        }
+    }
+    barrier();
+    out_val = b_val;
+    out_id  = b_id;
+}
+
+void main() {
+    const uint tid  = gl_LocalInvocationID.x;
+    const uint lane = gl_SubgroupInvocationID;
+    const uint wid  = gl_SubgroupID;
+
+    // -------------------------------------------------------------------------
+    // mode 0: 6656-dim RMSNorm (256 * 26 = 6656 exact) + optional residual add
+    //   flags bit 0: u = b0[src0] + b2[src2]
+    //   flags bit 1: store pre-norm u into b3[dst1]
+    // -------------------------------------------------------------------------
+    if (p.mode == 0u) {
+        const uint col = gl_WorkGroupID.x;
+        if (col >= p.n_cols) return;
+        const uint s0_base = p.src0_off + col * 6656u;
+        const uint s2_base = p.src2_off + col * 6656u;
+        const uint d0_base = p.dst0_off + col * 6656u;
+        const uint d1_base = p.dst1_off + col * 6656u;
+        const bool add_res = ((p.flags & 1u) != 0u);
+        const bool save_u  = ((p.flags & 2u) != 0u);
+
+        float sq = 0.0f;
+        [[dont_unroll]] for (uint j = 0u; j < 26u; ++j) {
+            const uint k = tid + (j << 8u);
+            float u = b0[s0_base + k];
+            if (add_res) {
+                u += b2[s2_base + k];
+            }
+            if (save_u) {
+                d_u32[d1_base + k] = floatBitsToUint(u);
+            }
+            sq = fma(u, u, sq);
+        }
+        const float sc = inversesqrt(reduce256_sum(sq) * (1.0f / 6656.0f) + 1.0e-5f);
+        [[dont_unroll]] for (uint j = 0u; j < 26u; ++j) {
+            const uint k = tid + (j << 8u);
+            float u = save_u ? uintBitsToFloat(d_u32[d1_base + k]) : (add_res ? (b0[s0_base + k] + b2[s2_base + k]) : b0[s0_base + k]);
+            const float w = uintBitsToFloat(w_u32[p.w0_u32_off + k]);
+            d_u32[d0_base + k] = floatBitsToUint((u * sc) * w);
+        }
+        return;
+    }
+
+    // -------------------------------------------------------------------------
+    // mode 1: Coalesced FP16x2 MatMul [6656 -> nrows] ({(nrows+3)/4, (n_cols+3)/4, 1})
+    //   4 rows x 4 cols per WG in a single vec4 acc (ZERO dynamic array indexing!)
+    // -------------------------------------------------------------------------
+    if (p.mode == 1u) {
+        const uint row  = gl_WorkGroupID.x * 4u + wid;
+        const uint col0 = gl_WorkGroupID.y * 4u;
+        if (row >= p.nrows || col0 >= p.n_cols) return;
+        const uint c0 = col0;
+        const uint c1 = min(col0 + 1u, p.n_cols - 1u);
+        const uint c2 = min(col0 + 2u, p.n_cols - 1u);
+        const uint c3 = min(col0 + 3u, p.n_cols - 1u);
+
+        vec4 acc = vec4(0.0f);
+        const uint w_row_base = p.w0_u32_off + row * 3328u;
+        [[dont_unroll]] for (uint m = 0u; m < 52u; ++m) {
+            const uint u_idx = (m << 6u) + lane;
+            const vec2 wv    = unpackHalf2x16(w_u32[w_row_base + u_idx]);
+            const uint x_idx = u_idx << 1u;
+            const vec4 x_lo  = vec4(b0[p.src0_off + c0 * 6656u + x_idx],
+                                    b0[p.src0_off + c1 * 6656u + x_idx],
+                                    b0[p.src0_off + c2 * 6656u + x_idx],
+                                    b0[p.src0_off + c3 * 6656u + x_idx]);
+            const vec4 x_hi  = vec4(b0[p.src0_off + c0 * 6656u + x_idx + 1u],
+                                    b0[p.src0_off + c1 * 6656u + x_idx + 1u],
+                                    b0[p.src0_off + c2 * 6656u + x_idx + 1u],
+                                    b0[p.src0_off + c3 * 6656u + x_idx + 1u]);
+            acc = fma(vec4(wv.x), x_lo, fma(vec4(wv.y), x_hi, acc));
+        }
+        const vec4 sum4 = subgroupAdd(acc);
+        if (lane == 0u) {
+            d_u32[p.dst0_off + col0 * p.nrows + row] = floatBitsToUint(sum4.x);
+            if (col0 + 1u < p.n_cols) d_u32[p.dst0_off + (col0 + 1u) * p.nrows + row] = floatBitsToUint(sum4.y);
+            if (col0 + 2u < p.n_cols) d_u32[p.dst0_off + (col0 + 2u) * p.nrows + row] = floatBitsToUint(sum4.z);
+            if (col0 + 3u < p.n_cols) d_u32[p.dst0_off + (col0 + 3u) * p.nrows + row] = floatBitsToUint(sum4.w);
+        }
+        return;
+    }
+
+    // -------------------------------------------------------------------------
+    // mode 2: 2-Tap Grouped Dynamic Causal Block Conv (dflash2_conv)
+    //   dispatch = {26, n_cols, 1} (26 * 256 = 6656 channels)
+    //   flags bit 0: side (0 = pre-conv, 1 = post-conv)
+    // -------------------------------------------------------------------------
+    if (p.mode == 2u) {
+        const uint ch = gl_WorkGroupID.x * 256u + tid;
+        const uint t  = gl_WorkGroupID.y;
+        if (ch >= 6656u || t >= p.n_cols) return;
+        const uint side = p.flags & 1u;
+        const uint g    = ch >> 4u;
+
+        const uint dyn_base  = p.src2_off + t * 1664u + side * 832u;
+        const float dyn0     = b2[dyn_base + g];
+        const float dyn1     = b2[dyn_base + 416u + g];
+
+        const uint base_off  = p.w0_u32_off + side * 13312u;
+        const float base0    = uintBitsToFloat(w_u32[base_off + ch]);
+        const float base1    = uintBitsToFloat(w_u32[base_off + 6656u + ch]);
+
+        const float x0 = b0[p.src0_off + t * 6656u + ch];
+        const float x1 = (t > 0u) ? b0[p.src0_off + (t - 1u) * 6656u + ch] : 0.0f;
+        d_u32[p.dst0_off + t * 6656u + ch] = floatBitsToUint((dyn0 + base0) * x0 + (dyn1 + base1) * x1);
+        return;
+    }
+
+    // -------------------------------------------------------------------------
+    // mode 3: 4-Head/WG 128-Dim RMSNorm + NEOX rotate_half RoPE (theta=500000)
+    //   Pass A (flags bit 0 == 1): KV injection ({2, n_cols, 1} -> 8 KV heads)
+    //     - b0[src0_off]: K_in [1024, n_cols], b2[src2_off]: V_in [1024, n_cols]
+    //     - w_u32[w0_u32_off]: k_norm [128] F32
+    //     - b3 (as u32 via floatBitsToUint/uintBitsToFloat): KvRingBuf!
+    //       layer_idx = (flags >> 4) & 7, req_tag = (flags >> 8) << 20
+    //   Pass B (flags bit 0 == 0): Block Q+K ({10, n_cols, 1} -> 32 Q + 8 K = 40 heads)
+    //     - head 0..31: Q in b0[src0_off + col*4096 + h*128], q_norm at w0_u32_off, out -> b3[dst0_off]
+    //     - head 32..39: K in b2[src2_off + col*1024 + (h-32)*128], k_norm at nrows, out -> b3[dst1_off]
+    // -------------------------------------------------------------------------
+    if (p.mode == 3u) {
+        const uint head_idx = gl_WorkGroupID.x * 4u + wid;
+        const uint col      = gl_WorkGroupID.y;
+        if (col >= p.n_cols) return;
+        const bool is_inject = ((p.flags & 1u) != 0u);
+        if (is_inject) {
+            if (head_idx >= 8u) return;
+        } else {
+            if (head_idx >= 40u) return;
+        }
+
+        float x0, x1;
+        uint  wn_off;
+        if (is_inject) {
+            const uint kb = p.src0_off + (col * 8u + head_idx) * 128u;
+            x0 = b0[kb + lane];
+            x1 = b0[kb + 64u + lane];
+            wn_off = p.w0_u32_off;
+        } else if (head_idx < 32u) {
+            const uint qb = p.src0_off + (col * 32u + head_idx) * 128u;
+            x0 = b0[qb + lane];
+            x1 = b0[qb + 64u + lane];
+            wn_off = p.w0_u32_off;
+        } else {
+            const uint kh = head_idx - 32u;
+            const uint kb = p.src2_off + (col * 8u + kh) * 128u;
+            x0 = b2[kb + lane];
+            x1 = b2[kb + 64u + lane];
+            wn_off = p.nrows; // second weight offset for k_norm
+        }
+
+        const float sq = subgroupAdd(fma(x0, x0, x1 * x1));
+        const float sc = inversesqrt(sq * (1.0f / 128.0f) + 1.0e-5f);
+        const float n0 = (x0 * sc) * uintBitsToFloat(w_u32[wn_off + lane]);
+        const float n1 = (x1 * sc) * uintBitsToFloat(w_u32[wn_off + 64u + lane]);
+
+        const int   pos = p.pos_base + int(col);
+        const float ang = float(pos) * pow(500000.0f, -float(2u * lane) * (1.0f / 128.0f));
+        const float cs  = cos(ang);
+        const float sn  = sin(ang);
+        const float r0  = fma(n0, cs, -n1 * sn);
+        const float r1  = fma(n0, sn,  n1 * cs);
+
+        if (is_inject) {
+            const uint layer_idx = (p.flags >> 4u) & 7u;
+            const uint req_tag   = (p.flags >> 8u) << 20u;
+            const uint slot      = uint(pos) % 2560u;
+            const uint kv_idx    = ((layer_idx * 2560u + slot) * 8u + head_idx) * 64u + lane;
+            const uint vb        = p.src2_off + (col * 8u + head_idx) * 128u;
+            const vec2 v_pair    = vec2(b2[vb + lane], b2[vb + 64u + lane]);
+
+            d_u32[kv_idx]            = packHalf2x16(vec2(r0, r1));
+            d_u32[6553600u + kv_idx] = packHalf2x16(v_pair);
+            if (layer_idx == 4u && head_idx == 0u && lane == 0u) {
+                d_u32[13107200u + slot] = req_tag | (uint(pos) & 0xFFFFFu);
+            }
+        } else if (head_idx < 32u) {
+            const uint db = p.dst0_off + (col * 32u + head_idx) * 128u;
+            d_u32[db + lane]       = floatBitsToUint(r0);
+            d_u32[db + 64u + lane] = floatBitsToUint(r1);
+        } else {
+            const uint kh = head_idx - 32u;
+            const uint db = p.dst1_off + (col * 8u + kh) * 128u;
+            d_u32[db + lane]       = floatBitsToUint(r0);
+            d_u32[db + 64u + lane] = floatBitsToUint(r1);
+        }
+        return;
+    }
+
+    // -------------------------------------------------------------------------
+    // mode 4: Stage-1 Top-16 Reduction over [202048] raw logits ({64, n_cols, 1})
+    //   64 WGs * 256 threads = 16,384 threads/col -> 13 vocab items/thread
+    //   Writes 64 * 16 = 1,024 (val, uintBitsToFloat(id)) pairs per col to dst0
+    // -------------------------------------------------------------------------
+    if (p.mode == 4u) {
+        const uint wg  = gl_WorkGroupID.x;
+        const uint col = gl_WorkGroupID.y;
+        if (wg >= 64u || col >= p.n_cols) return;
+
+        const uint gtid   = wg * 256u + tid;
+        const uint s_base = p.src0_off + col * p.nrows;
+        const uint out_base = p.dst0_off + (col * 64u + wg) * 32u;
+        uint used_mask = 0u;
+        [[dont_unroll]] for (uint pick = 0u; pick < 16u; ++pick) {
+            float my_best = -1.0e30f;
+            uint  my_id   = 0xFFFFFFFFu;
+            uint  my_slot = 0u;
+            [[dont_unroll]] for (uint j = 0u; j < 13u; ++j) {
+                const uint vid = gtid + (j << 14u);
+                if (vid < p.nrows && (used_mask & (1u << j)) == 0u) {
+                    const float v = b0[s_base + vid];
+                    if (v > my_best || (v == my_best && vid < my_id)) {
+                        my_best = v;
+                        my_id   = vid;
+                        my_slot = j;
+                    }
+                }
+            }
+            float w_val;
+            uint  w_id;
+            reduce256_argmax(my_best, my_id, w_val, w_id);
+            if (my_id == w_id && w_id != 0xFFFFFFFFu) {
+                used_mask |= (1u << my_slot);
+            }
+            if (tid == 0u) {
+                d_u32[out_base + 2u * pick + 0u] = floatBitsToUint(w_val);
+                d_u32[out_base + 2u * pick + 1u] = w_id;
+            }
+        }
+        return;
+    }
+
+    // -------------------------------------------------------------------------
+    // mode 5: Stage-2 Global Top-16 Reduction over 1,024 Stage-1 pairs ({1, n_cols, 1})
+    //   256 threads * 4 candidates/thread = 1,024 candidates -> exact sorted Top-16
+    // -------------------------------------------------------------------------
+    if (p.mode == 5u) {
+        const uint col = gl_WorkGroupID.y;
+        if (col >= p.n_cols) return;
+
+        const uint in_base = p.src0_off + col * 2048u;
+        float vals[4];
+        uint  ids[4];
+        [[unroll]] for (uint j = 0u; j < 4u; ++j) {
+            const uint cidx = tid + (j << 8u);
+            vals[j] = b0[in_base + 2u * cidx + 0u];
+            ids[j]  = floatBitsToUint(b0[in_base + 2u * cidx + 1u]);
+        }
+
+        const uint out_base = p.dst0_off + col * 32u;
+        uint used_mask = 0u;
+        [[dont_unroll]] for (uint pick = 0u; pick < 16u; ++pick) {
+            float my_best = -1.0e30f;
+            uint  my_id   = 0xFFFFFFFFu;
+            uint  my_slot = 0u;
+            [[unroll]] for (uint j = 0u; j < 4u; ++j) {
+                if ((used_mask & (1u << j)) == 0u &&
+                    (vals[j] > my_best || (vals[j] == my_best && ids[j] < my_id))) {
+                    my_best = vals[j];
+                    my_id   = ids[j];
+                    my_slot = j;
+                }
+            }
+            float w_val;
+            uint  w_id;
+            reduce256_argmax(my_best, my_id, w_val, w_id);
+            if (my_id == w_id && w_id != 0xFFFFFFFFu) {
+                used_mask |= (1u << my_slot);
+            }
+            if (tid == 0u) {
+                d_u32[out_base + 2u * pick + 0u] = floatBitsToUint(w_val);
+                d_u32[out_base + 2u * pick + 1u] = w_id;
+            }
+        }
+        return;
+    }
+
+    // -------------------------------------------------------------------------
+    // mode 6: Elementwise SwiGLU [19968, n_cols] ({78, n_cols, 1}, 78 * 256 = 19968)
+    // -------------------------------------------------------------------------
+    if (p.mode == 6u) {
+        const uint idx = gl_WorkGroupID.x * 256u + tid;
+        const uint col = gl_WorkGroupID.y;
+        if (idx >= 19968u || col >= p.n_cols) return;
+        const uint off = col * 19968u + idx;
+        const float g  = b0[p.src0_off + off];
+        const float u  = b2[p.src2_off + off];
+        d_u32[p.dst0_off + off] = floatBitsToUint((g / (1.0f + exp(-g))) * u);
+    }
+}

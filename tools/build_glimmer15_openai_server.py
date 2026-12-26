@@ -68,6 +68,8 @@ API_OVERLAY_HEADERS = (
     "qwen_vk_fused_hooks.inc",
     "glimmer15_eagle_vulkan.inc",
     "glimmer15_eagle_shortlist_table.inc",
+    "glimmer15_dflash2_vulkan.inc",
+    "glimmer15_dual_pipeline.h",
 )
 
 
@@ -203,6 +205,40 @@ def _patch_muse_glimmer_final_layer_crop(muse_src_text: str) -> str:
     )
     out = base._require_replace(
         out,
+        "        case 52: type = LLM_TYPE_30B; break;",
+        "        case 4 ... 48:\n"
+        "        case 52: type = LLM_TYPE_30B; break;",
+        "glimmer15_muse_dual_ps5_layer_counts",
+    )
+    out = base._require_replace(
+        out,
+        '    output_norm = create_tensor(tn(LLM_TENSOR_OUTPUT_NORM, "weight"), {n_embd}, 0);\n'
+        '    output      = create_tensor(tn(LLM_TENSOR_OUTPUT,      "weight"), {n_embd, n_vocab}, 0);',
+        "    const int head_opt_flags = (n_layer < 52) ? llama_model_loader::TENSOR_NOT_REQUIRED : 0;\n"
+        '    output_norm = create_tensor(tn(LLM_TENSOR_OUTPUT_NORM, "weight"), {n_embd}, head_opt_flags);\n'
+        '    output      = create_tensor(tn(LLM_TENSOR_OUTPUT,      "weight"), {n_embd, n_vocab}, head_opt_flags);',
+        "glimmer15_muse_head_optional_output_tensors",
+    )
+    out = base._require_replace(
+        out,
+        "    inpL = build_inp_embd(model.tok_embd);\n"
+        "    inpL = build_norm(inpL, nullptr, nullptr, LLM_NORM_RMS, -1);\n"
+        '    cb(inpL, "embd_norm", -1);',
+        "    inpL = build_inp_embd(model.tok_embd);\n"
+        "    if (!ubatch.embd) {\n"
+        "        inpL = build_norm(inpL, nullptr, nullptr, LLM_NORM_RMS, -1);\n"
+        '        cb(inpL, "embd_norm", -1);\n'
+        "    }",
+        "glimmer15_muse_tail_skip_embd_norm_on_raw_embd",
+    )
+    out = base._require_replace(
+        out,
+        "    ggml_tensor * inp_out_ids = build_inp_out_ids();",
+        "    ggml_tensor * inp_out_ids = model.output ? build_inp_out_ids() : nullptr;",
+        "glimmer15_muse_head_skip_unused_inp_out_ids",
+    )
+    out = base._require_replace(
+        out,
         "    for (int il = 0; il < n_layer; ++il) {\n",
         "    ggml_tensor * prenormed_cur = nullptr;\n\n"
         "    for (int il = 0; il < n_layer; ++il) {\n",
@@ -316,7 +352,7 @@ def _patch_muse_glimmer_final_layer_crop(muse_src_text: str) -> str:
         "            ggml_tensor * gate = nullptr;\n"
         "            const bool can_fuse_qkvg =\n"
         "                loras->empty() &&\n"
-        "                (il < n_layer - 1 || !inp_out_ids || cur->ne[1] == n_outputs) &&\n"
+        "                (il < n_layer - 1 || !model.output || !inp_out_ids || cur->ne[1] == n_outputs) &&\n"
         "                cur->type == GGML_TYPE_F32 && ggml_is_contiguous(cur) &&\n"
         "                cur->ne[0] == 6656 && cur->ne[1] >= 1 && cur->ne[1] <= 5 && cur->ne[2] == 1 && cur->ne[3] == 1 &&\n"
         "                !model.layers[il].wqkv &&\n"
@@ -371,7 +407,7 @@ def _patch_muse_glimmer_final_layer_crop(muse_src_text: str) -> str:
     )
     new_after_attn = (
         '            cb(cur, "attn_out", il);\n\n'
-        "            if (il == n_layer - 1 && inp_out_ids) {\n"
+        "            if (model.output != nullptr && il == n_layer - 1 && inp_out_ids) {\n"
         "                cur   = ggml_get_rows(ctx0, cur,   inp_out_ids);\n"
         "                inpSA = ggml_get_rows(ctx0, inpSA, inp_out_ids);\n"
         "                if (gate) {\n"
@@ -490,7 +526,9 @@ def _patch_muse_glimmer_final_layer_crop(muse_src_text: str) -> str:
         "            cur->type == GGML_TYPE_F32 && ggml_is_contiguous(cur) &&\n"
         "            cur->ne[0] == 6656 && cur->ne[1] >= 1 && cur->ne[1] <= 5 && cur->ne[2] == 1 && cur->ne[3] == 1 &&\n"
         "            model.layers[il].ffn_gate && model.layers[il].ffn_up && model.layers[il].ffn_down &&\n"
-        "            (model.layers[il].ffn_gate->type == GGML_TYPE_IQ2_XS || model.layers[il].ffn_gate->type == GGML_TYPE_IQ2_S) &&\n"
+        "            (model.layers[il].ffn_gate->type == GGML_TYPE_IQ2_XS ||\n"
+        "             model.layers[il].ffn_gate->type == GGML_TYPE_IQ2_S  ||\n"
+        "             model.layers[il].ffn_gate->type == GGML_TYPE_IQ4_XS) &&\n"
         "            model.layers[il].ffn_up->type == model.layers[il].ffn_gate->type &&\n"
         "            model.layers[il].ffn_gate->ne[0] == 6656 && model.layers[il].ffn_gate->ne[1] == 19968 &&\n"
         "            model.layers[il].ffn_up->ne[0] == 6656 && model.layers[il].ffn_up->ne[1] == 19968) {\n"
@@ -511,7 +549,9 @@ def _patch_muse_glimmer_final_layer_crop(muse_src_text: str) -> str:
         "                    LLM_FFN_SILU, LLM_FFN_PAR, il);\n"
         "        }\n"
         '        cb(cur, "ffn_out", il);\n\n'
-        "        ggml_tensor * next_norm_w = (il + 1 < n_layer) ? model.layers[il + 1].attn_norm : model.output_norm;\n"
+        "        ggml_tensor * next_norm_w = (il + 1 < n_layer)\n"
+        "            ? model.layers[il + 1].attn_norm\n"
+        "            : (model.output_norm ? model.output_norm : model.layers[0].attn_norm);\n"
         "        if ((!cvec || cvec->tensor_for(il) == nullptr) &&\n"
         "            cur->type == GGML_TYPE_F32 && ffn_inp->type == GGML_TYPE_F32 &&\n"
         "            model.layers[il].ffn_post_norm && next_norm_w &&\n"
@@ -547,6 +587,12 @@ def _patch_muse_glimmer_final_layer_crop(muse_src_text: str) -> str:
         "            prenormed_cur = nullptr;\n"
         "        }\n"
         "    }\n\n"
+        "    if (!model.output) {\n"
+        "        res->t_embd = inpL;\n"
+        "        res->t_logits = nullptr;\n"
+        "        ggml_build_forward_expand(gf, inpL);\n"
+        "        return;\n"
+        "    }\n\n"
         "    cur = inpL;\n\n"
         "    // final norm (already computed in pnpf_{n_layer-1} Slab 1 when fused)\n"
         "    if (prenormed_cur) {\n"
@@ -580,7 +626,7 @@ def _patch_muse_glimmer_final_layer_crop(muse_src_text: str) -> str:
         "    }\n"
         '    cb(cur, "result_output", -1);\n'
         "    if (qwen_app_route_is_decode() && !glimmer15_decode_needs_full_logits() &&\n"
-        "        n_tokens <= 5 && n_outputs >= 1 && n_outputs <= 5 &&\n"
+        "        n_tokens <= 16 && n_outputs >= 1 && n_outputs <= 16 &&\n"
         "        cur->type == GGML_TYPE_F32 && ggml_is_contiguous(cur) && cur->ne[0] >= 1028 && cur->ne[1] == n_outputs) {\n"
         "        ggml_tensor * am = ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, 1028, n_outputs);\n"
         "        am->op = GGML_OP_UPSCALE;\n"
@@ -1446,8 +1492,17 @@ skip:
 extern "C" __attribute__((visibility("default"))) bool glimmer15_read_tok_embd_rows_f32(
     const ggml_tensor * src0, const int32_t * ids, uint32_t n_ids, float * dst_f32) noexcept
 {
-    if (!src0 || !ids || !dst_f32 || n_ids == 0u || n_ids > 8u || src0->ne[0] != 6656) return false;
+    if (!src0 || !ids || !dst_f32 || n_ids == 0u || n_ids > 32u || src0->ne[0] != 6656) return false;
     if (src0->type != GGML_TYPE_Q8_0 && src0->type != GGML_TYPE_BF16 && src0->type != GGML_TYPE_F32) return false;
+    if (n_ids > 8u) {
+        for (uint32_t off = 0u; off < n_ids; off += 8u) {
+            const uint32_t chunk = std::min<uint32_t>(8u, n_ids - off);
+            if (!glimmer15_read_tok_embd_rows_f32(src0, ids + off, chunk, dst_f32 + size_t(off) * 6656u)) {
+                return false;
+            }
+        }
+        return true;
+    }
     const size_t bytes = ggml_row_size(src0->type, src0->ne[0]);
     if (bytes == 0u || bytes > (1u << 20)) return false;
     ggml_to_float_t const to_float_fn =
@@ -1477,18 +1532,22 @@ extern "C" __attribute__((visibility("default"))) bool glimmer15_read_tok_embd_r
         else std::memcpy((*b.outputs)[i], window, b.bytes);
     };
 
-    if (qwen_app_model_source_range_metadata(src0->data, ggml_nbytes(src0))) {
-        if (qwen_app_small_rows(keys.data(), n_ids, bytes, &batch, consume)) {
+    try {
+        if (qwen_app_model_source_range_metadata(src0->data, ggml_nbytes(src0))) {
+            if (qwen_app_small_rows(keys.data(), n_ids, bytes, &batch, consume)) {
+                return true;
+            }
+            for (uint32_t i = 0u; i < n_ids; ++i) {
+                std::size_t copied = 0;
+                const void * window = qwen_app_model_source_chunk(keys[i], bytes, &copied);
+                if (!window || copied != bytes) return false;
+                consume(&batch, i, window);
+                qwen_app_model_source_chunk_completed();
+            }
             return true;
         }
-        for (uint32_t i = 0u; i < n_ids; ++i) {
-            std::size_t copied = 0;
-            const void * window = qwen_app_model_source_chunk(keys[i], bytes, &copied);
-            if (!window || copied != bytes) return false;
-            consume(&batch, i, window);
-            qwen_app_model_source_chunk_completed();
-        }
-        return true;
+    } catch (...) {
+        return false;
     }
     for (uint32_t i = 0u; i < n_ids; ++i) {
         consume(&batch, i, keys[i]);
@@ -1648,8 +1707,8 @@ extern "C" __attribute__((visibility("default"))) bool glimmer15_read_tok_embd_r
         "    auto * res = get_gf_res_prev();",
         "    {\n"
         "        const int cur_is_dec = qwen_app_route_is_decode() ? 1 : 0;\n"
-        "        const bool phase_flipped = (ubatch.n_tokens <= 5u && g_glimmer15_last_graph_is_decode != cur_is_dec);\n"
-        "        if (ubatch.n_tokens <= 5u) {\n"
+        "        const bool phase_flipped = (ubatch.n_tokens <= 16u && g_glimmer15_last_graph_is_decode != cur_is_dec);\n"
+        "        if (ubatch.n_tokens <= 16u) {\n"
         "            g_glimmer15_last_graph_is_decode = cur_is_dec;\n"
         "        }\n"
         "        if (g_glimmer15_invalidate_gf_prev.exchange(false, std::memory_order_acq_rel) || phase_flipped) {\n"
@@ -2249,6 +2308,16 @@ extern "C" __attribute__((visibility("default"))) bool glimmer15_read_tok_embd_r
         if idx == 0:
             shutil.copy2(eboot_arm_bin, out_dir / "eboot.bin")
 
+        res_tensors = (
+            392
+            if profile_name == "profile_dual_head_iq4xs"
+            else (338 if profile_name == "profile_dual_tail_iq4xs" else 730)
+        )
+        res_bytes = (
+            7201718272
+            if profile_name == "profile_dual_head_iq4xs"
+            else (6886875136 if profile_name == "profile_dual_tail_iq4xs" else 8540197120)
+        )
         summary = {
             "schema": "ps5-glimmer15-openai-api-build-receipt-v1",
             "title_id": app_cfg["title_id"],
@@ -2257,8 +2326,8 @@ extern "C" __attribute__((visibility("default"))) bool glimmer15_read_tok_embd_r
             "profile": profile_name,
             "arm": arm,
             "profile_cache_id": locked_profile_cache_id,
-            "gpu_resident_tensors": 730,
-            "gpu_resident_bytes": 8540197120,
+            "gpu_resident_tensors": res_tensors,
+            "gpu_resident_bytes": res_bytes,
             "ssd_token_embd_bytes": 1428883456,
             "direct_ram_banks": 5,
             "embd_shard_magic": "MGEMQ801",
@@ -2288,7 +2357,7 @@ def main() -> None:
     parser.add_argument("--out", type=Path, required=True, help="Build output directory outside the Git repository")
     parser.add_argument(
         "--profile",
-        choices=("profile_b_resident",),
+        choices=("profile_b_resident", "profile_dual_head_iq4xs", "profile_dual_tail_iq4xs"),
         default="profile_b_resident",
         help="Muse Glimmer 1.5 precision/residency profile to build (default: profile_b_resident)",
     )

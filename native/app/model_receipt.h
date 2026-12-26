@@ -39,16 +39,34 @@ inline std::uint64_t validate_model_receipt(const nlohmann::json & receipt) {
     if(receipt.contains("test_fixture_only")) throw std::runtime_error("A metadata test fixture is not a model receipt");
 #if defined(GLIMMER15_NATIVE_TITLE)
     const auto schema=receipt.at("schema").get<std::string>();
+    std::uint64_t min_payload_bytes = (8ull << 30);
     if(schema=="ps5-glimmer15-profile-conversion-v1") {
         const auto profile=receipt.at("profile").get<std::string>();
         const auto embd_magic=receipt.at("embd_shard_magic").get<std::string>();
         const auto prefix_magic=receipt.at("ssd_prefix_magic").get<std::string>();
-        if(!(profile=="profile_b_resident" && embd_magic=="MGEMQ801" && prefix_magic=="MGPXSSD1"))
-            throw std::runtime_error("Unknown Muse Glimmer 1.5 packed profile or isolated cache magic");
+        if(!(embd_magic=="MGEMQ801" && prefix_magic=="MGPXSSD1"))
+            throw std::runtime_error("Unknown Muse Glimmer 1.5 isolated cache magic");
+        if(profile=="profile_b_resident") {
+            receipt_number(receipt,"trunk_layers",52);
+            receipt_number(receipt,"gpu_resident_tensors",730);
+            min_payload_bytes = (8ull << 30);
+        } else if(profile=="profile_dual_head_iq4xs") {
+            const auto n_l = receipt_integer(receipt,"trunk_layers");
+            if(n_l < 4ull || n_l > 48ull)
+                throw std::runtime_error("Dual-PS5 Head trunk_layers out of admitted [4..48] range");
+            receipt_number(receipt,"gpu_resident_tensors",n_l * 14ull);
+            min_payload_bytes = (2ull << 30);
+        } else if(profile=="profile_dual_tail_iq4xs") {
+            const auto n_l = receipt_integer(receipt,"trunk_layers");
+            if(n_l < 4ull || n_l > 48ull)
+                throw std::runtime_error("Dual-PS5 Tail trunk_layers out of admitted [4..48] range");
+            receipt_number(receipt,"gpu_resident_tensors",n_l * 14ull + 2ull);
+            min_payload_bytes = (3ull << 30);
+        } else {
+            throw std::runtime_error("Unknown Muse Glimmer 1.5 packed profile");
+        }
         receipt_text(receipt,"original_revision",glimmer15_model_revision);
         receipt_text(receipt,"token_embd_format","Q8_0");
-        receipt_number(receipt,"trunk_layers",52);
-        receipt_number(receipt,"gpu_resident_tensors",730);
         receipt_flag(receipt,"learned_inference_performed",false);
         receipt_flag(receipt,"completed",true);
     } else if(schema=="ps5-glimmer15-bf16-conversion-v1") {
@@ -75,7 +93,7 @@ inline std::uint64_t validate_model_receipt(const nlohmann::json & receipt) {
         total=checked_memory_sum(total,bytes);
         if(total>(128ull<<30)) throw std::runtime_error("Muse Glimmer 1.5 model mapping exceeds its bound");
     }
-    if(total<(8ull<<30)) throw std::runtime_error("Muse Glimmer 1.5 model splits are smaller than minimum Profile B payload");
+    if(total<min_payload_bytes) throw std::runtime_error("Muse Glimmer 1.5 model splits are smaller than minimum profile payload");
     return total;
 #elif defined(QWEN4_NATIVE_TITLE)
     const auto schema=receipt.at("schema").get<std::string>();

@@ -385,7 +385,15 @@ def stage_glimmer15_runtime(
     libc_prx_path: Path | None = None,
     icon0_path: Path | None = None,
     eagle1l_bundle_path: Path | None = None,
+    dflash2_bundle_path: Path | None = None,
     context_tokens: int | None = None,
+    pipeline_role: str | None = None,
+    pipeline_rpc_port: int | None = None,
+    pipeline_peer_host: str | None = None,
+    pipeline_peer_port: int | None = None,
+    dflash2_enabled: bool | None = None,
+    dflash2_block_tokens: int | None = None,
+    dflash2_p_min: float | None = None,
     enable_live_console_policy: bool = False,
     run_id: str | None = None,
 ) -> dict:
@@ -439,10 +447,27 @@ def stage_glimmer15_runtime(
 
     staged_app_cfg = dict(app_cfg)
     if context_tokens is not None:
-        if not (256 <= context_tokens <= 65536):
-            raise ValueError("context_tokens must lie in [256, 65536]")
+        if not (256 <= context_tokens <= 262144):
+            raise ValueError("context_tokens must lie in [256, 262144]")
         staged_app_cfg["context_tokens"] = context_tokens
-    (runtime_dir / "app.json").write_text(json.dumps(staged_app_cfg, indent=2) + "\n", encoding="utf-8", newline="\n")
+    if pipeline_role is not None:
+        if pipeline_role not in ("standalone", "head", "tail"):
+            raise ValueError(f"Invalid pipeline_role: {pipeline_role}")
+        staged_app_cfg["pipeline_role"] = pipeline_role
+    if pipeline_rpc_port is not None:
+        staged_app_cfg["pipeline_rpc_port"] = int(pipeline_rpc_port)
+    if pipeline_peer_host is not None:
+        staged_app_cfg["pipeline_peer_host"] = str(pipeline_peer_host)
+    if pipeline_peer_port is not None:
+        staged_app_cfg["pipeline_peer_port"] = int(pipeline_peer_port)
+    if dflash2_enabled is not None:
+        staged_app_cfg["dflash2_enabled"] = bool(dflash2_enabled)
+    if dflash2_block_tokens is not None:
+        if not (2 <= dflash2_block_tokens <= 16):
+            raise ValueError("dflash2_block_tokens must lie in [2, 16]")
+        staged_app_cfg["dflash2_block_tokens"] = int(dflash2_block_tokens)
+    if dflash2_p_min is not None:
+        staged_app_cfg["dflash2_p_min"] = float(dflash2_p_min)
 
     for asset in ("index.html", "app.js", "style.css"):
         shutil.copy2(ROOT / "web" / asset, web_dst / asset)
@@ -472,6 +497,10 @@ def stage_glimmer15_runtime(
         dst_rec.write_text(json.dumps(clean_rec, indent=2) + "\n", encoding="utf-8", newline="\n")
         receipt_bytes = dst_rec.stat().st_size
         receipt_sha = _sha256_file(dst_rec)
+        if clean_rec.get("profile"):
+            staged_app_cfg["profile"] = str(clean_rec["profile"])
+
+    (runtime_dir / "app.json").write_text(json.dumps(staged_app_cfg, indent=2) + "\n", encoding="utf-8", newline="\n")
 
     shader_sha = EXPECTED_SHADER_STORAGE_SHA256
     shader_bytes = EXPECTED_SHADER_STORAGE_BYTES
@@ -497,6 +526,18 @@ def stage_glimmer15_runtime(
         dst_ep = runtime_dir / "glimmer15-eagle1l.bin"
         _link_or_copy(ep, dst_ep)
         staged_eagle1l_file = dst_ep.name
+
+    staged_dflash2_file: str | None = None
+    if dflash2_bundle_path is not None:
+        dp = dflash2_bundle_path.resolve()
+        if not dp.is_file():
+            raise FileNotFoundError(f"DFlash-2 bundle file not found: {dp}")
+        with dp.open("rb") as df:
+            if df.read(8) != b"MGDFL251":
+                raise ValueError(f"Expected MGDFL251 magic in {dp}")
+        dst_dp = runtime_dir / "glimmer15-dflash2-5l.bin"
+        _link_or_copy(dp, dst_dp)
+        staged_dflash2_file = dst_dp.name
 
     if enable_live_console_policy:
         if receipt_bytes <= 0:
@@ -531,6 +572,8 @@ def stage_glimmer15_runtime(
         "staged_model_files": staged_model_files,
         "staged_shader_storage": staged_shader_file,
         "staged_eagle1l_bundle": staged_eagle1l_file,
+        "staged_dflash2_bundle": staged_dflash2_file,
+        "pipeline_role": staged_app_cfg.get("pipeline_role", "standalone"),
         "staged_libc_prx": staged_libc_prx,
         "amm_va_range_gib": param_json["amm"]["vaRangeInGib"],
         "gpu_page_table_bytes": param_json["kernel"]["gpuPageTableSize"],
@@ -551,7 +594,14 @@ def main() -> None:
     parser.add_argument("--libc-prx", type=Path, default=None, help="Optional Prospero sce_module/libc.prx path")
     parser.add_argument("--icon0", type=Path, default=None, help="Optional custom sce_sys/icon0.png path")
     parser.add_argument("--eagle1l-bundle", type=Path, default=None, help="Optional MGEAG1L1 glimmer15-eagle1l.bin path")
-    parser.add_argument("--context-tokens", type=int, default=None, help="Optional context_tokens override [256..65536]")
+    parser.add_argument("--dflash2-bundle", type=Path, default=None, help="Optional MGDFL251 glimmer15-dflash2-5l.bin path")
+    parser.add_argument("--context-tokens", type=int, default=None, help="Optional context_tokens override [256..262144]")
+    parser.add_argument("--pipeline-role", choices=("standalone", "head", "tail"), default=None)
+    parser.add_argument("--pipeline-rpc-port", type=int, default=None)
+    parser.add_argument("--pipeline-peer-host", default=None)
+    parser.add_argument("--pipeline-peer-port", type=int, default=None)
+    parser.add_argument("--dflash2-block-tokens", type=int, default=None)
+    parser.add_argument("--dflash2-p-min", type=float, default=None)
     parser.add_argument(
         "--enable-live-console-policy",
         action="store_true",
@@ -568,7 +618,14 @@ def main() -> None:
         libc_prx_path=args.libc_prx,
         icon0_path=args.icon0,
         eagle1l_bundle_path=args.eagle1l_bundle,
+        dflash2_bundle_path=args.dflash2_bundle,
         context_tokens=args.context_tokens,
+        pipeline_role=args.pipeline_role,
+        pipeline_rpc_port=args.pipeline_rpc_port,
+        pipeline_peer_host=args.pipeline_peer_host,
+        pipeline_peer_port=args.pipeline_peer_port,
+        dflash2_block_tokens=args.dflash2_block_tokens,
+        dflash2_p_min=args.dflash2_p_min,
         enable_live_console_policy=args.enable_live_console_policy,
         run_id=args.run_id,
     )

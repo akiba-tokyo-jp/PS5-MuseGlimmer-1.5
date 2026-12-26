@@ -484,16 +484,50 @@ extern "C" void qwen_app_model_source_upload_pair(const void * first, const void
         {reinterpret_cast<std::uintptr_t>(first), reinterpret_cast<std::uintptr_t>(second)}, bytes,
         [&](unsigned index, const void * win) { consume(context, index, win); });
 }
+namespace {
+std::uint64_t sum_available_direct_extents(std::int64_t pool) noexcept {
+    if (pool <= 0) return 0u;
+    struct Span { std::int64_t lo, hi; };
+    Span stk[64];
+    int sp = 0;
+    stk[sp++] = {0, pool};
+    std::uint64_t total = 0u;
+    int iters = 0;
+    while (sp > 0 && iters++ < 128) {
+        const Span cur = stk[--sp];
+        if (cur.hi - cur.lo < std::int64_t(65536)) continue;
+        std::int64_t start = -1;
+        std::size_t avail = 0;
+        if (sceKernelAvailableDirectMemorySize(cur.lo, cur.hi, 65536, &start, &avail) != 0 ||
+            avail < 65536u || start < cur.lo || start + std::int64_t(avail) > cur.hi) {
+            continue;
+        }
+        total += avail;
+        if (start > cur.lo && sp < 63) stk[sp++] = {cur.lo, start};
+        const std::int64_t rlo = start + std::int64_t(avail);
+        if (cur.hi > rlo && sp < 63) stk[sp++] = {rlo, cur.hi};
+    }
+    return total;
+}
+} // namespace
+
 extern "C" void qwen_app_model_device_buffer_reserve(std::size_t bytes) {
     if (!qwen_app_model_compute_limits_enabled()) return;
     required().require_completed_window();
-    const auto reserved = device_budget.reserve(bytes);
+    const auto rounded = (std::uint64_t(bytes) + (2u << 20) - 1) & ~std::uint64_t((2u << 20) - 1);
     const auto pool = sceKernelGetDirectMemorySize();
     std::int64_t physical = 0;
-    std::size_t available = 0;
-    if (pool <= 0 || sceKernelAvailableDirectMemorySize(0, pool, 65536, &physical, &available) < 0 ||
-        available < reserved + (512ull << 20))
+    std::size_t largest_avail = 0;
+#if defined(GLIMMER15_NATIVE_TITLE)
+    const std::uint64_t margin = (64ull << 20);
+#else
+    const std::uint64_t margin = (512ull << 20);
+#endif
+    const std::uint64_t total_avail = sum_available_direct_extents(pool);
+    if (pool <= 0 || sceKernelAvailableDirectMemorySize(0, pool, 65536, &physical, &largest_avail) < 0 ||
+        largest_avail < rounded || total_avail < rounded + margin)
         throw std::runtime_error("Fresh Direct reserve cannot admit the post-load device buffer");
+    (void)device_budget.reserve(bytes);
 }
 extern "C" void qwen_app_model_workspace_admit(const void * key, const std::size_t * capacities, std::size_t largest_new) {
     if (!qwen_app_model_compute_limits_enabled()) return;
@@ -504,14 +538,20 @@ extern "C" void qwen_app_model_workspace_admit(const void * key, const std::size
     for (unsigned i = 0; i < 4; ++i) sum_cap += capacities[i];
     std::uint64_t prev_peak = workspace_actual_peak_bytes.load(std::memory_order_relaxed);
     while (sum_cap > prev_peak && !workspace_actual_peak_bytes.compare_exchange_weak(prev_peak, sum_cap)) {}
-    device_budget.workspace(key, {capacities[0], capacities[1], capacities[2], capacities[3]});
     const auto pool = sceKernelGetDirectMemorySize();
     std::int64_t physical = 0;
-    std::size_t available = 0;
+    std::size_t largest_avail = 0;
     const auto aligned = largest_new ? ((largest_new + (2u << 20) - 1) & ~std::size_t((2u << 20) - 1)) : 0;
-    if (pool <= 0 || sceKernelAvailableDirectMemorySize(0, pool, 65536, &physical, &available) < 0 ||
-        available < aligned + (512ull << 20))
+#if defined(GLIMMER15_NATIVE_TITLE)
+    const std::uint64_t margin = (64ull << 20);
+#else
+    const std::uint64_t margin = (512ull << 20);
+#endif
+    const std::uint64_t total_avail = sum_available_direct_extents(pool);
+    if (pool <= 0 || sceKernelAvailableDirectMemorySize(0, pool, 65536, &physical, &largest_avail) < 0 ||
+        largest_avail < aligned || total_avail < aligned + margin)
         throw std::runtime_error("Fresh Direct reserve cannot admit the internal Vulkan workspace");
+    device_budget.workspace(key, {capacities[0], capacities[1], capacities[2], capacities[3]});
 }
 extern "C" std::uint64_t qwen_app_workspace_actual_peak() {
     return workspace_actual_peak_bytes.load(std::memory_order_relaxed);

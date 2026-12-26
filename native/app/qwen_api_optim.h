@@ -35,6 +35,12 @@
 #elif __has_include("glimmer15/glimmer15_loop_and_sampler.h")
 #include "glimmer15/glimmer15_loop_and_sampler.h"
 #endif
+#if __has_include("glimmer15_dual_pipeline.h")
+#include "glimmer15_dual_pipeline.h"
+#define QWEN_HAS_GLIMMER15_DUAL_PIPELINE 1
+#else
+#define QWEN_HAS_GLIMMER15_DUAL_PIPELINE 0
+#endif
 #if defined(__x86_64__) || defined(_M_X64)
 #include <immintrin.h>
 #endif
@@ -95,6 +101,16 @@ extern "C" std::uint32_t qwen_glim_eagle1l_draft(
     std::uint32_t * out_na,
     std::int32_t * out_b,
     std::uint32_t * out_nb) noexcept __attribute__((weak));
+extern "C" bool glimmer15_decode_needs_full_logits() noexcept __attribute__((weak));
+extern "C" void qwen_glim_head_tap_arm(bool, bool) noexcept __attribute__((weak));
+extern "C" const float * qwen_glim_head_tap_slot_ptr(std::uint32_t, std::uint32_t) noexcept __attribute__((weak));
+extern "C" void qwen_glim_tail_tap_arm(bool) noexcept __attribute__((weak));
+extern "C" bool qwen_glim_dflash2_is_ready() noexcept __attribute__((weak));
+extern "C" void qwen_glim_dflash2_reset_kv() noexcept __attribute__((weak));
+extern "C" void qwen_glim_dflash2_trim_kv(std::int32_t) noexcept __attribute__((weak));
+extern "C" bool qwen_glim_dflash2_inject_kv(std::int32_t, std::uint32_t, const float *, std::uint32_t) noexcept __attribute__((weak));
+extern "C" std::uint32_t qwen_glim_dflash2_draft_block(std::int32_t, std::int32_t, std::uint32_t, float, std::int32_t *) noexcept __attribute__((weak));
+extern "C" void qwen_glim_dflash2_stats(std::uint64_t *) noexcept __attribute__((weak));
 #endif
 extern "C" void qwen_app_protection_commit();
 
@@ -164,6 +180,36 @@ inline std::uint64_t query_available_direct_bytes() noexcept {
     std::size_t avail = 0;
     return (pool > 0 && sceKernelAvailableDirectMemorySize(
         0, pool, PS5_KERNEL_DIRECT_ALIGNMENT, &start, &avail) == 0) ? avail : 0u;
+#else
+    return 0u;
+#endif
+}
+
+inline std::uint64_t query_total_available_direct_bytes() noexcept {
+#if QWEN_API_HAS_PS5_DIRECT_MEMORY
+    const auto pool = sceKernelGetDirectMemorySize();
+    if (pool <= 0) return 0u;
+    struct Span { std::int64_t lo, hi; };
+    Span stk[64];
+    int sp = 0;
+    stk[sp++] = {0, pool};
+    std::uint64_t total = 0u;
+    int iters = 0;
+    while (sp > 0 && iters++ < 128) {
+        const Span cur = stk[--sp];
+        if (cur.hi - cur.lo < std::int64_t(PS5_KERNEL_DIRECT_ALIGNMENT)) continue;
+        std::int64_t start = -1;
+        std::size_t avail = 0;
+        if (sceKernelAvailableDirectMemorySize(cur.lo, cur.hi, PS5_KERNEL_DIRECT_ALIGNMENT, &start, &avail) != 0 ||
+            avail < PS5_KERNEL_DIRECT_ALIGNMENT || start < cur.lo || start + std::int64_t(avail) > cur.hi) {
+            continue;
+        }
+        total += avail;
+        if (start > cur.lo && sp < 63) stk[sp++] = {cur.lo, start};
+        const std::int64_t rlo = start + std::int64_t(avail);
+        if (cur.hi > rlo && sp < 63) stk[sp++] = {rlo, cur.hi};
+    }
+    return total;
 #else
     return 0u;
 #endif
@@ -1446,6 +1492,8 @@ struct MtpSpeculativeStats {
     std::uint64_t tree_branch_rescues = 0;
     std::uint64_t eagle_drafts = 0;
     std::uint64_t eagle_accepted = 0;
+    std::uint64_t dflash2_drafts = 0;
+    std::uint64_t dflash2_accepted = 0;
     std::uint64_t loop_escapes = 0;
     std::uint64_t thought_loop_closures = 0;
     std::uint64_t cross_turn_escapes = 0;
@@ -2480,6 +2528,10 @@ struct PrefixCacheHelper {
     int active_full_idx_ = -1;
     int active_turn_idx_ = -1;
     qwen_api_opt::MtpSpeculativeDecoder * mtp_ = nullptr;
+#if QWEN_HAS_GLIMMER15_DUAL_PIPELINE
+    glimmer15_dual::DualPipelineClient * dual_head_ = nullptr;
+    void bind_dual_head(glimmer15_dual::DualPipelineClient * dh) noexcept { dual_head_ = dh; }
+#endif
 
     void invalidate_live_kv() noexcept {
         live_kv_tokens_.clear();
@@ -3511,6 +3563,15 @@ struct PrefixCacheHelper {
             }
         }
         slot.valid = true;
+#if QWEN_HAS_GLIMMER15_DUAL_PIPELINE
+        if (dual_head_ != nullptr && !save_logits && kind == 1) {
+            const std::uint64_t slot_hash = fnv1a64_bytes(tok_ptr, pos_len * sizeof(llama_token));
+            if (!dual_head_->kv_slot_save(slot_hash, static_cast<std::uint32_t>(pos_len))) {
+                slot.invalidate();
+                return false;
+            }
+        }
+#endif
         ++stats.captures;
         if (kind == 3) ++stats.turn_end_captures;
         stats.last_capture_ms += double(profile_elapsed_ns(t0)) / 1e6;
@@ -3737,6 +3798,16 @@ struct PrefixCacheHelper {
             llama_sampler_reset(engine.sampler_);
             return false;
         }
+#if QWEN_HAS_GLIMMER15_DUAL_PIPELINE
+        if (dual_head_ != nullptr) {
+            const std::uint64_t slot_hash = fnv1a64_bytes(slot.tokens.data(), slot.tokens.size() * sizeof(llama_token));
+            if (!dual_head_->kv_slot_restore(slot_hash, static_cast<std::uint32_t>(slot.tokens.size()))) {
+                llama_memory_clear(mem, true);
+                llama_sampler_reset(engine.sampler_);
+                return false;
+            }
+        }
+#endif
         slot.last_used = ++lru_tick_;
         live_kv_tokens_ = slot.tokens;
         if (mtp_) {
@@ -3753,6 +3824,11 @@ struct PrefixCacheHelper {
         if (invalidate_kv || engine.failed_ || engine.prompt_.empty() ||
             engine.checkpoint_stats_.enabled || engine.speculative_stats_.enabled) {
             invalidate_live_kv();
+#if QWEN_HAS_GLIMMER15_DUAL_PIPELINE
+            if (dual_head_ != nullptr) {
+                (void)dual_head_->kv_finish_request(0, false);
+            }
+#endif
             engine.finish();
             return;
         }
@@ -3785,6 +3861,20 @@ struct PrefixCacheHelper {
             if (!keep_live) {
                 invalidate_live_kv();
                 llama_memory_clear(mem, true);
+#if QWEN_HAS_GLIMMER15_DUAL_PIPELINE
+                if (dual_head_ != nullptr) {
+                    (void)dual_head_->kv_finish_request(0, false);
+                }
+#endif
+            } else {
+#if QWEN_HAS_GLIMMER15_DUAL_PIPELINE
+                if (dual_head_ != nullptr) {
+                    if (!dual_head_->kv_finish_request(static_cast<std::int32_t>(live_kv_tokens_.size()), true)) {
+                        invalidate_live_kv();
+                        llama_memory_clear(mem, true);
+                    }
+                }
+#endif
             }
             llama_sampler_reset(engine.sampler_);
             engine.speculative_bonus_ready_ = false;
@@ -3817,7 +3907,8 @@ struct PrefixCacheHelper {
                         const std::string & rendered_prefix,
                         std::uint32_t max_out = 2u,
                         const std::string & rendered_system_prefix = "",
-                        bool force_cold = false) {
+                        bool force_cold = false,
+                        std::uint8_t spec_mode = 2u) {
         engine.require_healthy();
         if (engine.speculative_stats_.enabled && (engine.ready_ || engine.speculative_bonus_ready_)) {
             throw std::invalid_argument("A speculative request cannot prefill again before cleanup");
@@ -3847,9 +3938,13 @@ struct PrefixCacheHelper {
             active_full_idx_ = -1;
             active_turn_idx_ = -1;
 
-            // 1. Check exact full-prompt match first
+            // 1. Check exact full-prompt match first (skipped on Dual-PS5 Head so delta prefill produces fresh Tail logits + DFlash-2 draft)
             qwen_api_opt::PrefixSlot * exact_cand = nullptr;
-            if (!force_cold) {
+            bool allow_exact_slot = !force_cold;
+#if QWEN_HAS_GLIMMER15_DUAL_PIPELINE
+            if (dual_head_ != nullptr) allow_exact_slot = false;
+#endif
+            if (allow_exact_slot) {
                 for (auto & s : slots_) {
                     if (s.valid && s.has_logits && s.tokens == engine.prompt_) {
                         if (!exact_cand || s.last_used > exact_cand->last_used) {
@@ -3948,7 +4043,16 @@ struct PrefixCacheHelper {
                             if (static_cast<llama_pos>(live_lcp) <= pmax) {
                                 (void)llama_memory_seq_rm(mem, 0, static_cast<llama_pos>(live_lcp), -1);
                             }
-                            if (llama_memory_seq_pos_max(mem, 0) == static_cast<llama_pos>(live_lcp) - 1 &&
+                            bool tail_trim_ok = true;
+#if QWEN_HAS_GLIMMER15_DUAL_PIPELINE
+                            if (dual_head_ != nullptr) {
+                                tail_trim_ok = dual_head_->kv_trim(
+                                    static_cast<std::int32_t>(live_lcp),
+                                    static_cast<std::int32_t>(req_swa_min));
+                            }
+#endif
+                            if (tail_trim_ok &&
+                                llama_memory_seq_pos_max(mem, 0) == static_cast<llama_pos>(live_lcp) - 1 &&
                                 llama_memory_seq_pos_min(mem, 0) <= req_swa_min) {
                                 live_kv_tokens_.resize(live_lcp);
                                 if (live_prompt_swa_len_ > live_lcp) {
@@ -3990,7 +4094,15 @@ struct PrefixCacheHelper {
                             }
                             if (engine.gpu_checkpoint_) engine.gpu_checkpoint_();
                             engine.guard();
-                            if (swa_ok &&
+                            bool tail_swa_ok = true;
+#if QWEN_HAS_GLIMMER15_DUAL_PIPELINE
+                            if (swa_ok && dual_head_ != nullptr) {
+                                tail_swa_ok = dual_head_->kv_restore_live_swa_and_trim(
+                                    static_cast<std::int32_t>(live_lcp),
+                                    static_cast<std::int32_t>(req_swa_min));
+                            }
+#endif
+                            if (swa_ok && tail_swa_ok &&
                                 llama_memory_seq_pos_max(mem, 0) == static_cast<llama_pos>(live_lcp) - 1 &&
                                 llama_memory_seq_pos_min(mem, 0) <= req_swa_min) {
                                 live_kv_tokens_.resize(live_lcp);
@@ -4090,6 +4202,13 @@ struct PrefixCacheHelper {
                 llama_memory_clear(llama_get_memory(engine.context_), true);
                 llama_sampler_reset(engine.sampler_);
                 if (mtp_) mtp_->reset_for_fresh_prompt();
+#if QWEN_HAS_GLIMMER15_DUAL_PIPELINE
+                if (dual_head_ != nullptr) {
+                    if (!dual_head_->kv_clear(true)) {
+                        throw std::runtime_error("Dual-PS5 Tail kv_clear RPC failed");
+                    }
+                }
+#endif
                 engine.restored_logits_active_ = false;
                 engine.position_ = 0;
                 engine.pending_ = LLAMA_TOKEN_NULL;
@@ -4227,10 +4346,75 @@ struct PrefixCacheHelper {
 #endif
                 const auto count = std::uint32_t(raw_count);
                 const bool is_final_prompt_step = (i + count >= prompt_len);
+#if defined(GLIMMER15_NATIVE_TITLE) && QWEN_HAS_GLIMMER15_DUAL_PIPELINE && defined(__ELF__)
+                std::uint32_t dual_tap_col_off = 0u;
+                std::uint32_t dual_tap_cnt     = 0u;
+                if (dual_head_ != nullptr) {
+                    const llama_pos tap_start_pos = std::max<llama_pos>(0, static_cast<llama_pos>(prompt_len) - 2048);
+                    const llama_pos chunk_end_pos = engine.position_ + static_cast<llama_pos>(count);
+                    if ((spec_mode >= 2u) && dual_head_->dflash2_enabled() && chunk_end_pos > tap_start_pos) {
+                        const llama_pos eff_start = std::max<llama_pos>(engine.position_, tap_start_pos);
+                        dual_tap_col_off = static_cast<std::uint32_t>(eff_start - engine.position_);
+                        dual_tap_cnt     = count - dual_tap_col_off;
+                    }
+                    if (qwen_glim_head_tap_arm) {
+                        qwen_glim_head_tap_arm(true, dual_tap_cnt > 0u);
+                    }
+                }
+#endif
                 {
                     qwen_api_opt::PrefillGuard pg(count, is_final_prompt_step);
                     engine.process_batch(engine.prompt_.data() + i, count, engine.position_);
                 }
+#if defined(GLIMMER15_NATIVE_TITLE) && QWEN_HAS_GLIMMER15_DUAL_PIPELINE && defined(__ELF__)
+                if (dual_head_ != nullptr) {
+                    if (qwen_glim_head_tap_arm) {
+                        qwen_glim_head_tap_arm(false, false);
+                    }
+                    const float * x27_ptr = qwen_glim_head_tap_slot_ptr ? qwen_glim_head_tap_slot_ptr(3u, count) : nullptr;
+                    if (!x27_ptr) {
+                        throw std::runtime_error("Dual-PS5 Head pnpf_27 UMA capture missing during prefill");
+                    }
+                    const float * t1_ptr  = (dual_tap_cnt > 0u && qwen_glim_head_tap_slot_ptr) ? qwen_glim_head_tap_slot_ptr(0u, count) : nullptr;
+                    const float * t13_ptr = (dual_tap_cnt > 0u && qwen_glim_head_tap_slot_ptr) ? qwen_glim_head_tap_slot_ptr(1u, count) : nullptr;
+                    const float * t25_ptr = (dual_tap_cnt > 0u && qwen_glim_head_tap_slot_ptr) ? qwen_glim_head_tap_slot_ptr(2u, count) : nullptr;
+                    if (dual_tap_cnt > 0u && (!t1_ptr || !t13_ptr || !t25_ptr)) {
+                        dual_tap_col_off = 0u;
+                        dual_tap_cnt     = 0u;
+                    }
+                    const bool need_full_pf = (glimmer15_decode_needs_full_logits != nullptr) && glimmer15_decode_needs_full_logits();
+                    const bool save_tail_swa = is_final_prompt_step && (max_out > 224u) && (prompt_len + std::size_t(max_out) > 2304u);
+                    const bool want_init_df  = (spec_mode >= 2u) && is_final_prompt_step && !need_full_pf && (max_out > 1u);
+                    const std::uint32_t vocab_u = static_cast<std::uint32_t>(std::max(0, llama_vocab_n_tokens(engine.vocabulary_)));
+                    float * dst_final_lg = nullptr;
+                    if (is_final_prompt_step) {
+                        dst_final_lg = llama_get_logits_ith(engine.context_, -1);
+                        if (!dst_final_lg) {
+                            engine.restored_logits_.assign(vocab_u, 0.0f);
+                            engine.restored_logits_active_ = true;
+                            dst_final_lg = engine.restored_logits_.data();
+                        }
+                    }
+                    dual_head_->submit_prefill_chunk(
+                        static_cast<std::int32_t>(engine.position_),
+                        count,
+                        x27_ptr,
+                        t1_ptr,
+                        t13_ptr,
+                        t25_ptr,
+                        dual_tap_col_off,
+                        dual_tap_cnt,
+                        is_final_prompt_step,
+                        need_full_pf,
+                        save_tail_swa,
+                        want_init_df,
+                        dst_final_lg,
+                        vocab_u);
+                    if (want_prefix_capture && std::size_t(engine.position_ + count) == snap_pos) {
+                        dual_head_->flush_prefill_pipeline();
+                    }
+                }
+#endif
                 if (mtp_) {
                     (void)mtp_->queue_target_prefill_chunk(engine.prompt_.data() + i, count, engine.position_);
                 }
@@ -4322,7 +4506,11 @@ struct PrefixCacheHelper {
                     }
                 }
             }
-            if (!force_cold && (context_tokens <= 4096u || prompt_len <= 1024u)) {
+            bool allow_full_slot_capture = !force_cold && (context_tokens <= 4096u || prompt_len <= 1024u);
+#if QWEN_HAS_GLIMMER15_DUAL_PIPELINE
+            if (dual_head_ != nullptr) allow_full_slot_capture = false;
+#endif
+            if (allow_full_slot_capture) {
                 const bool full_canon_32 = cur_canonical_32 && ((prompt_len % chunk) == 0) && is_kpool_aligned(prompt_len);
                 active_full_idx_ = upsert_slot(
                     engine, engine.prompt_.data(), prompt_len, true, 2, full_canon_32,
@@ -4466,7 +4654,11 @@ struct PrefixCacheHelper {
         bool prior_rut_detected = false,
         const std::string & latest_user_content = "",
         bool direct_user_prefill = false,
-        const std::string & lazy_tool_gbnf_grammar = "")
+        const std::string & lazy_tool_gbnf_grammar = ""
+#if QWEN_HAS_GLIMMER15_DUAL_PIPELINE
+        , glimmer15_dual::DualPipelineClient * dual_head = nullptr
+#endif
+        )
     {
 #if __has_include("llama-ext.h")
         engine.require_healthy();
@@ -4952,6 +5144,201 @@ struct PrefixCacheHelper {
                 if (!emit_checked(pending_tok, init_margin, 0u, 0u)) {
                     return true;
                 }
+
+#if QWEN_HAS_GLIMMER15_DUAL_PIPELINE && defined(__ELF__)
+                if (dual_head != nullptr) {
+                    llama_memory_t kv_mem_dual = llama_get_memory(engine.context_);
+                    if (abort_spec_batch) {
+                        dual_head->clear_staged_draft();
+                    }
+                    while (generated < max_out && std::uint64_t(cur_pos) + 1u <= n_ctx_live) {
+                        abort_spec_batch = false;
+                        sync_full_logits_mode();
+                        const bool spec_allowed_now = sampler_ctrl.allow_speculative_drafting();
+                        const std::uint32_t rem_out = max_out - generated;
+                        const std::uint32_t rem_ctx = static_cast<std::uint32_t>(n_ctx_live - std::uint32_t(cur_pos));
+                        const std::uint32_t max_draft_dual = (spec_allowed_now && rem_out > 1u && rem_ctx > 1u)
+                            ? std::min<std::uint32_t>({15u, rem_out - 1u, rem_ctx - 1u})
+                            : 0u;
+
+                        std::int32_t draft_buf[16]{};
+                        std::uint32_t m_a = 0u;
+                        bool drafted_by_dflash2 = false;
+
+                        if (max_draft_dual >= 1u && spec_mode >= 2u && dual_head->dflash2_enabled() &&
+                            sampling.is_pure_greedy() && gram_guard.chain == nullptr) {
+                            std::int32_t raw_df[16]{};
+                            const std::uint32_t got_df = dual_head->take_staged_draft(
+                                static_cast<std::int32_t>(pending_tok),
+                                static_cast<std::int32_t>(cur_pos),
+                                max_draft_dual,
+                                raw_df);
+                            while (m_a < got_df && raw_df[m_a] >= 0 && raw_df[m_a] < n_vocab &&
+                                   !llama_vocab_is_eog(engine.vocabulary_, static_cast<llama_token>(raw_df[m_a]))) {
+                                draft_buf[m_a] = raw_df[m_a];
+                                ++m_a;
+                            }
+                            if (m_a > 0u) {
+                                drafted_by_dflash2 = true;
+                            }
+                        } else {
+                            dual_head->clear_staged_draft();
+                        }
+
+                        if (m_a == 0u && max_draft_dual >= 1u && spec_mode >= 1u && allow_suffix_cfg &&
+                            (!gram_guard.chain || pending_tok != kGlimmerEomTokenId)) {
+                            const auto td_lin = pld.draft_tree_width5(std::min<std::uint32_t>(4u, max_draft_dual), false);
+                            while (m_a < td_lin.n_a && td_lin.a[m_a] >= 0 && td_lin.a[m_a] < n_vocab &&
+                                   !llama_vocab_is_eog(engine.vocabulary_, td_lin.a[m_a]) &&
+                                   (!gram_guard.chain || td_lin.a[m_a] != kGlimmerEomTokenId)) {
+                                draft_buf[m_a] = static_cast<std::int32_t>(td_lin.a[m_a]);
+                                ++m_a;
+                            }
+                        }
+
+                        if (cur_pos >= 2304 && qwen_context_iswa_prune_swa_before != nullptr) {
+                            (void)qwen_context_iswa_prune_swa_before(engine.context_, 0, cur_pos - 2304);
+                        }
+
+                        const std::uint32_t n_cols = 1u + m_a;
+                        const bool want_df_now =
+                            dual_head->dflash2_enabled() &&
+                            (spec_mode >= 2u) &&
+                            sampling.is_pure_greedy() &&
+                            (gram_guard.chain == nullptr) &&
+                            !cur_full_logits_mode &&
+                            spec_allowed_now;
+
+                        if (qwen_glim_head_tap_arm) {
+                            qwen_glim_head_tap_arm(true, want_df_now);
+                        }
+                        reset_flops_cap();
+                        llama_batch_ext_clear(engine.batch_);
+                        for (std::uint32_t j = 0u; j < n_cols; ++j) {
+                            const llama_token vtok = (j == 0u)
+                                ? pending_tok
+                                : static_cast<llama_token>(draft_buf[j - 1u]);
+                            const int32_t bidx = llama_batch_ext_add_token(engine.batch_, 0, vtok);
+                            const llama_pos bpos = cur_pos + static_cast<llama_pos>(j);
+                            if (bidx < 0 ||
+                                !llama_batch_ext_set_pos(engine.batch_, bidx, &bpos) ||
+                                !llama_batch_ext_set_output_logits(engine.batch_, bidx, j == 0u)) {
+                                if (qwen_glim_head_tap_arm) qwen_glim_head_tap_arm(false, false);
+                                throw std::runtime_error("Failed to build Dual-PS5 Head verification batch");
+                            }
+                        }
+                        if (llama_process(engine.context_, LLAMA_PROCESS_TYPE_DECODE, engine.batch_) != 0) {
+                            if (qwen_glim_head_tap_arm) qwen_glim_head_tap_arm(false, false);
+                            throw std::runtime_error("Dual-PS5 Head verification decode failed");
+                        }
+                        llama_synchronize(engine.context_);
+                        qwen_app_protection_commit();
+                        if (qwen_glim_head_tap_arm) {
+                            qwen_glim_head_tap_arm(false, false);
+                        }
+
+                        const float * x27_ptr = qwen_glim_head_tap_slot_ptr ? qwen_glim_head_tap_slot_ptr(3u, n_cols) : nullptr;
+                        if (!x27_ptr) {
+                            throw std::runtime_error("Dual-PS5 Head pnpf_27 UMA capture missing during decode");
+                        }
+                        const float * t1_ptr  = (want_df_now && qwen_glim_head_tap_slot_ptr) ? qwen_glim_head_tap_slot_ptr(0u, n_cols) : nullptr;
+                        const float * t13_ptr = (want_df_now && qwen_glim_head_tap_slot_ptr) ? qwen_glim_head_tap_slot_ptr(1u, n_cols) : nullptr;
+                        const float * t25_ptr = (want_df_now && qwen_glim_head_tap_slot_ptr) ? qwen_glim_head_tap_slot_ptr(2u, n_cols) : nullptr;
+
+                        std::uint32_t rx_stride = 0u;
+                        const float * rx_logits = dual_head->decode_verify_step(
+                            static_cast<std::int32_t>(cur_pos),
+                            n_cols,
+                            draft_buf,
+                            x27_ptr,
+                            t1_ptr,
+                            t13_ptr,
+                            t25_ptr,
+                            cur_full_logits_mode,
+                            want_df_now,
+                            static_cast<std::uint32_t>(n_vocab),
+                            &rx_stride);
+                        if (!rx_logits || rx_stride == 0u) {
+                            throw std::runtime_error("Dual-PS5 Tail decode_verify returned null logits");
+                        }
+
+                        std::uint32_t n_acc = 0u;
+                        bool done_loop = false;
+                        llama_token next_pending = LLAMA_TOKEN_NULL;
+                        const std::uint8_t lin_cols = static_cast<std::uint8_t>(n_cols);
+                        const std::uint8_t lin_src_tag = drafted_by_dflash2 ? 4u : (m_a > 0u ? 1u : 0u);
+
+                        for (std::uint32_t k = 0u; k <= m_a; ++k) {
+                            const float * lg_k = rx_logits + std::size_t(k) * rx_stride;
+                            float mg_k = 0.0f;
+                            const llama_token tgt_k = sample_and_accept_exact(lg_k, on_trace ? &mg_k : nullptr);
+                            if (k < m_a && pld_stats) {
+                                ++pld_stats->drafts;
+                                if (drafted_by_dflash2) ++pld_stats->dflash2_drafts;
+                                else ++pld_stats->ngram_drafts;
+                            }
+                            if (k < m_a && tgt_k == static_cast<llama_token>(draft_buf[k])) {
+                                ++n_acc;
+                                if (pld_stats) {
+                                    ++pld_stats->accepted;
+                                    if (drafted_by_dflash2) ++pld_stats->dflash2_accepted;
+                                    else ++pld_stats->ngram_accepted;
+                                }
+                                if (!emit_checked(tgt_k, mg_k, lin_cols, lin_src_tag)) {
+                                    (void)llama_memory_seq_rm(
+                                        kv_mem_dual, 0,
+                                        cur_pos + static_cast<llama_pos>(1u + n_acc), -1);
+                                    cur_pos += static_cast<llama_pos>(1u + n_acc);
+                                    engine.position_ = cur_pos;
+                                    done_loop = true;
+                                    break;
+                                }
+                                if (abort_spec_batch) {
+                                    (void)llama_memory_seq_rm(
+                                        kv_mem_dual, 0,
+                                        cur_pos + static_cast<llama_pos>(n_acc), -1);
+                                    cur_pos += static_cast<llama_pos>(n_acc);
+                                    engine.position_ = cur_pos;
+                                    next_pending = tgt_k;
+                                    dual_head->clear_staged_draft();
+                                    break;
+                                }
+                            } else {
+                                if (k < m_a && pld_stats) {
+                                    ++pld_stats->rejected;
+                                }
+                                if (k < m_a) {
+                                    (void)llama_memory_seq_rm(
+                                        kv_mem_dual, 0,
+                                        cur_pos + static_cast<llama_pos>(1u + n_acc), -1);
+                                }
+                                cur_pos += static_cast<llama_pos>(1u + n_acc);
+                                engine.position_ = cur_pos;
+                                next_pending = tgt_k;
+                                if (!emit_checked(next_pending, mg_k, lin_cols, (m_a > 0u) ? 3u : 0u)) {
+                                    done_loop = true;
+                                }
+                                if (abort_spec_batch) {
+                                    dual_head->clear_staged_draft();
+                                }
+                                break;
+                            }
+                        }
+
+                        if (!drafted_by_dflash2 && m_a > 0u) {
+                            pld.on_verify_result(m_a, n_acc);
+                        }
+                        if (pld_stats) {
+                            if (n_acc >= 2u) ++pld_stats->multi_accept_steps;
+                            if (n_acc >= 3u) ++pld_stats->width4_accept_steps;
+                        }
+                        if (done_loop) break;
+                        pending_tok = next_pending;
+                    }
+                    engine.pending_ = LLAMA_TOKEN_NULL;
+                    return true;
+                }
+#endif
 
                 std::uint32_t eagle_avail_taps =
                     (eagle_ready && prefill_ran_gpu && cur_pos >= 1 && !abort_spec_batch) ? 1u : 0u;

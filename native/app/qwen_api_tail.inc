@@ -29,6 +29,9 @@
         bool qwen_p4_prewarm_enabled = true;
         bool qwen4_mtp_speculative_enabled = true;
         std::string qwen4_custom_bundles_dir;
+#if defined(GLIMMER15_NATIVE_TITLE) && QWEN_HAS_GLIMMER15_DUAL_PIPELINE
+        glimmer15_dual::DualPipelineConfig glimmer15_dual_cfg{};
+#endif
         const std::string qwen_active_runtime_dir =
             qwen_runtime_dir.empty() ? qwen_default_runtime_dir : qwen_runtime_dir;
         const std::string qwen_p3_ssd_prefix_dir = qwen_active_runtime_dir + "/prefix-cache";
@@ -56,6 +59,37 @@
                 if (cfg_j.contains("mtp_speculative_enabled") && cfg_j.at("mtp_speculative_enabled").is_boolean()) {
                     qwen4_mtp_speculative_enabled = cfg_j.at("mtp_speculative_enabled").get<bool>();
                 }
+#if defined(GLIMMER15_NATIVE_TITLE) && QWEN_HAS_GLIMMER15_DUAL_PIPELINE
+                if (cfg_j.contains("pipeline_role") && cfg_j.at("pipeline_role").is_string()) {
+                    glimmer15_dual_cfg.role = glimmer15_dual::parse_pipeline_role(
+                        cfg_j.at("pipeline_role").get<std::string>());
+                }
+                if (cfg_j.contains("pipeline_rpc_port") && cfg_j.at("pipeline_rpc_port").is_number_integer()) {
+                    const int rp = cfg_j.at("pipeline_rpc_port").get<int>();
+                    if (rp > 0 && rp <= 65535) glimmer15_dual_cfg.rpc_port = rp;
+                }
+                if (cfg_j.contains("pipeline_peer_host") && cfg_j.at("pipeline_peer_host").is_string()) {
+                    glimmer15_dual_cfg.peer_host = cfg_j.at("pipeline_peer_host").get<std::string>();
+                }
+                if (cfg_j.contains("pipeline_peer_port") && cfg_j.at("pipeline_peer_port").is_number_integer()) {
+                    const int pp = cfg_j.at("pipeline_peer_port").get<int>();
+                    if (pp > 0 && pp <= 65535) glimmer15_dual_cfg.peer_port = pp;
+                }
+                if (cfg_j.contains("dflash2_enabled") && cfg_j.at("dflash2_enabled").is_boolean()) {
+                    glimmer15_dual_cfg.dflash2_enabled = cfg_j.at("dflash2_enabled").get<bool>();
+                }
+                if (cfg_j.contains("dflash2_block_tokens") && cfg_j.at("dflash2_block_tokens").is_number_unsigned()) {
+                    const std::uint32_t bt = cfg_j.at("dflash2_block_tokens").get<std::uint32_t>();
+                    if (bt >= 2u && bt <= 16u) glimmer15_dual_cfg.dflash2_block_tokens = bt;
+                }
+                if (cfg_j.contains("dflash2_p_min") && cfg_j.at("dflash2_p_min").is_number()) {
+                    const float pm = cfg_j.at("dflash2_p_min").get<float>();
+                    if (pm >= 0.0f && pm <= 0.95f) glimmer15_dual_cfg.dflash2_p_min = pm;
+                }
+                if (cfg_j.contains("dflash2_bundle_path") && cfg_j.at("dflash2_bundle_path").is_string()) {
+                    glimmer15_dual_cfg.dflash2_bundle_path = cfg_j.at("dflash2_bundle_path").get<std::string>();
+                }
+#endif
             }
         } catch (...) {}
 
@@ -137,8 +171,29 @@
         qwen_app::PrefixCacheHelper prefix_cache;
         qwen_api_opt::MtpSpeculativeDecoder mtp_decoder;
 #if defined(GLIMMER15_NATIVE_TITLE)
+        const std::int32_t glimmer15_n_layers_live = model ? llama_model_n_layer(model) : 52;
+#if QWEN_HAS_GLIMMER15_DUAL_PIPELINE
+        if (glimmer15_dual_cfg.role == glimmer15_dual::PipelineRole::Standalone) {
+            if (glimmer15_n_layers_live >= 4 && glimmer15_n_layers_live <= 48) {
+                glimmer15_dual_cfg.role = !glimmer15_dual_cfg.peer_host.empty()
+                    ? glimmer15_dual::PipelineRole::Head
+                    : glimmer15_dual::PipelineRole::Tail;
+            }
+        }
+        glimmer15_dual::DualPipelineClient glimmer15_dual_client;
+        std::atomic<std::uint64_t> tail_rpc_prefill_chunks{0};
+        std::atomic<std::uint64_t> tail_rpc_decode_steps{0};
+        std::atomic<std::uint64_t> tail_rpc_bytes_rx{0};
+        std::atomic<std::uint64_t> tail_rpc_bytes_tx{0};
+#endif
+        const bool glimmer15_enable_prefix_ssd =
+            qwen_p3_ssd_prefix_enabled
+#if QWEN_HAS_GLIMMER15_DUAL_PIPELINE
+            && (glimmer15_dual_cfg.role != glimmer15_dual::PipelineRole::Tail)
+#endif
+            ;
         prefix_cache.configure_ssd_store(
-            qwen_p3_ssd_prefix_dir, qwen_p3_ssd_prefix_enabled, n_ctx_live, configured_prefill_tokens, true, qwen4_kv_q8_0, false, qwen4_kv_v_q4_0);
+            qwen_p3_ssd_prefix_dir, glimmer15_enable_prefix_ssd, n_ctx_live, configured_prefill_tokens, true, qwen4_kv_q8_0, false, qwen4_kv_v_q4_0);
 #elif defined(QWEN4_NATIVE_TITLE)
         prefix_cache.configure_ssd_store(
             qwen_p3_ssd_prefix_dir, qwen_p3_ssd_prefix_enabled, n_ctx_live, configured_prefill_tokens, false, qwen4_kv_q8_0, qwen4_multi_slot_32k);
@@ -225,7 +280,48 @@
             if (qwen_context_transpose_glimmer15_soa4) {
                 qwen_context_transpose_glimmer15_soa4(context);
             }
-            if (qwen4_mtp_speculative_enabled &&
+#if QWEN_HAS_GLIMMER15_DUAL_PIPELINE
+            if (glimmer15_dual_cfg.role == glimmer15_dual::PipelineRole::Head) {
+                if (qwen_glim_head_tap_init && qwen_context_get_vk_backend) {
+                    ggml_backend_t vk_be = qwen_context_get_vk_backend(context);
+                    const std::uint64_t avail_dir = qwen_api_opt::query_total_available_direct_bytes();
+                    const std::uint32_t head_layers = static_cast<std::uint32_t>(glimmer15_n_layers_live);
+                    if (!qwen_glim_head_tap_init(vk_be, avail_dir, head_layers)) {
+                        throw std::runtime_error("Failed to allocate Dual-PS5 Head 52 MiB UMA tap capture buffer");
+                    }
+                }
+            } else if (qwen4_mtp_speculative_enabled &&
+                       glimmer15_dual_cfg.dflash2_enabled &&
+                       qwen_glim_dflash2_init &&
+                       qwen_context_get_vk_backend &&
+                       qwen_context_get_glimmer15_output_tensor &&
+                       qwen_context_get_glimmer15_tok_embd_tensor) {
+                ggml_backend_t vk_be = qwen_context_get_vk_backend(context);
+                const ggml_tensor * t_out  = qwen_context_get_glimmer15_output_tensor(context);
+                const ggml_tensor * t_embd = qwen_context_get_glimmer15_tok_embd_tensor(context);
+                const std::uint64_t avail_dir = qwen_api_opt::query_total_available_direct_bytes();
+                const std::uint32_t tgt_layers = static_cast<std::uint32_t>(glimmer15_n_layers_live);
+                std::vector<std::string> df_cands;
+                if (!glimmer15_dual_cfg.dflash2_bundle_path.empty()) {
+                    df_cands.push_back(glimmer15_dual_cfg.dflash2_bundle_path);
+                }
+                df_cands.push_back(qwen_active_runtime_dir + "/glimmer15-dflash2-5l.bin");
+                df_cands.push_back(model_directory + "/glimmer15-dflash2-5l.bin");
+                df_cands.push_back("/data/ai/glimmer15-dflash2-5l.bin");
+                for (const auto & cp : df_cands) {
+                    if (qwen_glim_dflash2_init(vk_be, t_out, t_embd, tgt_layers, cp.c_str(), avail_dir)) {
+                        break;
+                    }
+                }
+            }
+            const bool allow_local_eagle1l =
+                (glimmer15_dual_cfg.role == glimmer15_dual::PipelineRole::Standalone) &&
+                !(qwen_glim_dflash2_is_ready && qwen_glim_dflash2_is_ready());
+#else
+            const bool allow_local_eagle1l = true;
+#endif
+            if (allow_local_eagle1l &&
+                qwen4_mtp_speculative_enabled &&
                 qwen_glim_eagle1l_init &&
                 qwen_context_get_vk_backend &&
                 qwen_context_get_glimmer15_output_tensor &&
@@ -250,6 +346,14 @@
             qwen_native_driver_complete();
             qwen_app::configure_native_six_bank_refill(false);
             engine_initialized = true;
+#if defined(GLIMMER15_NATIVE_TITLE) && QWEN_HAS_GLIMMER15_DUAL_PIPELINE
+            if (glimmer15_dual_cfg.role == glimmer15_dual::PipelineRole::Head) {
+                if (!glimmer15_dual_client.init(glimmer15_dual_cfg)) {
+                    throw std::runtime_error("Dual-PS5 Head requires non-empty pipeline_peer_host in app.json");
+                }
+                prefix_cache.bind_dual_head(&glimmer15_dual_client);
+            }
+#endif
         }
         const double qwen_d2_startup_to_ready_ms =
             std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - qwen_d2_t_main_entry).count();
@@ -265,13 +369,24 @@
             };
 #if defined(GLIMMER15_NATIVE_TITLE)
             ex["title_id"] = "PPSA99195";
+#if QWEN_HAS_GLIMMER15_DUAL_PIPELINE
+            ex["profile"] = (glimmer15_n_layers_live < 52)
+                ? ((glimmer15_dual_cfg.role == glimmer15_dual::PipelineRole::Head)
+                    ? "profile_dual_head_iq4xs"
+                    : "profile_dual_tail_iq4xs")
+                : "profile_b_resident";
+#else
             ex["profile"] = "profile_b_resident";
+#endif
             ex["kv_type"] = qwen4_kv_q8_0 ? (qwen4_kv_v_q4_0 ? "q8_0_q4_0" : "q8_0") : "f16";
             ex["embd_shard_magic"] = "MGEMQ801";
             ex["prefix_ssd_magic"] = "MGPXSSD1";
-            ex["resident_trunk_layers"] = 52;
+            ex["resident_trunk_layers"] = glimmer15_n_layers_live;
             ex["swa_window_tokens"] = 2048;
             ex["runtime_ssd_stream_bytes_per_token"] = 0;
+#if QWEN_HAS_GLIMMER15_DUAL_PIPELINE
+            ex["pipeline_role"] = glimmer15_dual::pipeline_role_name(glimmer15_dual_cfg.role);
+#endif
 #elif defined(QWEN4_NATIVE_TITLE)
             ex["title_id"] = "PPSA99194";
             ex["kv_type"] = qwen4_kv_q8_0 ? "q8_0" : "f16";
@@ -312,6 +427,7 @@
                 {"bpe_prefix_hits", prefix_cache.stats.bpe_prefix_hits},
                 {"bpe_reused_tokens", prefix_cache.stats.bpe_reused_tokens},
                 {"available_direct_bytes", qwen_api_opt::query_available_direct_bytes()},
+                {"total_available_direct_bytes", qwen_api_opt::query_total_available_direct_bytes()},
                 {"available_flexible_bytes", qwen_api_opt::query_available_flexible_bytes()}
             };
             {
@@ -538,13 +654,22 @@
                     {"configured", mtp_decoder.stats_.configured},
 #if defined(GLIMMER15_NATIVE_TITLE)
                     {"active", mtp_decoder.stats_.configured},
-                    {"mode", (qwen_glim_eagle1l_is_ready && qwen_glim_eagle1l_is_ready())
-                                 ? "hybrid_suffix_plus_eagle1l_gpu_c3_tree"
-                                 : "session_suffix_automaton_tree5_3seq_0vram"},
+                    {"mode",
+#if QWEN_HAS_GLIMMER15_DUAL_PIPELINE
+                             (glimmer15_dual_cfg.role == glimmer15_dual::PipelineRole::Head && glimmer15_dual_cfg.dflash2_enabled)
+                                 ? (std::string("dual_ps5_") + std::to_string(glimmer15_n_layers_live) + "l_" +
+                                    std::to_string(std::max(0, 52 - glimmer15_n_layers_live)) + "l_iq4xs_dflash2_5l")
+                                 :
+#endif
+                             ((qwen_glim_eagle1l_is_ready && qwen_glim_eagle1l_is_ready())
+                                  ? std::string("hybrid_suffix_plus_eagle1l_gpu_c3_tree")
+                                  : std::string("session_suffix_automaton_tree5_3seq_0vram"))},
                     {"session_corpus_tokens", qwen_api_opt::glimmer15_session_drafter().corpus_size()},
                     {"eagle1l_loaded", (qwen_glim_eagle1l_is_ready ? qwen_glim_eagle1l_is_ready() : false)},
                     {"eagle_drafts", mtp_decoder.stats_.eagle_drafts},
                     {"eagle_accepted", mtp_decoder.stats_.eagle_accepted},
+                    {"dflash2_drafts", mtp_decoder.stats_.dflash2_drafts},
+                    {"dflash2_accepted", mtp_decoder.stats_.dflash2_accepted},
                     {"loop_escapes", mtp_decoder.stats_.loop_escapes},
                     {"thought_loop_closures", mtp_decoder.stats_.thought_loop_closures},
                     {"cross_turn_escapes", mtp_decoder.stats_.cross_turn_escapes},
@@ -607,6 +732,72 @@
                     {"step2_calls", eg_st[4]},
                     {"total_us", eg_st[5]}
                 };
+#if QWEN_HAS_GLIMMER15_DUAL_PIPELINE
+                std::uint64_t df_st[9]{};
+                if (qwen_glim_dflash2_stats) {
+                    qwen_glim_dflash2_stats(df_st);
+                }
+                glimmer15_dual::DualTailStatusPayload remote_tail{};
+                bool have_remote_tail = false;
+                if (glimmer15_dual_cfg.role == glimmer15_dual::PipelineRole::Head) {
+                    have_remote_tail = glimmer15_dual_client.get_cached_tail_status(&remote_tail);
+                    if (have_remote_tail) {
+                        for (std::size_t k = 0u; k < 9u; ++k) df_st[k] = remote_tail.dflash2_stats[k];
+                    }
+                }
+                ex["glim_dflash2"] = {
+                    {"enabled", glimmer15_dual_cfg.dflash2_enabled},
+                    {"loaded", df_st[0] != 0ull},
+                    {"block_tokens", glimmer15_dual_cfg.dflash2_block_tokens},
+                    {"p_min", glimmer15_dual_cfg.dflash2_p_min},
+                    {"direct_ram_bytes", df_st[1]},
+                    {"flexible_ram_bytes", df_st[2]},
+                    {"inject_calls", df_st[3]},
+                    {"inject_tokens", df_st[4]},
+                    {"inject_us", df_st[5]},
+                    {"draft_calls", df_st[6]},
+                    {"drafted_tokens", df_st[7]},
+                    {"draft_us", df_st[8]}
+                };
+                if (glimmer15_dual_cfg.role != glimmer15_dual::PipelineRole::Standalone) {
+                    const std::uint64_t dec_steps = glimmer15_dual_client.decode_steps.load(std::memory_order_relaxed);
+                    const std::uint64_t dec_tot_us = glimmer15_dual_client.total_decode_rpc_us.load(std::memory_order_relaxed);
+                    Json dp = {
+                        {"role", glimmer15_dual::pipeline_role_name(glimmer15_dual_cfg.role)},
+                        {"rpc_port", glimmer15_dual_cfg.rpc_port},
+                        {"peer_port", glimmer15_dual_cfg.peer_port},
+                        {"dflash2_block_tokens", glimmer15_dual_cfg.dflash2_block_tokens},
+                        {"dflash2_p_min", glimmer15_dual_cfg.dflash2_p_min}
+                    };
+                    if (glimmer15_dual_cfg.role == glimmer15_dual::PipelineRole::Head) {
+                        dp["prefill_chunks_sent"]      = glimmer15_dual_client.prefill_chunks_sent.load(std::memory_order_relaxed);
+                        dp["prefill_pipelined_chunks"] = glimmer15_dual_client.prefill_pipelined_chunks.load(std::memory_order_relaxed);
+                        dp["decode_steps"]             = dec_steps;
+                        dp["dflash2_steps"]            = glimmer15_dual_client.dflash2_steps.load(std::memory_order_relaxed);
+                        dp["bytes_tx"]                 = glimmer15_dual_client.bytes_tx.load(std::memory_order_relaxed);
+                        dp["bytes_rx"]                 = glimmer15_dual_client.bytes_rx.load(std::memory_order_relaxed);
+                        dp["last_decode_rpc_us"]       = glimmer15_dual_client.last_decode_rpc_us.load(std::memory_order_relaxed);
+                        dp["avg_decode_rpc_us"]        = (dec_steps > 0u) ? (double(dec_tot_us) / double(dec_steps)) : 0.0;
+                        dp["tail_status_cached"]       = have_remote_tail;
+                        if (have_remote_tail) {
+                            dp["tail_n_ctx"]                    = remote_tail.n_ctx;
+                            dp["tail_trunk_layers"]             = remote_tail.trunk_layers;
+                            dp["tail_seq_pos_min"]              = remote_tail.seq_pos_min;
+                            dp["tail_seq_pos_max"]              = remote_tail.seq_pos_max;
+                            dp["tail_available_direct_bytes"]   = remote_tail.available_direct_bytes;
+                            dp["tail_available_flexible_bytes"] = remote_tail.available_flexible_bytes;
+                            dp["tail_live_swa_bytes"]           = remote_tail.tail_live_swa_bytes;
+                            dp["tail_slot_bytes"]               = remote_tail.tail_slot_bytes;
+                        }
+                    } else {
+                        dp["tail_prefill_chunks"] = tail_rpc_prefill_chunks.load(std::memory_order_relaxed);
+                        dp["tail_decode_steps"]   = tail_rpc_decode_steps.load(std::memory_order_relaxed);
+                        dp["bytes_rx"]            = tail_rpc_bytes_rx.load(std::memory_order_relaxed);
+                        dp["bytes_tx"]            = tail_rpc_bytes_tx.load(std::memory_order_relaxed);
+                    }
+                    ex["dual_pipeline"] = std::move(dp);
+                }
+#endif
             }
 #endif
             return ex;
@@ -756,9 +947,15 @@
                     qwen_glim_eagle1l_reset_kv();
                 }
             }
+#if QWEN_HAS_GLIMMER15_DUAL_PIPELINE
+            if (glimmer15_dual_cfg.role == glimmer15_dual::PipelineRole::Head &&
+                glimmer15_dual_client.consume_reconnected_flag()) {
+                prefix_cache.invalidate_live_kv();
+            }
+#endif
 #endif
             prefix_cache.prefill_cached(
-                *engine, n_ctx_live, job->req.rendered_prefix, max_out, job->req.rendered_system_prefix, force_cold_prefill);
+                *engine, n_ctx_live, job->req.rendered_prefix, max_out, job->req.rendered_system_prefix, force_cold_prefill, job->req.ps5_spec_mode);
             job->metrics.prefill_ms = double(qwen_app::profile_elapsed_ns(t_pre)) / 1e6;
             qwen_app_route_phase(true);
             publish_runtime_status();
@@ -835,7 +1032,13 @@
                         job->req.prior_rut_detected,
                         job->req.latest_user_content,
                         job->req.atem_direct_user_prefill,
-                        job->req.lazy_tool_gbnf_grammar);
+                        job->req.lazy_tool_gbnf_grammar
+#if defined(GLIMMER15_NATIVE_TITLE) && QWEN_HAS_GLIMMER15_DUAL_PIPELINE
+                        , (glimmer15_dual_cfg.role == glimmer15_dual::PipelineRole::Head)
+                              ? &glimmer15_dual_client
+                              : nullptr
+#endif
+                        );
                     if (!ran_target_greedy) {
                         for (std::uint32_t step = 0; step < max_out; ++step) {
                             if (job->cancelled.load() || job->disconnected.load()) {
@@ -868,7 +1071,17 @@
             if (job->req.ps5_reset_session) {
                 prefix_cache.invalidate_live_kv();
                 llama_memory_clear(llama_get_memory(context), true);
+#if QWEN_HAS_GLIMMER15_DUAL_PIPELINE
+                if (glimmer15_dual_cfg.role == glimmer15_dual::PipelineRole::Head) {
+                    (void)glimmer15_dual_client.kv_clear(true);
+                }
+#endif
             }
+#if QWEN_HAS_GLIMMER15_DUAL_PIPELINE
+            if (glimmer15_dual_cfg.role == glimmer15_dual::PipelineRole::Head) {
+                (void)glimmer15_dual_client.ping_tail_status();
+            }
+#endif
 #else
             if (!stopped_cancel && !generated_ids.empty()) {
                 (void)prefix_cache.capture_turn_end(*engine, generated_ids, n_ctx_live);
@@ -947,6 +1160,770 @@
             }
         };
 
+#if defined(GLIMMER15_NATIVE_TITLE) && QWEN_HAS_GLIMMER15_DUAL_PIPELINE && !defined(_WIN32)
+        if (glimmer15_dual_cfg.role == glimmer15_dual::PipelineRole::Tail) {
+            glimmer15_dual::ignore_sigpipe_once();
+            ggml_set_abort_callback([](const char * msg) {
+                char buf[640];
+                std::snprintf(buf, sizeof(buf), "ggml_abort_cb %s", msg ? msg : "null");
+                qwen_native_stage(buf);
+                glimmer15_dual::close_active_tail_rpc_cfd_on_fault();
+            });
+            std::set_terminate([]() {
+                const char * what_str = "unknown";
+                char buf[640];
+                if (auto ep = std::current_exception()) {
+                    try {
+                        std::rethrow_exception(ep);
+                    } catch (const std::exception & e) {
+                        what_str = e.what();
+                    } catch (...) {
+                        what_str = "non_std_exception";
+                    }
+                } else {
+                    what_str = "no_active_exception";
+                }
+                std::snprintf(buf, sizeof(buf), "tail_std_terminate %s", what_str);
+                qwen_native_stage(buf);
+                glimmer15_dual::close_active_tail_rpc_cfd_on_fault();
+                qwen_native_halt("backend_abort");
+            });
+
+            // Background HTTP telemetry server on :8088 (/health, /v1/models, /api/status)
+            httplib::Server tail_http;
+            tail_http.Get("/health", [&](const httplib::Request &, httplib::Response & res) {
+                Json body = {
+                    {"status", qwen_native_faulted() ? "faulted" : "ok"},
+                    {"pipeline_role", "tail"},
+                    {"model", api_model_id},
+                    {"n_ctx", n_ctx_live},
+                    {"resident_trunk_layers", glimmer15_n_layers_live},
+                    {"dflash2_loaded", (qwen_glim_dflash2_is_ready ? qwen_glim_dflash2_is_ready() : false)},
+                    {"rpc_port", glimmer15_dual_cfg.rpc_port},
+                    {"pid", qwen_api::current_process_id()}
+                };
+                res.set_content(qwen_api::safe_json_dump(body) + "\n", "application/json");
+            });
+            tail_http.Get("/v1/models", [&](const httplib::Request &, httplib::Response & res) {
+                Json body = {
+                    {"object", "list"},
+                    {"data", Json::array({
+                        {{"id", api_model_id}, {"object", "model"}, {"owned_by", "ps5-dual-tail"}}
+                    })}
+                };
+                res.set_content(qwen_api::safe_json_dump(body) + "\n", "application/json");
+            });
+            tail_http.Get("/api/status", [&](const httplib::Request &, httplib::Response & res) {
+                Json body = {
+                    {"status", qwen_native_faulted() ? "faulted" : "ok"},
+                    {"pipeline_role", "tail"},
+                    {"model", api_model_id},
+                    {"n_ctx", n_ctx_live},
+                    {"rpc_port", glimmer15_dual_cfg.rpc_port},
+                    {"extra", status_extra()}
+                };
+                res.set_content(qwen_api::safe_json_dump(body) + "\n", "application/json");
+            });
+            std::thread tail_http_thread([&]() {
+                (void)tail_http.listen(api_bind.c_str(), api_port);
+            });
+            tail_http_thread.detach();
+
+            // Main-thread persistent TCP_NODELAY binary RPC server on :8089 (preserves DeviceBufferBudget owner thread!)
+            const int listen_fd = ::socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+            if (listen_fd < 0) {
+                throw std::runtime_error("Dual-PS5 Tail failed to create RPC listen socket");
+            }
+            int one = 1;
+            (void)::setsockopt(listen_fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
+            struct sockaddr_in bind_addr{};
+            bind_addr.sin_family = AF_INET;
+            bind_addr.sin_port   = htons(static_cast<std::uint16_t>(glimmer15_dual_cfg.rpc_port));
+            if (::inet_pton(AF_INET, api_bind.c_str(), &bind_addr.sin_addr) <= 0) {
+                bind_addr.sin_addr.s_addr = htonl(INADDR_ANY);
+            }
+            if (::bind(listen_fd, reinterpret_cast<struct sockaddr *>(&bind_addr), sizeof(bind_addr)) != 0 ||
+                ::listen(listen_fd, 8) != 0) {
+                ::close(listen_fd);
+                throw std::runtime_error("Dual-PS5 Tail failed to bind/listen on pipeline_rpc_port");
+            }
+
+            on_api_ready(Json{
+                {"status", "ready"},
+                {"pipeline_role", "tail"},
+                {"model", api_model_id},
+                {"http_port", api_port},
+                {"rpc_port", glimmer15_dual_cfg.rpc_port},
+                {"n_ctx", n_ctx_live},
+                {"resident_trunk_layers", glimmer15_n_layers_live},
+                {"dflash2_loaded", (qwen_glim_dflash2_is_ready ? qwen_glim_dflash2_is_ready() : false)},
+                {"pid", qwen_api::current_process_id()}
+            });
+            qwen_native_stage("dual_tail_rpc_ready");
+
+            const llama_vocab * tail_vocab = llama_model_get_vocab(model);
+            const std::uint32_t tail_n_vocab = static_cast<std::uint32_t>(
+                std::max(1028, tail_vocab ? llama_vocab_n_tokens(tail_vocab) : 202048));
+            llama_memory_t tail_mem = llama_get_memory(context);
+            llama_batch_ext * tail_batch = llama_batch_ext_init(context);
+            if (!tail_batch) {
+                ::close(listen_fd);
+                throw std::runtime_error("Dual-PS5 Tail llama_batch_ext_init failed");
+            }
+
+            // Pre-allocate reusable Tail RPC workspaces once (0 heap allocations per chunk / decode step)
+            static constexpr std::uint32_t kTailTapDeqSubCols = 32u;
+            std::vector<float>        x27_buf(std::size_t(glimmer15_dual::kDualMaxPrefill) * glimmer15_dual::kDualEmbdDim);
+            std::vector<std::uint8_t> tap_q8_buf(std::size_t(glimmer15_dual::kDualMaxPrefill) * glimmer15_dual::kDualTapQ8Bytes);
+            std::vector<float>        tap_f32_buf(std::size_t(kTailTapDeqSubCols) * glimmer15_dual::kDualTapFloats);
+            std::vector<float>        tx_logits_buf(std::size_t(glimmer15_dual::kDualMaxVerifyCols) * tail_n_vocab);
+
+            qwen_api_opt::DirectBuffer tail_live_swa_buf;
+            tail_live_swa_buf.set_large_sizing(64u << 20, 2u << 20);
+            std::size_t tail_live_swa_bytes = 0u;
+            std::size_t tail_live_swa_len   = 0u;
+            llama_pos   tail_live_swa_pmin  = -1;
+
+            struct TailKeyedPrefixSlot {
+                bool                       valid = false;
+                std::uint64_t              token_hash = 0u;
+                std::uint32_t              token_count = 0u;
+                std::uint64_t              last_used = 0u;
+                llama_pos                  min_pos = -1;
+                llama_pos                  max_pos = -1;
+                std::size_t                state_size = 0u;
+                qwen_api_opt::DirectBuffer state_buf;
+            };
+            std::array<TailKeyedPrefixSlot, 2> tail_slots{};
+            tail_slots[0].state_buf.set_large_sizing(256u << 20, 2u << 20);
+            tail_slots[1].state_buf.set_large_sizing(128u << 20, 2u << 20);
+            std::uint64_t tail_slot_lru = 0u;
+
+            struct TailDriverEpoch {
+                bool active = false;
+                void begin() {
+                    if (!active) {
+                        qwen_native_driver_begin();
+                        active = true;
+                    }
+                }
+                void complete() {
+                    if (active) {
+                        qwen_native_driver_complete();
+                        active = false;
+                    }
+                }
+                void retain() noexcept {
+                    if (active) {
+                        qwen_native_driver_retain();
+                        active = false;
+                    }
+                }
+            } drv_epoch;
+
+            publish_runtime_status();
+
+            for (;;) {
+                struct sockaddr_in peer_addr{};
+                socklen_t peer_len = sizeof(peer_addr);
+                const int cfd = ::accept(listen_fd, reinterpret_cast<struct sockaddr *>(&peer_addr), &peer_len);
+                if (cfd < 0) {
+                    if (errno == EINTR) continue;
+                    ::usleep(50000);
+                    continue;
+                }
+                glimmer15_dual::configure_pipeline_socket(cfd);
+                glimmer15_dual::active_tail_rpc_cfd().store(cfd, std::memory_order_release);
+
+                for (;;) {
+                    glimmer15_dual::DualRpcReqHeader req{};
+                    if (!glimmer15_dual::recv_all_exact(cfd, &req, sizeof(req)) ||
+                        req.magic != glimmer15_dual::kDualReqMagic) {
+                        break;
+                    }
+                    tail_rpc_bytes_rx.fetch_add(sizeof(req) + req.payload_bytes, std::memory_order_relaxed);
+
+                    try {
+                        if (req.cmd == glimmer15_dual::kDualCmdPingStatus) {
+                            if (req.payload_bytes != 0u) break;
+                            glimmer15_dual::DualTailStatusPayload st{};
+                            st.n_ctx                    = n_ctx_live;
+                            st.trunk_layers             = static_cast<std::uint32_t>(glimmer15_n_layers_live);
+                            st.seq_pos_min              = llama_memory_seq_pos_min(tail_mem, 0);
+                            st.seq_pos_max              = llama_memory_seq_pos_max(tail_mem, 0);
+                            st.available_direct_bytes   = qwen_api_opt::query_available_direct_bytes();
+                            st.available_flexible_bytes = qwen_api_opt::query_available_flexible_bytes();
+                            st.tail_prefill_chunks      = tail_rpc_prefill_chunks.load(std::memory_order_relaxed);
+                            st.tail_decode_steps        = tail_rpc_decode_steps.load(std::memory_order_relaxed);
+                            st.tail_live_swa_bytes      = tail_live_swa_bytes;
+                            st.tail_slot_bytes          =
+                                (tail_slots[0].valid ? tail_slots[0].state_size : 0u) +
+                                (tail_slots[1].valid ? tail_slots[1].state_size : 0u);
+                            if (qwen_glim_dflash2_stats) {
+                                qwen_glim_dflash2_stats(st.dflash2_stats);
+                            }
+
+                            glimmer15_dual::DualRpcRespHeader resp{};
+                            resp.magic         = glimmer15_dual::kDualRespMagic;
+                            resp.cmd           = req.cmd;
+                            resp.status        = glimmer15_dual::kDualStatusOk;
+                            resp.seq_no        = req.seq_no;
+                            resp.payload_bytes = sizeof(st);
+                            struct iovec iov[2] = { { &resp, sizeof(resp) }, { &st, sizeof(st) } };
+                            if (!glimmer15_dual::send_iov_exact(cfd, iov, 2)) break;
+                            tail_rpc_bytes_tx.fetch_add(sizeof(resp) + sizeof(st), std::memory_order_relaxed);
+                            continue;
+                        }
+
+                        if (req.cmd == glimmer15_dual::kDualCmdKvOp) {
+                            const std::int32_t subop = req.arg0;
+                            std::uint16_t status = glimmer15_dual::kDualStatusOk;
+
+                            if (subop == glimmer15_dual::kDualKvSlotSave ||
+                                subop == glimmer15_dual::kDualKvSlotRestore) {
+                                if (req.payload_bytes != sizeof(glimmer15_dual::DualKvSlotKeyPayload)) break;
+                                glimmer15_dual::DualKvSlotKeyPayload key{};
+                                if (!glimmer15_dual::recv_all_exact(cfd, &key, sizeof(key))) break;
+                                drv_epoch.begin();
+
+                                if (subop == glimmer15_dual::kDualKvSlotSave) {
+                                    const llama_pos pmin = llama_memory_seq_pos_min(tail_mem, 0);
+                                    const llama_pos pmax = llama_memory_seq_pos_max(tail_mem, 0);
+                                    const std::size_t sz = llama_state_seq_get_size_ext(context, 0, LLAMA_STATE_SEQ_FLAGS_NONE);
+                                    int dst_s = -1;
+                                    for (int si = 0; si < 2; ++si) {
+                                        if (tail_slots[si].valid &&
+                                            tail_slots[si].token_hash == key.token_hash &&
+                                            tail_slots[si].token_count == key.token_count) {
+                                            dst_s = si;
+                                            break;
+                                        }
+                                    }
+                                    if (dst_s < 0) {
+                                        dst_s = (!tail_slots[0].valid) ? 0
+                                              : ((!tail_slots[1].valid) ? 1
+                                              : ((tail_slots[0].last_used <= tail_slots[1].last_used) ? 0 : 1));
+                                    }
+                                    auto & sl = tail_slots[std::size_t(dst_s)];
+                                    if (key.token_count == 0u || pmin < 0 ||
+                                        pmax != static_cast<llama_pos>(key.token_count) - 1 ||
+                                        sz == 0u || !sl.state_buf.ensure(sz, 768u << 20)) {
+                                        status = glimmer15_dual::kDualStatusMiss;
+                                    } else {
+                                        const std::size_t got = llama_state_seq_get_data_ext(
+                                            context, sl.state_buf.data(), sz, 0, LLAMA_STATE_SEQ_FLAGS_NONE);
+                                        llama_synchronize(context);
+                                        if (got != sz) {
+                                            sl.valid = false;
+                                            status = glimmer15_dual::kDualStatusMiss;
+                                        } else {
+                                            sl.valid       = true;
+                                            sl.token_hash  = key.token_hash;
+                                            sl.token_count = key.token_count;
+                                            sl.min_pos     = pmin;
+                                            sl.max_pos     = pmax;
+                                            sl.state_size  = sz;
+                                            sl.last_used   = ++tail_slot_lru;
+                                        }
+                                    }
+                                } else {
+                                    int hit_s = -1;
+                                    for (int si = 0; si < 2; ++si) {
+                                        if (tail_slots[si].valid &&
+                                            tail_slots[si].token_hash == key.token_hash &&
+                                            tail_slots[si].token_count == key.token_count &&
+                                            tail_slots[si].state_size > 0u &&
+                                            tail_slots[si].state_buf.data() != nullptr) {
+                                            hit_s = si;
+                                            break;
+                                        }
+                                    }
+                                    if (hit_s < 0) {
+                                        status = glimmer15_dual::kDualStatusMiss;
+                                    } else {
+                                        auto & sl = tail_slots[std::size_t(hit_s)];
+                                        tail_live_swa_bytes = 0u;
+                                        tail_live_swa_len   = 0u;
+                                        tail_live_swa_pmin  = -1;
+                                        llama_memory_clear(tail_mem, true);
+                                        if (qwen_glim_dflash2_reset_kv) qwen_glim_dflash2_reset_kv();
+                                        std::size_t got = 0u;
+                                        {
+                                            qwen_api_opt::BatchedDeviceCopyGuard bcg;
+                                            got = llama_state_seq_set_data_ext(
+                                                context, sl.state_buf.data(), sl.state_size, 0, LLAMA_STATE_SEQ_FLAGS_NONE);
+                                        }
+                                        llama_synchronize(context);
+                                        if (got != sl.state_size ||
+                                            llama_memory_seq_pos_max(tail_mem, 0) != sl.max_pos) {
+                                            sl.valid = false;
+                                            llama_memory_clear(tail_mem, true);
+                                            status = glimmer15_dual::kDualStatusMiss;
+                                        } else {
+                                            sl.last_used = ++tail_slot_lru;
+                                        }
+                                    }
+                                }
+                            } else {
+                                if (req.payload_bytes != 0u) break;
+                                if (subop == glimmer15_dual::kDualKvClear) {
+                                    drv_epoch.begin();
+                                    llama_memory_clear(tail_mem, true);
+                                    tail_live_swa_bytes = 0u;
+                                    tail_live_swa_len   = 0u;
+                                    tail_live_swa_pmin  = -1;
+                                    if (req.arg1 != 0 && qwen_glim_dflash2_reset_kv) {
+                                        qwen_glim_dflash2_reset_kv();
+                                    }
+                                } else if (subop == glimmer15_dual::kDualKvTrim) {
+                                    drv_epoch.begin();
+                                    const llama_pos new_len = static_cast<llama_pos>(req.arg1);
+                                    const llama_pos req_swa_min = static_cast<llama_pos>(req.arg2);
+                                    const llama_pos pmax = llama_memory_seq_pos_max(tail_mem, 0);
+                                    const llama_pos pmin = llama_memory_seq_pos_min(tail_mem, 0);
+                                    if (new_len <= 0 || pmin < 0 || pmax < new_len - 1 || pmin > req_swa_min) {
+                                        status = glimmer15_dual::kDualStatusMiss;
+                                    } else {
+                                        if (new_len <= pmax) {
+                                            (void)llama_memory_seq_rm(tail_mem, 0, new_len, -1);
+                                        }
+                                        if (qwen_glim_dflash2_trim_kv) {
+                                            qwen_glim_dflash2_trim_kv(static_cast<std::int32_t>(new_len));
+                                        }
+                                        if (tail_live_swa_len > static_cast<std::size_t>(new_len)) {
+                                            tail_live_swa_bytes = 0u;
+                                            tail_live_swa_len   = 0u;
+                                        }
+                                        if (llama_memory_seq_pos_max(tail_mem, 0) != new_len - 1 ||
+                                            llama_memory_seq_pos_min(tail_mem, 0) > req_swa_min) {
+                                            status = glimmer15_dual::kDualStatusMiss;
+                                        }
+                                    }
+                                } else if (subop == glimmer15_dual::kDualKvRestoreLiveSwaAndTrim) {
+                                    drv_epoch.begin();
+                                    const llama_pos new_len = static_cast<llama_pos>(req.arg1);
+                                    const llama_pos req_swa_min = static_cast<llama_pos>(req.arg2);
+                                    if (new_len <= 0 ||
+                                        tail_live_swa_bytes == 0u ||
+                                        tail_live_swa_buf.data() == nullptr ||
+                                        static_cast<std::size_t>(new_len) > tail_live_swa_len ||
+                                        tail_live_swa_pmin < 0 ||
+                                        tail_live_swa_pmin > req_swa_min ||
+                                        qwen_context_swa_seq_restore_and_trim == nullptr) {
+                                        status = glimmer15_dual::kDualStatusMiss;
+                                    } else {
+                                        bool swa_ok = false;
+                                        {
+                                            qwen_api_opt::BatchedDeviceCopyGuard bcg;
+                                            swa_ok = qwen_context_swa_seq_restore_and_trim(
+                                                context, tail_live_swa_buf.data(), tail_live_swa_bytes, 0, new_len);
+                                        }
+                                        if (qwen_glim_dflash2_trim_kv) {
+                                            qwen_glim_dflash2_trim_kv(static_cast<std::int32_t>(new_len));
+                                        }
+                                        if (tail_live_swa_len > static_cast<std::size_t>(new_len)) {
+                                            tail_live_swa_bytes = 0u;
+                                            tail_live_swa_len   = 0u;
+                                        }
+                                        if (!swa_ok ||
+                                            llama_memory_seq_pos_max(tail_mem, 0) != new_len - 1 ||
+                                            llama_memory_seq_pos_min(tail_mem, 0) > req_swa_min) {
+                                            status = glimmer15_dual::kDualStatusMiss;
+                                        }
+                                    }
+                                } else if (subop == glimmer15_dual::kDualKvFinishRequest) {
+                                    const llama_pos final_len = static_cast<llama_pos>(req.arg1);
+                                    const bool keep_live = (req.arg2 != 0u);
+                                    if (!keep_live || final_len <= 0) {
+                                        drv_epoch.begin();
+                                        llama_memory_clear(tail_mem, true);
+                                        tail_live_swa_bytes = 0u;
+                                        tail_live_swa_len   = 0u;
+                                        tail_live_swa_pmin  = -1;
+                                        if (qwen_glim_dflash2_reset_kv) qwen_glim_dflash2_reset_kv();
+                                    } else if (drv_epoch.active) {
+                                        const llama_pos pmax = llama_memory_seq_pos_max(tail_mem, 0);
+                                        if (pmax >= final_len) {
+                                            (void)llama_memory_seq_rm(tail_mem, 0, final_len, -1);
+                                        }
+                                        if (qwen_glim_dflash2_trim_kv) {
+                                            qwen_glim_dflash2_trim_kv(static_cast<std::int32_t>(final_len));
+                                        }
+                                        if (llama_memory_seq_pos_max(tail_mem, 0) != final_len - 1) {
+                                            status = glimmer15_dual::kDualStatusMiss;
+                                        }
+                                    }
+                                    if (drv_epoch.active) {
+                                        qwen_app_complete_predictive_expert();
+                                        drv_epoch.complete();
+                                    }
+                                    ++req_ordinal;
+                                    publish_runtime_status();
+                                } else {
+                                    status = glimmer15_dual::kDualStatusErr;
+                                }
+                            }
+
+                            glimmer15_dual::DualRpcRespHeader resp{};
+                            resp.magic  = glimmer15_dual::kDualRespMagic;
+                            resp.cmd    = req.cmd;
+                            resp.status = status;
+                            resp.seq_no = req.seq_no;
+                            if (!glimmer15_dual::send_all_exact(cfd, &resp, sizeof(resp))) break;
+                            tail_rpc_bytes_tx.fetch_add(sizeof(resp), std::memory_order_relaxed);
+                            continue;
+                        }
+
+                        if (req.cmd == glimmer15_dual::kDualCmdPrefillChunk) {
+                            const std::int32_t  pos_base       = req.arg0;
+                            const std::uint32_t count          = static_cast<std::uint32_t>(req.arg1);
+                            const std::uint32_t tap_col_offset = req.arg2 & 0xFFFu;
+                            const std::uint32_t tap_count      = (req.arg2 >> 12u) & 0xFFFu;
+                            const std::uint32_t req_block_toks = (req.arg2 >> 24u) & 0xFFu;
+                            float req_p_min = glimmer15_dual_cfg.dflash2_p_min;
+                            if (req.arg3 != 0u) {
+                                std::memcpy(&req_p_min, &req.arg3, sizeof(float));
+                            }
+                            if (pos_base < 0 || count == 0u || count > glimmer15_dual::kDualMaxPrefill ||
+                                tap_col_offset + tap_count > count) {
+                                break;
+                            }
+                            const std::size_t x27_bytes = std::size_t(count) * glimmer15_dual::kDualEmbdDim * sizeof(float);
+                            const std::size_t tap_bytes = std::size_t(tap_count) * glimmer15_dual::kDualTapQ8Bytes;
+                            if (req.payload_bytes != x27_bytes + tap_bytes) break;
+                            if (!glimmer15_dual::recv_all_exact(cfd, x27_buf.data(), x27_bytes)) break;
+                            if (tap_bytes > 0u && !glimmer15_dual::recv_all_exact(cfd, tap_q8_buf.data(), tap_bytes)) break;
+
+                            const bool is_final_chunk   = (req.flags & glimmer15_dual::kDualPrefillFlagFinalChunk) != 0u;
+                            const bool need_full_logits = (req.flags & glimmer15_dual::kDualPrefillFlagFullLogits) != 0u;
+                            const bool save_live_swa    = (req.flags & glimmer15_dual::kDualPrefillFlagSaveLiveSwa) != 0u;
+                            const bool want_dflash      = (req.flags & glimmer15_dual::kDualPrefillFlagWantDflash) != 0u;
+
+                            drv_epoch.begin();
+                            qwen_app_select_Q2_reader(1);
+                            qwen_app_select_Q2_bundle(false);
+                            qwen_app_select_Q2_normal_IO(0);
+                            if (!first_request_pending) {
+                                qwen_app_row_cache_select(true, false);
+                                qwen_app_protection_begin(true, false);
+                            }
+                            first_request_pending = false;
+                            qwen_app_route_phase(false);
+                            if (qwen_context_set_full_logits_mode) {
+                                qwen_context_set_full_logits_mode(context, need_full_logits);
+                            }
+
+                            if (llama_memory_seq_pos_max(tail_mem, 0) >= static_cast<llama_pos>(pos_base)) {
+                                (void)llama_memory_seq_rm(tail_mem, 0, static_cast<llama_pos>(pos_base), -1);
+                                if (qwen_glim_dflash2_trim_kv) qwen_glim_dflash2_trim_kv(pos_base);
+                            }
+
+                            const bool capture_tail_taps =
+                                (tap_count > 0u) && qwen_glim_dflash2_is_ready && qwen_glim_dflash2_is_ready();
+                            if (qwen_glim_tail_tap_arm) {
+                                qwen_glim_tail_tap_arm(capture_tail_taps);
+                            }
+
+                            llama_batch_ext_clear(tail_batch);
+                            for (std::uint32_t i = 0u; i < count; ++i) {
+                                const llama_embd embd_i{
+                                    x27_buf.data() + std::size_t(i) * glimmer15_dual::kDualEmbdDim,
+                                    1u,
+                                    glimmer15_dual::kDualEmbdDim
+                                };
+                                const int32_t idx = llama_batch_ext_add_embd(tail_batch, 0, embd_i);
+                                const llama_pos cpos = static_cast<llama_pos>(pos_base) + static_cast<llama_pos>(i);
+                                const bool want_out = is_final_chunk && (i + 1u == count);
+                                if (idx < 0 ||
+                                    !llama_batch_ext_set_pos(tail_batch, idx, &cpos) ||
+                                    !llama_batch_ext_set_output_logits(tail_batch, idx, want_out)) {
+                                    if (qwen_glim_tail_tap_arm) qwen_glim_tail_tap_arm(false);
+                                    throw std::runtime_error("Dual-PS5 Tail prefill batch setup failed");
+                                }
+                            }
+                            {
+                                qwen_api_opt::PrefillGuard pg(count, is_final_chunk);
+                                if (__real_llama_process(context, LLAMA_PROCESS_TYPE_DECODE, tail_batch) != 0) {
+                                    if (qwen_glim_tail_tap_arm) qwen_glim_tail_tap_arm(false);
+                                    throw std::runtime_error("Dual-PS5 Tail prefill llama_process failed");
+                                }
+                                llama_synchronize(context);
+                            }
+                            if (qwen_glim_tail_tap_arm) {
+                                qwen_glim_tail_tap_arm(false);
+                            }
+
+                            if (capture_tail_taps && qwen_glim_dflash2_inject_kv) {
+                                for (std::uint32_t toff = 0u; toff < tap_count; toff += kTailTapDeqSubCols) {
+                                    const std::uint32_t tm = std::min<std::uint32_t>(kTailTapDeqSubCols, tap_count - toff);
+                                    glimmer15_dual::dequantize_taps_3x6656_q8_0(
+                                        tap_q8_buf.data() + std::size_t(toff) * glimmer15_dual::kDualTapQ8Bytes,
+                                        tm,
+                                        tap_f32_buf.data());
+                                    (void)qwen_glim_dflash2_inject_kv(
+                                        pos_base + static_cast<std::int32_t>(tap_col_offset + toff),
+                                        tm,
+                                        tap_f32_buf.data(),
+                                        tap_col_offset + toff);
+                                }
+                            }
+                            tail_rpc_prefill_chunks.fetch_add(1u, std::memory_order_relaxed);
+
+                            if (!is_final_chunk) {
+                                glimmer15_dual::DualRpcRespHeader resp{};
+                                resp.magic  = glimmer15_dual::kDualRespMagic;
+                                resp.cmd    = req.cmd;
+                                resp.status = glimmer15_dual::kDualStatusOk;
+                                resp.seq_no = req.seq_no;
+                                if (!glimmer15_dual::send_all_exact(cfd, &resp, sizeof(resp))) break;
+                                tail_rpc_bytes_tx.fetch_add(sizeof(resp), std::memory_order_relaxed);
+                                continue;
+                            }
+
+                            const std::size_t prompt_end_len = static_cast<std::size_t>(pos_base) + count;
+                            tail_live_swa_bytes = 0u;
+                            tail_live_swa_len   = 0u;
+                            tail_live_swa_pmin  = -1;
+                            if (save_live_swa && qwen_context_swa_seq_get_size && qwen_context_swa_seq_get_data) {
+                                const std::size_t swa_sz = qwen_context_swa_seq_get_size(context, 0);
+                                if (swa_sz > 0u && swa_sz <= (64u << 20) &&
+                                    tail_live_swa_buf.ensure(swa_sz, 768u << 20) &&
+                                    tail_live_swa_buf.data() != nullptr) {
+                                    const llama_pos spmin = llama_memory_seq_pos_min(tail_mem, 0);
+                                    const llama_pos spmax = llama_memory_seq_pos_max(tail_mem, 0);
+                                    const std::size_t got_swa = qwen_context_swa_seq_get_data(
+                                        context, tail_live_swa_buf.data(), swa_sz, 0);
+                                    if (got_swa == swa_sz && spmin >= 0 &&
+                                        spmax == static_cast<llama_pos>(prompt_end_len) - 1) {
+                                        tail_live_swa_bytes = got_swa;
+                                        tail_live_swa_len   = prompt_end_len;
+                                        tail_live_swa_pmin  = spmin;
+                                    }
+                                }
+                            }
+
+                            const float * raw_lg = llama_get_logits_ith(context, -1);
+                            if (!raw_lg) raw_lg = llama_get_logits_ith(context, 0);
+                            if (!raw_lg) {
+                                throw std::runtime_error("Dual-PS5 Tail final prefill produced null logits");
+                            }
+
+                            const float * out_lg_ptr = raw_lg;
+                            std::size_t out_lg_bytes = std::size_t(tail_n_vocab) * sizeof(float);
+                            std::int32_t greedy_tok0 = -1;
+                            if (!need_full_logits) {
+                                if (!glimmer15_dual::encode_q4am_packet_from_logits(
+                                        raw_lg, tail_n_vocab, tx_logits_buf.data(), &greedy_tok0)) {
+                                    throw std::runtime_error("Dual-PS5 Tail final prefill non-finite logits");
+                                }
+                                out_lg_ptr   = tx_logits_buf.data();
+                                out_lg_bytes = glimmer15_dual::kDualQ4amBytes;
+                            }
+
+                            glimmer15_dual::DualDraftBlockTail dtail{};
+                            dtail.anchor_tok = -1;
+                            dtail.n_draft    = 0u;
+                            if (!need_full_logits && want_dflash && glimmer15_dual_cfg.dflash2_enabled &&
+                                qwen_glim_dflash2_is_ready && qwen_glim_dflash2_is_ready() &&
+                                qwen_glim_dflash2_draft_block && greedy_tok0 >= 0 &&
+                                (!tail_vocab || !llama_vocab_is_eog(tail_vocab, greedy_tok0))) {
+                                const std::uint32_t eff_bt = (req_block_toks >= 2u && req_block_toks <= 16u)
+                                    ? req_block_toks
+                                    : glimmer15_dual_cfg.dflash2_block_tokens;
+                                dtail.anchor_tok = greedy_tok0;
+                                dtail.n_draft = qwen_glim_dflash2_draft_block(
+                                    greedy_tok0,
+                                    static_cast<std::int32_t>(prompt_end_len),
+                                    eff_bt,
+                                    req_p_min,
+                                    dtail.draft_ids);
+                            }
+
+                            glimmer15_dual::DualRpcRespHeader resp{};
+                            resp.magic         = glimmer15_dual::kDualRespMagic;
+                            resp.cmd           = req.cmd;
+                            resp.status        = glimmer15_dual::kDualStatusOk;
+                            resp.seq_no        = req.seq_no;
+                            resp.payload_bytes = static_cast<std::uint32_t>(out_lg_bytes + sizeof(dtail));
+
+                            struct iovec iov[3] = {
+                                { &resp, sizeof(resp) },
+                                { const_cast<float *>(out_lg_ptr), out_lg_bytes },
+                                { &dtail, sizeof(dtail) }
+                            };
+                            if (!glimmer15_dual::send_iov_exact(cfd, iov, 3)) break;
+                            tail_rpc_bytes_tx.fetch_add(sizeof(resp) + out_lg_bytes + sizeof(dtail), std::memory_order_relaxed);
+                            continue;
+                        }
+
+                        if (req.cmd == glimmer15_dual::kDualCmdDecodeVerify) {
+                            const std::int32_t  cur_pos = req.arg0;
+                            const std::uint32_t n_cols  = static_cast<std::uint32_t>(req.arg1);
+                            if (cur_pos < 0 || n_cols == 0u || n_cols > glimmer15_dual::kDualMaxVerifyCols) {
+                                break;
+                            }
+                            const bool need_full_logits = (req.flags & glimmer15_dual::kDualDecodeFlagFullLogits) != 0u;
+                            const bool want_dflash      = (req.flags & glimmer15_dual::kDualDecodeFlagWantDflash) != 0u;
+
+                            const std::size_t x27_bytes = std::size_t(n_cols) * glimmer15_dual::kDualEmbdDim * sizeof(float);
+                            const std::size_t tap_bytes = want_dflash ? (std::size_t(n_cols) * glimmer15_dual::kDualTapQ8Bytes) : 0u;
+                            if (req.payload_bytes != sizeof(glimmer15_dual::DualDecodeMetaPayload) + x27_bytes + tap_bytes) {
+                                break;
+                            }
+                            glimmer15_dual::DualDecodeMetaPayload meta{};
+                            if (!glimmer15_dual::recv_all_exact(cfd, &meta, sizeof(meta))) break;
+                            if (!glimmer15_dual::recv_all_exact(cfd, x27_buf.data(), x27_bytes)) break;
+                            if (tap_bytes > 0u && !glimmer15_dual::recv_all_exact(cfd, tap_q8_buf.data(), tap_bytes)) break;
+
+                            drv_epoch.begin();
+                            if (llama_memory_seq_pos_max(tail_mem, 0) >= static_cast<llama_pos>(cur_pos)) {
+                                (void)llama_memory_seq_rm(tail_mem, 0, static_cast<llama_pos>(cur_pos), -1);
+                                if (qwen_glim_dflash2_trim_kv) qwen_glim_dflash2_trim_kv(cur_pos);
+                            }
+                            if (cur_pos >= 2304 && qwen_context_iswa_prune_swa_before != nullptr) {
+                                (void)qwen_context_iswa_prune_swa_before(context, 0, cur_pos - 2304);
+                            }
+
+                            qwen_app_route_phase(true);
+                            if (qwen_context_set_full_logits_mode) {
+                                qwen_context_set_full_logits_mode(context, need_full_logits);
+                            }
+                            if (qwen_reset_vk_serialized_flops_cap) {
+                                qwen_reset_vk_serialized_flops_cap();
+                            }
+
+                            const bool run_df =
+                                want_dflash && !need_full_logits && glimmer15_dual_cfg.dflash2_enabled &&
+                                qwen_glim_dflash2_is_ready && qwen_glim_dflash2_is_ready();
+                            if (qwen_glim_tail_tap_arm) {
+                                qwen_glim_tail_tap_arm(run_df);
+                            }
+
+                            llama_batch_ext_clear(tail_batch);
+                            for (std::uint32_t j = 0u; j < n_cols; ++j) {
+                                const llama_embd embd_j{
+                                    x27_buf.data() + std::size_t(j) * glimmer15_dual::kDualEmbdDim,
+                                    1u,
+                                    glimmer15_dual::kDualEmbdDim
+                                };
+                                const int32_t bidx = llama_batch_ext_add_embd(tail_batch, 0, embd_j);
+                                const llama_pos bpos = static_cast<llama_pos>(cur_pos) + static_cast<llama_pos>(j);
+                                if (bidx < 0 ||
+                                    !llama_batch_ext_set_pos(tail_batch, bidx, &bpos) ||
+                                    !llama_batch_ext_set_output_logits(tail_batch, bidx, true)) {
+                                    if (qwen_glim_tail_tap_arm) qwen_glim_tail_tap_arm(false);
+                                    throw std::runtime_error("Dual-PS5 Tail decode batch setup failed");
+                                }
+                            }
+                            {
+                                qwen_api_opt::DecodeAsyncGuard dag;
+                                if (__real_llama_process(context, LLAMA_PROCESS_TYPE_DECODE, tail_batch) != 0) {
+                                    if (qwen_glim_tail_tap_arm) qwen_glim_tail_tap_arm(false);
+                                    throw std::runtime_error("Dual-PS5 Tail decode llama_process failed");
+                                }
+                                llama_synchronize(context);
+                                qwen_app_protection_commit();
+                            }
+                            if (qwen_glim_tail_tap_arm) {
+                                qwen_glim_tail_tap_arm(false);
+                            }
+
+                            const std::uint32_t row_floats = need_full_logits ? tail_n_vocab : glimmer15_dual::kDualQ4amFloats;
+                            std::int32_t tgt_ids[glimmer15_dual::kDualMaxVerifyCols]{};
+                            for (std::uint32_t k = 0u; k < n_cols; ++k) {
+                                const float * lg_k = llama_get_logits_ith(context, static_cast<int32_t>(k));
+                                if (!lg_k) throw std::runtime_error("Dual-PS5 Tail missing decode output row");
+                                float * dst_k = tx_logits_buf.data() + std::size_t(k) * row_floats;
+                                if (need_full_logits) {
+                                    std::memcpy(dst_k, lg_k, std::size_t(tail_n_vocab) * sizeof(float));
+                                } else {
+                                    if (!glimmer15_dual::encode_q4am_packet_from_logits(
+                                            lg_k, tail_n_vocab, dst_k, &tgt_ids[k])) {
+                                        throw std::runtime_error("Dual-PS5 Tail non-finite decode logits");
+                                    }
+                                }
+                            }
+
+                            std::int32_t tail_n_acc = 0;
+                            glimmer15_dual::DualDraftBlockTail dtail{};
+                            dtail.anchor_tok = -1;
+                            dtail.n_draft    = 0u;
+
+                            if (run_df) {
+                                while (static_cast<std::uint32_t>(tail_n_acc) + 1u < n_cols &&
+                                       tgt_ids[tail_n_acc] == meta.draft_ids[tail_n_acc] &&
+                                       (!tail_vocab || !llama_vocab_is_eog(tail_vocab, tgt_ids[tail_n_acc]))) {
+                                    ++tail_n_acc;
+                                }
+                                const std::uint32_t n_commit = static_cast<std::uint32_t>(1 + tail_n_acc);
+                                const std::int32_t committed_end = cur_pos + static_cast<std::int32_t>(n_commit);
+                                if (n_commit < n_cols) {
+                                    (void)llama_memory_seq_rm(tail_mem, 0, static_cast<llama_pos>(committed_end), -1);
+                                }
+                                if (qwen_glim_dflash2_inject_kv) {
+                                    glimmer15_dual::dequantize_taps_3x6656_q8_0(
+                                        tap_q8_buf.data(), n_commit, tap_f32_buf.data());
+                                    (void)qwen_glim_dflash2_inject_kv(cur_pos, n_commit, tap_f32_buf.data(), 0u);
+                                }
+                                const std::int32_t bonus_tok = tgt_ids[tail_n_acc];
+                                if (qwen_glim_dflash2_draft_block && bonus_tok >= 0 &&
+                                    (!tail_vocab || !llama_vocab_is_eog(tail_vocab, bonus_tok))) {
+                                    const std::uint32_t eff_bt =
+                                        (meta.block_tokens >= 2u && meta.block_tokens <= 16u)
+                                            ? meta.block_tokens
+                                            : glimmer15_dual_cfg.dflash2_block_tokens;
+                                    const float eff_pm = (meta.p_min >= 0.0f && meta.p_min <= 0.95f)
+                                        ? meta.p_min
+                                        : glimmer15_dual_cfg.dflash2_p_min;
+                                    dtail.anchor_tok = bonus_tok;
+                                    dtail.n_draft = qwen_glim_dflash2_draft_block(
+                                        bonus_tok, committed_end, eff_bt, eff_pm, dtail.draft_ids);
+                                }
+                            }
+
+                            tail_rpc_decode_steps.fetch_add(1u, std::memory_order_relaxed);
+                            const std::size_t out_lg_bytes = std::size_t(n_cols) * row_floats * sizeof(float);
+
+                            glimmer15_dual::DualRpcRespHeader resp{};
+                            resp.magic         = glimmer15_dual::kDualRespMagic;
+                            resp.cmd           = req.cmd;
+                            resp.status        = glimmer15_dual::kDualStatusOk;
+                            resp.seq_no        = req.seq_no;
+                            resp.payload_bytes = static_cast<std::uint32_t>(out_lg_bytes + sizeof(dtail));
+                            resp.res0          = tail_n_acc;
+
+                            struct iovec iov[3] = {
+                                { &resp, sizeof(resp) },
+                                { tx_logits_buf.data(), out_lg_bytes },
+                                { &dtail, sizeof(dtail) }
+                            };
+                            if (!glimmer15_dual::send_iov_exact(cfd, iov, 3)) break;
+                            tail_rpc_bytes_tx.fetch_add(sizeof(resp) + out_lg_bytes + sizeof(dtail), std::memory_order_relaxed);
+                            continue;
+                        }
+
+                        break;
+                    } catch (...) {
+                        drv_epoch.retain();
+                        glimmer15_dual::close_active_tail_rpc_cfd_on_fault();
+                        throw;
+                    }
+                }
+                if (drv_epoch.active) {
+                    try {
+                        qwen_app_complete_predictive_expert();
+                        drv_epoch.complete();
+                    } catch (...) {
+                        drv_epoch.retain();
+                    }
+                }
+                publish_runtime_status();
+                glimmer15_dual::close_active_tail_rpc_cfd_on_fault();
+            }
+            return 0;
+        }
+#endif
+
         qwen_api::serve_openai_api(
             api_bind, api_port, api_model_id, chat_template_str, n_ctx_live,
             execute_api_job, on_api_ready, qwen_native_stage, status_extra,
@@ -981,3 +1958,91 @@
         for (;;) (void)usleep(1000000);
     }
 }
+
+#if defined(__ELF__) && defined(GLIMMER15_NATIVE_TITLE) && QWEN_HAS_GLIMMER15_DUAL_PIPELINE
+#include <cstdarg>
+extern "C" [[noreturn]] void qwen_native_halt(const char * operation);
+
+extern "C" [[noreturn]] void __wrap_ps5___assert(
+    const char * func, const char * file, int line, const char * expr)
+{
+    char buf[640];
+    std::snprintf(buf, sizeof(buf), "ps5_assert_abort %s:%d (%s): %s",
+                  file ? file : "?", line, func ? func : "?", expr ? expr : "?");
+    qwen_native_stage(buf);
+    glimmer15_dual::close_active_tail_rpc_cfd_on_fault();
+    qwen_native_halt("backend_abort");
+}
+
+extern "C" void * __wrap__vk_device_set_lost(
+    void * dev, const char * file, int line, const char * msg, ...)
+{
+    char msg_buf[384];
+    msg_buf[0] = '\0';
+    if (msg) {
+        va_list ap;
+        va_start(ap, msg);
+        std::vsnprintf(msg_buf, sizeof(msg_buf), msg, ap);
+        va_end(ap);
+    }
+    char buf[640];
+    std::snprintf(buf, sizeof(buf), "vk_device_lost_abort %s:%d: %s",
+                  file ? file : "?", line, msg_buf);
+    qwen_native_stage(buf);
+    glimmer15_dual::close_active_tail_rpc_cfd_on_fault();
+    (void)dev;
+    qwen_native_halt("backend_abort");
+}
+
+extern "C" void * __wrap__vk_queue_set_lost(
+    void * queue, const char * file, int line, const char * msg, ...)
+{
+    char msg_buf[384];
+    msg_buf[0] = '\0';
+    if (msg) {
+        va_list ap;
+        va_start(ap, msg);
+        std::vsnprintf(msg_buf, sizeof(msg_buf), msg, ap);
+        va_end(ap);
+    }
+    char buf[640];
+    std::snprintf(buf, sizeof(buf), "vk_queue_lost_abort %s:%d: %s",
+                  file ? file : "?", line, msg_buf);
+    qwen_native_stage(buf);
+    glimmer15_dual::close_active_tail_rpc_cfd_on_fault();
+    (void)queue;
+    qwen_native_halt("backend_abort");
+}
+
+extern "C" [[noreturn]] void __wrap_abort_message(const char * fmt, ...) {
+    char msg_buf[480];
+    msg_buf[0] = '\0';
+    if (fmt) {
+        va_list ap;
+        va_start(ap, fmt);
+        std::vsnprintf(msg_buf, sizeof(msg_buf), fmt, ap);
+        va_end(ap);
+    }
+    char buf[640];
+    std::snprintf(buf, sizeof(buf), "cxx_abort_message %s", msg_buf);
+    qwen_native_stage(buf);
+    glimmer15_dual::close_active_tail_rpc_cfd_on_fault();
+    qwen_native_halt("backend_abort");
+}
+
+extern "C" [[noreturn]] void __wrap__ZNSt3__122__libcpp_verbose_abortEPKcz(const char * fmt, ...) {
+    char msg_buf[480];
+    msg_buf[0] = '\0';
+    if (fmt) {
+        va_list ap;
+        va_start(ap, fmt);
+        std::vsnprintf(msg_buf, sizeof(msg_buf), fmt, ap);
+        va_end(ap);
+    }
+    char buf[640];
+    std::snprintf(buf, sizeof(buf), "libcpp_verbose_abort %s", msg_buf);
+    qwen_native_stage(buf);
+    glimmer15_dual::close_active_tail_rpc_cfd_on_fault();
+    qwen_native_halt("backend_abort");
+}
+#endif

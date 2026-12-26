@@ -52,10 +52,29 @@ struct MemoryBudget {
 #endif
     std::uint64_t device_requirement(const ModelFootprint & model) const {
         auto bytes=model.device_weights;
-        // Retain the former conservative Direct requirement in full. The title
-        // CPU heap is already counted here; do not charge it to Flexible again.
+        // Retain the former conservative Direct requirement in full for standalone 52L.
+        // For Dual-PS5 split sub-models (<52L), scale fixed Direct margins proportionally.
+#if defined(GLIMMER15_NATIVE_TITLE)
+        if (model.trunk_layers > 0 && model.trunk_layers <= 12) {
+            return checked_memory_sum(bytes, std::uint64_t(320ull << 20));
+        }
+        const std::uint64_t eff_platform_margin = (model.trunk_layers > 0 && model.trunk_layers < 52) ? std::uint64_t(128ull << 20) : platform_margin;
+        const std::uint64_t eff_direct_reserve  = (model.trunk_layers > 0 && model.trunk_layers < 52) ? std::uint64_t(128ull << 20) : direct_reserve;
+        for(auto value:{expert_cache,context,workspace,staging,cpu_working,eff_platform_margin,eff_direct_reserve}) bytes=checked_memory_sum(bytes,value);
+#else
         for(auto value:{expert_cache,context,workspace,staging,cpu_working,platform_margin,direct_reserve}) bytes=checked_memory_sum(bytes,value);
+#endif
         return bytes;
+    }
+    std::uint64_t post_load_requirement(unsigned trunk_layers = 52) const {
+#if defined(GLIMMER15_NATIVE_TITLE)
+        if (trunk_layers > 0 && trunk_layers <= 12) {
+            return std::uint64_t(160ull << 20);
+        }
+#else
+        (void)trunk_layers;
+#endif
+        return checked_memory_sum(context, checked_memory_sum(workspace, checked_memory_sum(staging, direct_reserve)));
     }
     void admit(const ModelFootprint & model,const MemoryObservation & observed) const {
 #if defined(GLIMMER15_NATIVE_TITLE)

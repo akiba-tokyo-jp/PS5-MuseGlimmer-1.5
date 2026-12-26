@@ -215,9 +215,9 @@ void main() {
     const uint b_col_base  = (tid >> 4u) << 2u;
     const bool active_cols = (wg_col_base + b_col_base) < p.n_cols;
 
-    f16vec2 sums[8];
+    vec2 sums[8];
     [[unroll]] for (uint k = 0u; k < 8u; ++k) {
-        sums[k] = f16vec2(0.0hf);
+        sums[k] = vec2(0.0f);
     }
 
     for (uint k32 = 0u; k32 < n_k32; ++k32) {
@@ -259,15 +259,15 @@ void main() {
                 const f16vec2 ca2 = buf_a[(a_row0 + 2u) * 17u + i];
                 const f16vec2 ca3 = buf_a[(a_row0 + 3u) * 17u + i];
 
-                const f16vec2 ax0 = f16vec2(ca0.x, ca1.x);
-                const f16vec2 ay0 = f16vec2(ca0.y, ca1.y);
-                const f16vec2 ax1 = f16vec2(ca2.x, ca3.x);
-                const f16vec2 ay1 = f16vec2(ca2.y, ca3.y);
+                const vec2 ax0 = vec2(float(ca0.x), float(ca1.x));
+                const vec2 ay0 = vec2(float(ca0.y), float(ca1.y));
+                const vec2 ax1 = vec2(float(ca2.x), float(ca3.x));
+                const vec2 ay1 = vec2(float(ca2.y), float(ca3.y));
 
                 [[unroll]] for (uint cc = 0u; cc < 4u; ++cc) {
                     const f16vec2 cb = buf_b[(b_col_base + cc) * 17u + i];
-                    const f16vec2 bx = f16vec2(cb.x);
-                    const f16vec2 by = f16vec2(cb.y);
+                    const vec2 bx = vec2(float(cb.x));
+                    const vec2 by = vec2(float(cb.y));
                     const uint base  = cc << 1u;
                     sums[base + 0u]  = fma(ax0, bx, fma(ay0, by, sums[base + 0u]));
                     sums[base + 1u]  = fma(ax1, bx, fma(ay1, by, sums[base + 1u]));
@@ -283,8 +283,8 @@ void main() {
         if (gcol < p.n_cols) {
             const uint base    = cc << 1u;
             const uint col_off = p.d_off + gcol * p.d_stride;
-            const vec2 s0 = clamp(vec2(sums[base + 0u]), vec2(-65504.0f), vec2(65504.0f));
-            const vec2 s1 = clamp(vec2(sums[base + 1u]), vec2(-65504.0f), vec2(65504.0f));
+            const vec2 s0 = sums[base + 0u];
+            const vec2 s1 = sums[base + 1u];
             if (out_r0 + 0u < p.nrows) data_d[col_off + out_r0 + 0u] = s0.x;
             if (out_r0 + 1u < p.nrows) data_d[col_off + out_r0 + 1u] = s0.y;
             if (out_r0 + 2u < p.nrows) data_d[col_off + out_r0 + 2u] = s1.x;

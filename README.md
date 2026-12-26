@@ -6,7 +6,7 @@
 
 ## English
 
-Experimental **Muse-Glimmer-1.5-30B** (`meta-models/Muse-Glimmer-1.5-30B` `@ 4bc2b4050e6e7ea0d989131dbe55d7eb5b1a72aa`, Apache-2.0) native inference runtime and standalone headless **OpenAI-compatible HTTP/SSE & ATEM/GBNF Tool-Calling Agent server** targeting a dedicated **PlayStation 5** title (`PPSA99195`, default port `8088`, model ID `muse-glimmer-1.5-30b`, standalone **Profile B `profile_b_resident`**, default **`65,536` (`64K`)** context window, configurable `256 .. 65,536`).
+Experimental **Muse-Glimmer-1.5-30B** (`meta-models/Muse-Glimmer-1.5-30B` `@ 4bc2b4050e6e7ea0d989131dbe55d7eb5b1a72aa`, Apache-2.0) native inference runtime and standalone headless **OpenAI-compatible HTTP/SSE & ATEM/GBNF Tool-Calling Agent server** targeting a dedicated **PlayStation 5** title (`PPSA99195`, default port `8088`, model ID `muse-glimmer-1.5-30b`, standalone **Profile B `profile_b_resident`** with default **`65,536` (`64K`)** context window, plus optional **Dual-PS5 `131,072` (`128K`) Pipeline + Official 5-Layer `DFlash-2` Block-Diffusion** mode across `profile_dual_head_iq4xs` + `profile_dual_tail_iq4xs`).
 
 Built directly on the qualified PS5 runtime and static Vulkan/RADV driver assets developed in:
 
@@ -63,7 +63,15 @@ Unlike sparse MoE titles that stream cold routed experts from NVMe during token 
 | **Structured JSON / Code Editing (Hybrid Suffix `Tree-5` + `GlimmerEagle1L`)** | **`47.79 – 58.80 tok/s`** | **`47.79 tok/s` on Bench 5 JSON patch** (`97.33%` suffix acceptance: `255 / 262`) & **`58.80 tok/s` (`84.26 ms/pass`)** peak `_c5`; `64K` `Tree-5` active past `2,554` tok |
 | **ATEM + GBNF Grammar-Constrained Agent Tool Loop (Turn 1 Call / Turn 2 Synthesis)** | **`30.02` / `23.80 tok/s`** | **`> 30 tok/s` Turn 1 GBNF tool call**, **`925.4 ms` Turn 2 `97`-tok prefill** (`684 / 781` live KV + `<|eot|>` BPE reused) |
 
-### Offline Host Verification (8 Suites, Zero PS5 Traffic)
+### Optional Dual-PS5 `128K` (`131,072`) Pipeline + Official 5-Layer `DFlash-2` Block-Diffusion Mode (`profile_dual_head_iq4xs` + `profile_dual_tail_iq4xs`)
+
+While **Standalone Profile B (`52L`, `64K`, tag `v1.0-single-ps5`)** remains the default single-console configuration with zero behavioral changes, the unified runtime also supports an optional **2-console wired Gigabit Ethernet pipeline** (`:8088` OpenAI HTTP/SSE on Head + `:8089` persistent `TCP_NODELAY` binary RPC `"MGD2"`/`"RGD2"` in [`glimmer15_dual_pipeline.h`](native/app/glimmer15_dual_pipeline.h)) that doubles the live context window to **`131,072` (`128K`) tokens**, upgrades attention/edge/LM-head precision to **`IQ4_XS`**, and runs the full **Official 5-Layer `DFlash-2` Block-Diffusion Assistant** (`meta-models/Muse-Glimmer-1.5-30B-assistant`, `"MGDFL251"`, `1.8036 GiB` resident in [`glimmer15_dflash2_vulkan.inc`](native/app/glimmer15_dflash2_vulkan.inc)):
+
+* **Head Console (`profile_dual_head_iq4xs`, Layers `L0..3`, `4 % 4 == 0` exact 3:1 ISWA boundary)**: `100%` `ALL-IQ4_XS` resident trunk (`1,028,759,552 B` = `981.10 MiB` + `128K` ISWA `Q8_0/Q4_0` KV), AVX2 `VMOVNTDQA` (`qwen_wc_stream_copy_span`) L1/L2-cached UMA boundary (`pnpf_3`) & multi-depth tap (`pnpf_1`) staging, double-buffered async pipelined `256`-token prefill streaming, `Q8_0` (`21,216 B/tok`, `> 45 dB` SNR) tap codec, and `4,112 B` `Q4AM` Top-2 logit verification packets.
+* **Tail Console (`profile_dual_tail_iq4xs`, Layers `L4..51` + Official 5-Layer `DFlash-2`)**: Upgraded `48`-layer resident trunk (`8,810,663,936 B` = `8.2056 GiB`, upgrading Global/SWA Attention, Edge FFN, and `output.weight` to `IQ4_XS`) + `128K` ISWA `Q8_0/Q4_0` KV + single-submit Direct-Vulkan **5-Layer `DFlash-2` Block-Diffusion Drafter** ([`ps5_glim_dflash2_ops.comp`](native/app/ps5_glim_dflash2_ops.comp) & [`ps5_glim_dflash2_attn.comp`](native/app/ps5_glim_dflash2_attn.comp): dynamic depthwise `conv_k=2` projections, `32Q/8KV` GQA-4 bidirectional block + SWA-`2048` context ring attention, `[1, 13, 25, 37, 49]` 5-depth target tap fusion, shared `IQ4_XS` `output.weight`, 2-stage GPU Top-16 reduction, and 50/50 Direct-UMA + Flexible-RAM `197.34 MiB` BF16 pairwise candidate-selector lattice walk preserving `145.31 MiB >= 64 MiB` Direct and `289.00 MiB >= 264 MiB` Flexible reserves simultaneously).
+* **Hardware-Tuned `dflash2_block_tokens = 4` (`_c4` Narrow 4-Wave64 Fusion)**: Sweeping `B in {3, 4, 5, 8, 10, 12}` on live Dual-PS5 hardware showed that `B = 4` (`1` anchor + `3` block-diffusion drafts, staying inside the high-occupancy `_c4` fused `qkvg`/`fgu`/`wog`/`mmv` Wave64 kernels at `14.66–15.49 ms/draft`) outperforms `N >= 6` 2D GEMM verification by `~2.6–3.0x` and lifts `128K` Dual-PS5 greedy decode by **`+50.2%`** over non-speculative `M = 1` (`12.49 -> 18.76 tok/s`, peak **`23.13 tok/s`** at `4.0 tok/step`; **`19.55 tok/s` server / `19.68 tok/s` client SSE** on `256`-tok C++20 lock-free ring buffer coding, **`17.55–18.72 tok/s`** on Japanese technical chat, **`17.39–18.18 tok/s`** on English technical chat, `64.19%` cumulative `DFlash-2` acceptance), while synchronized Dual-PS5 Live-KV Continuation reuses **`2,752 / 2,876` tokens (`95.69%`) in `2.60 ms`** on 20-tool **OpenCode** `128K` multi-turn sessions (**`8.2x` faster Turn 2 TTFT: `18.88 s -> 2.30 s`**).
+
+### Offline Host Verification (9 Suites, Zero PS5 Traffic)
 
 ```bash
 python3 -B -m unittest -v \
@@ -74,14 +82,15 @@ python3 -B -m unittest -v \
   tests/test_glimmer15_phase2_shaders.py \
   tests/test_glimmer15_phase3_atem_and_cache.py \
   tests/test_glimmer15_phase4_self_and_server.py \
-  tests/test_glimmer15_phase5_fusion_and_speculative.py
+  tests/test_glimmer15_phase5_fusion_and_speculative.py \
+  tests/test_dual_ps5_pipeline.py
 ```
 
 ### Repository Map & License
 
-* [`native/glimmer15/`](native/glimmer15/), [`native/app/`](native/app/) & [`native/driver/`](native/driver/) — `Muse-Glimmer-1.5-30B` dependency lock ([`dependencies.lock.json`](native/glimmer15/dependencies.lock.json)), compile-time 731-tensor / 5-bank layout audit ([`glimmer15_resident_layout.h`](native/glimmer15/glimmer15_resident_layout.h)), ATEM & GBNF protocol engine ([`glimmer15_atem_protocol.h`](native/glimmer15/glimmer15_atem_protocol.h)), headless OpenAI HTTP/SSE server (`:8088`), `7,072 B` `Q8_0` `ImmutableRowCache`, 38 Wave64 SPIR-V shaders, `"MGPXSSD1"` `O_DIRECT` SSD prefix cache, and static RADV platform bindings
+* [`native/glimmer15/`](native/glimmer15/), [`native/app/`](native/app/) & [`native/driver/`](native/driver/) — `Muse-Glimmer-1.5-30B` dependency lock ([`dependencies.lock.json`](native/glimmer15/dependencies.lock.json)), compile-time 731-tensor / 5-bank layout audit ([`glimmer15_resident_layout.h`](native/glimmer15/glimmer15_resident_layout.h)), ATEM & GBNF protocol engine ([`glimmer15_atem_protocol.h`](native/glimmer15/glimmer15_atem_protocol.h)), optional Dual-PS5 `:8089` `TCP_NODELAY` binary RPC & `Q8_0`/`Q4AM` tap/logit codecs ([`glimmer15_dual_pipeline.h`](native/app/glimmer15_dual_pipeline.h)) + Direct-Vulkan 5-layer `DFlash-2` block-diffusion runtime ([`glimmer15_dflash2_vulkan.inc`](native/app/glimmer15_dflash2_vulkan.inc)), headless OpenAI HTTP/SSE server (`:8088`), `7,072 B` `Q8_0` `ImmutableRowCache`, custom Wave64 SPIR-V shaders, `"MGPXSSD1"` `O_DIRECT` SSD prefix cache, and static RADV platform bindings
 * [`patches/`](patches/) — `llama.cpp` `inkling2` BPE pre-tokenizer & final-layer `muse-glimmer.cpp` prefill logit-cropping patch ([`0006-muse-glimmer-15-inkling2-and-prefill-crop.patch`](patches/llama/0006-muse-glimmer-15-inkling2-and-prefill-crop.patch)) plus native `O_DIRECT` model I/O & GGML Vulkan patches
-* [`tools/`](tools/) & [`tests/`](tests/) — `glimmer15.py` (checkpoint & Unsloth `imatrix` acquisition/header verifier), `convert_glimmer15.py` (`ggml-quants.c` host shared library + Profile B packer), `build_glimmer15_openai_server.py` (`PPSA99195` signed SELF builder), `stage_glimmer15_runtime.py` (`/app0/glimmer15-runtime` stager), and 8 Python + C++20 + SPIR-V + PS5 ELF/SELF host verification suites (`40` tests)
+* [`tools/`](tools/) & [`tests/`](tests/) — `glimmer15.py` (checkpoint & Unsloth `imatrix` acquisition/header verifier), `convert_glimmer15.py` (`ggml-quants.c` host shared library + Profile B packer), `build_glimmer15_openai_server.py` (`PPSA99195` signed SELF builder), `stage_glimmer15_runtime.py` (`/app0/glimmer15-runtime` stager), and 9 Python + C++20 + SPIR-V + PS5 ELF/SELF host verification suites (`41` tests)
 * [`config/`](config/), [`web/`](web/) & [`docs/`](docs/README.md) — Guarded policy (`development.json`), title configuration (`PPSA99195`, port `8088`), `glimmer15_geometry.json`, browser telemetry UI, and technical documentation
 
 Project-authored code is [MIT licensed](LICENSE); `meta-models/Muse-Glimmer-1.5-30B` model weights are released under Apache-2.0, and `PS5-Vulkan-Inference` retains its upstream GPL-3.0-or-later / Mesa MIT / LGPL-2.1-or-later terms. Unofficial community research project, unaffiliated with Sony or Meta.
@@ -90,7 +99,7 @@ Project-authored code is [MIT licensed](LICENSE); `meta-models/Muse-Glimmer-1.5-
 
 ## 日本語
 
-1台の **PlayStation 5** 上で **Muse-Glimmer-1.5-30B**（`meta-models/Muse-Glimmer-1.5-30B` `@ 4bc2b4050e6e7ea0d989131dbe55d7eb5b1a72aa`、Apache-2.0）をネイティブ実行するための実験的推論ランタイムおよびヘッドレス **OpenAI互換・ATEM/GBNF 自律エージェント Tool-Call 対応 HTTP/SSE APIサーバー**（専用Title `PPSA99195`、デフォルトポート `8088`、モデルID `muse-glimmer-1.5-30b`、**単体Profile B `profile_b_resident`**、デフォルト **`65,536`（`64K`）トークン**、`256 〜 65,536` 可変対応、PC上の **OpenCode** エージェント連携検証済み）です。
+**PlayStation 5** 上で **Muse-Glimmer-1.5-30B**（`meta-models/Muse-Glimmer-1.5-30B` `@ 4bc2b4050e6e7ea0d989131dbe55d7eb5b1a72aa`、Apache-2.0）をネイティブ実行するための実験的推論ランタイムおよびヘッドレス **OpenAI互換・ATEM/GBNF 自律エージェント Tool-Call 対応 HTTP/SSE APIサーバー**（専用Title `PPSA99195`、デフォルトポート `8088`、モデルID `muse-glimmer-1.5-30b`、デフォルトの1台構成 **単体Profile B `profile_b_resident`** **`65,536`（`64K`）トークン** に加え、オプションの2台有線LAN連携 **Dual-PS5 `131,072`（`128K`）パイプライン ＋ 公式5層 `DFlash-2` ブロック拡散投機デコード** に対応、PC上の **OpenCode** エージェント連携検証済み）です。
 
 既存のPS5実機検証済み資産である以下プロジェクトを継承・完全分離して構築されています：
 
@@ -138,5 +147,13 @@ Project-authored code is [MIT licensed](LICENSE); `meta-models/Muse-Glimmer-1.5-
 | **ATEM `to=self` 推論モード（`enable_thinking: true`, `896` tok）** | **`27.37 tok/s`** | **Eagle導入前 `6af1e2b` 比 `+5.7%`（`25.90 → 27.37 tok/s`）・Stage C比 `+21.4%`**、`reasoning_content` 完全分離 |
 | **構造化JSON・コード編集（ハイブリッド Suffix `Tree-5` + `GlimmerEagle1L`）** | **`47.79 〜 58.80 tok/s`** | **Bench 5 JSON編集 `47.79 tok/s`**（Suffix採択率 `97.33%`：`255 / 262`）、`2,554` tok超での `64K` `Tree-5` 稼働確認、5列 `_c5` ピーク **`58.80 tok/s`** |
 | **ATEM + GBNF 厳密文法制約エージェント Tool-Calling（Turn 1 / Turn 2合成）** | **`30.02` ／ `23.80 tok/s`** | **Turn 1 `30.02 tok/s`（30 tok/s超維持）**、Turn 2 `97` tok Prefill **`925.4 ms`**（`684 / 781` tok Live KV再利用） |
+
+### オプション Dual-PS5 `128K`（`131,072`）パイプライン ＋ 公式5層 `DFlash-2` ブロック拡散モード（`profile_dual_head_iq4xs` + `profile_dual_tail_iq4xs`）
+
+従来の1台完結 **単体Profile B（`52L`・`64K`・タグ `v1.0-single-ps5`）** の動作・速度・メモリ予算をデフォルトのまま一切変えずに、同一コードベース上で2台の PS5 を有線 Gigabit Ethernet（Head `:8088` OpenAI HTTP/SSE ＋ `:8089` 永続 `TCP_NODELAY` バイナリRPC `"MGD2"`/`"RGD2"`、[`glimmer15_dual_pipeline.h`](native/app/glimmer15_dual_pipeline.h)）で直結する **Dual-PS5 `128K` モード** を選択できます：
+
+* **Head 機（`profile_dual_head_iq4xs`：`L0..3`、`4 % 4 == 0` の 3:1 ISWA 境界一致）**：全4層を **`ALL-IQ4_XS`** で常駐（`1,028,759,552 B` = `981.10 MiB` ＋ `128K` ISWA `Q8_0/Q4_0` KV）し、AVX2 `VMOVNTDQA`（`qwen_wc_stream_copy_span`）による L1/L2 キャッシュ済み境界活性（`pnpf_3`）＆マルチ深さTap（`pnpf_1`）ステージング、ダブルバッファ非同期パイプライン `256`-tok Prefill 転送、`Q8_0` Tap 圧縮（`21,216 B/tok`, SNR `> 45 dB`）、`4,112 B` `Q4AM` Top-2 検証パケットを担当。
+* **Tail 機（`profile_dual_tail_iq4xs`：`L4..51` ＋ 公式5層 `DFlash-2` `"MGDFL251"`）**：Global/SWA Attention・Edge FFN・`output.weight` を **`IQ4_XS`** へ高精度化した48層トランク（`8,810,663,936 B` = `8.2056 GiB`）＋ `128K` ISWA `Q8_0/Q4_0` KV に加え、Meta公式の **5層 `DFlash-2` ブロック拡散ドラフトモデル**（`meta-models/Muse-Glimmer-1.5-30B-assistant`, `1.8036 GiB`、[`glimmer15_dflash2_vulkan.inc`](native/app/glimmer15_dflash2_vulkan.inc)・[`ps5_glim_dflash2_ops.comp`](native/app/ps5_glim_dflash2_ops.comp)・[`ps5_glim_dflash2_attn.comp`](native/app/ps5_glim_dflash2_attn.comp)）を単一 Vulkan Submit で常駐実行。`197.34 MiB` の BF16 ペアワイズ候補セレクタコードブックを Direct UMA と Flexible RAM に 50/50 分割配置することで、128K 長文時も Direct 空き `145.31 MiB >= 64 MiB`・Flexible 空き `289.00 MiB >= 264 MiB` の両OS安全マージンを同時に確保します。
+* **実機チューニング済み `dflash2_block_tokens = 4`（狭幅高占有率 `_c4` 4-Wave64 融合）＆ `128K` 実測値**：`B in {3, 4, 5, 8, 10, 12}` の実機スイープにより、`_c4` 融合カーネル内で完結する **`B = 4`**（アンカー1＋拡散ドラフト3、`14.66〜15.49 ms/draft`）が最速となり、非投機 `M = 1`（`12.49 tok/s`）比 **`+50.2%` の `18.76 tok/s`**（ピーク **`23.13 tok/s`** `4.0 tok/step`、`256`-tok SSE 実測で **C++20 コーディング `19.55 tok/s`［クライアント `19.68 tok/s`］**・**日本語技術解説 `17.55〜18.72 tok/s`**・**英語技術解説 `17.39〜18.18 tok/s`**、累積 `DFlash-2` 採択率 `64.19%`）を達成。さらに20ツール **OpenCode** `128K` マルチターン会話では、両機同期 Live-KV 継続により **`2,752 / 2,876` tok（`95.69%`）を `2.60 ms` で再利用し、Turn 2 の TTFT を `18.88 秒 → 2.30 秒`（`8.2倍` 高速化）** に短縮しています（全9系統・41項目のオフライン単体テストパス）。
 
 * **既存タイトルとの完全分離**：PS5ホーム画面上の独立ネイティブアプリ **`PS5 Muse Glimmer 1.5 (30B)`**（Title `PPSA99195`・ポート `8088`・`/data/ai/ps5-muse-glimmer-1.5`・`/app0/glimmer15-runtime`・マジック `"MGPXSSD1"` / `"MGEMQ801"`）として登録・稼働し、`PS5-Qwen4`（`PPSA99194`, `:8087`）および `PS5-Qwen-Flash-Next`（`PPSA99191`, `:8086`）と一切干渉せず共存します。

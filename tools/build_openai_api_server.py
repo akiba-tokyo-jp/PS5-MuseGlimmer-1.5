@@ -51,6 +51,16 @@ GLIMMER15_PROFILES: dict[str, dict[str, int | str]] = {
         "embd_magic": "MGEMQ801",
         "ssd_prefix_magic": "MGPXSSD1",
     },
+    "profile_dual_head_iq4xs": {
+        "arm": "glimmer15_dual_ps5_iq4xs_q8kv_128k_dflash2_wave64",
+        "embd_magic": "MGEMQ801",
+        "ssd_prefix_magic": "MGPXSSD1",
+    },
+    "profile_dual_tail_iq4xs": {
+        "arm": "glimmer15_dual_ps5_iq4xs_q8kv_128k_dflash2_wave64",
+        "embd_magic": "MGEMQ801",
+        "ssd_prefix_magic": "MGPXSSD1",
+    },
 }
 
 IMPORT_STUBS = (
@@ -128,6 +138,18 @@ def transform_candidate_entry(
         'extern "C" __attribute__((weak)) bool qwen_glim_eagle1l_init(ggml_backend_t, const ggml_tensor *, const ggml_tensor *, const char *, std::uint64_t) noexcept;',
         'extern "C" __attribute__((weak)) bool qwen_glim_eagle1l_is_ready() noexcept;',
         'extern "C" __attribute__((weak)) void qwen_glim_eagle1l_stats(std::uint64_t * out6) noexcept;',
+        'extern "C" __attribute__((weak)) bool qwen_glim_head_tap_init(ggml_backend_t, std::uint64_t, std::uint32_t) noexcept;',
+        'extern "C" __attribute__((weak)) void qwen_glim_head_tap_arm(bool, bool) noexcept;',
+        'extern "C" __attribute__((weak)) const float * qwen_glim_head_tap_slot_ptr(std::uint32_t, std::uint32_t) noexcept;',
+        'extern "C" __attribute__((weak)) void qwen_glim_tail_tap_arm(bool) noexcept;',
+        'extern "C" __attribute__((weak)) bool qwen_glim_dflash2_init(ggml_backend_t, const ggml_tensor *, const ggml_tensor *, std::uint32_t, const char *, std::uint64_t) noexcept;',
+        'extern "C" __attribute__((weak)) bool qwen_glim_dflash2_is_ready() noexcept;',
+        'extern "C" __attribute__((weak)) void qwen_glim_dflash2_reset_kv() noexcept;',
+        'extern "C" __attribute__((weak)) void qwen_glim_dflash2_trim_kv(std::int32_t) noexcept;',
+        'extern "C" __attribute__((weak)) bool qwen_glim_dflash2_inject_kv(std::int32_t, std::uint32_t, const float *, std::uint32_t) noexcept;',
+        'extern "C" __attribute__((weak)) std::uint32_t qwen_glim_dflash2_draft_block(std::int32_t, std::int32_t, std::uint32_t, float, std::int32_t *) noexcept;',
+        'extern "C" __attribute__((weak)) void qwen_glim_dflash2_stats(std::uint64_t * out9) noexcept;',
+        'extern "C" __attribute__((weak)) bool glimmer15_decode_needs_full_logits() noexcept;',
         'extern "C" __attribute__((weak)) std::uint64_t qwen_glim_c3_dispatch_count() noexcept;',
         'extern "C" __attribute__((weak)) void qwen_app_small_rows_select(bool);',
         'extern "C" __attribute__((weak)) void qwen_app_small_rows_stats(std::uint64_t *);',
@@ -858,6 +880,13 @@ def transform_glimmer15_candidate_entry(
     )
     out = _require_replace(
         out,
+        "        const auto remaining=qwen_app::checked_memory_sum(memory_budget.context,\n"
+        "            qwen_app::checked_memory_sum(memory_budget.workspace,memory_budget.staging+memory_budget.direct_reserve));",
+        "        const auto remaining=memory_budget.post_load_requirement(static_cast<unsigned>(llama_model_n_layer(model)));",
+        "glimmer15_scale_post_load_headroom_for_dual_head",
+    )
+    out = _require_replace(
+        out,
         "        if (cache_bytes < (128u << 20)) throw std::runtime_error(\"Insufficient observed UMA cache headroom\");\n"
         "        if(padded_cache_candidate) {",
         "        (void)cache_bytes;\n"
@@ -881,7 +910,7 @@ def transform_glimmer15_candidate_entry(
     out = _require_replace(
         out,
         "                    if (v >= 256 && v <= 4096) configured_n_ctx = v;",
-        "                    if (v >= 256 && v <= 65536) configured_n_ctx = v;",
+        "                    if (v >= 256 && v <= 262144) configured_n_ctx = v;",
         "glimmer15_configurable_context_tokens_64k",
     )
     out = _require_replace(
@@ -937,11 +966,12 @@ def transform_glimmer15_candidate_entry(
         "        } else {\n"
         '            (void)unsetenv("LLAMA_ATTN_ROT_DISABLE");\n'
         "        }\n"
-        "        ctx_params.n_batch = std::max<std::uint32_t>(configured_prefill_tokens, 512u);\n"
+        "        ctx_params.n_batch = std::max<std::uint32_t>(configured_prefill_tokens, (llama_model_n_layer(model) < 52) ? configured_prefill_tokens : 512u);\n"
         "        ctx_params.n_ubatch = configured_prefill_tokens;\n"
-        "        ctx_params.n_outputs_max = 5u;\n"
+        "        ctx_params.n_outputs_max = 16u;\n"
         "        ctx_params.type_k = glimmer15_kv_q8_0 ? GGML_TYPE_Q8_0 : GGML_TYPE_F16;\n"
         "        ctx_params.type_v = glimmer15_kv_q8_0 ? (glimmer15_kv_v_q4_0 ? GGML_TYPE_Q4_0 : GGML_TYPE_Q8_0) : GGML_TYPE_F16;\n"
+        "        if (llama_model_n_layer(model) < 52) { ctx_params.swa_full = false; }\n"
         "        ctx_params.kv_unified = true;\n"
         "        ctx_params.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_ENABLED;",
         "glimmer15_iswa_q8_kv_and_pld_outputs",
@@ -1019,7 +1049,7 @@ def transform_glimmer15_candidate_entry(
         "        if(layers<0||gguf_get_kv_type(metadata.get(),layers)!=GGUF_TYPE_UINT32)",
         '            throw std::runtime_error("Muse Glimmer 1.5 layer metadata is required for memory admission");',
         "        const auto all=gguf_get_val_u32(metadata.get(),layers);",
-        '        if(all!=52) throw std::runtime_error("The Muse-Glimmer-1.5-30B 52-layer text trunk is required");',
+        '        if(all!=52 && (all<4 || all>48)) throw std::runtime_error("The Muse-Glimmer-1.5-30B 52L or Dual-PS5 [4..48]L trunk is required");',
         "        footprint.trunk_layers=all;",
         '        for(const auto & requirement : {std::pair<const char *,std::uint32_t>{"muse-glimmer.embedding_length",6656},',
         '             {"muse-glimmer.feed_forward_length",19968},{"muse-glimmer.attention.head_count",32},',
@@ -1442,6 +1472,16 @@ def build_link_command(
                 ld.insert(1, wrap_flag)
     if llama_graph_obj is not None:
         for wrap_flag in ("--wrap=qwen_app_route_begin", "--wrap=qwen_app_routing_event_begin"):
+            if wrap_flag not in ld:
+                ld.insert(1, wrap_flag)
+    if extra_model_objs:
+        for wrap_flag in (
+            "--wrap=ps5___assert",
+            "--wrap=_vk_device_set_lost",
+            "--wrap=_vk_queue_set_lost",
+            "--wrap=abort_message",
+            "--wrap=_ZNSt3__122__libcpp_verbose_abortEPKcz",
+        ):
             if wrap_flag not in ld:
                 ld.insert(1, wrap_flag)
     if ps5_shader_objects is not None:
@@ -2150,6 +2190,11 @@ def build_ps5_gdn_fused_spv_header(
             ("qwen_ps5_glim_ffn_gu_iq2_s_c3_spv",  "ps5_glim_ffn_gu.comp", [vk_inc, app_inc_flag, "-DDATA_A_IQ2_S=1",  "-DMAX_COLS=3"]),
             ("qwen_ps5_glim_ffn_gu_iq2_s_c4_spv",  "ps5_glim_ffn_gu.comp", [vk_inc, app_inc_flag, "-DDATA_A_IQ2_S=1",  "-DMAX_COLS=4"]),
             ("qwen_ps5_glim_ffn_gu_iq2_s_c5_spv",  "ps5_glim_ffn_gu.comp", [vk_inc, app_inc_flag, "-DDATA_A_IQ2_S=1",  "-DMAX_COLS=5"]),
+            ("qwen_ps5_glim_ffn_gu_iq4_xs_c1_spv", "ps5_glim_ffn_gu.comp", [vk_inc, app_inc_flag, "-DDATA_A_IQ4_XS=1", "-DMAX_COLS=1"]),
+            ("qwen_ps5_glim_ffn_gu_iq4_xs_c2_spv", "ps5_glim_ffn_gu.comp", [vk_inc, app_inc_flag, "-DDATA_A_IQ4_XS=1", "-DMAX_COLS=2"]),
+            ("qwen_ps5_glim_ffn_gu_iq4_xs_c3_spv", "ps5_glim_ffn_gu.comp", [vk_inc, app_inc_flag, "-DDATA_A_IQ4_XS=1", "-DMAX_COLS=3"]),
+            ("qwen_ps5_glim_ffn_gu_iq4_xs_c4_spv", "ps5_glim_ffn_gu.comp", [vk_inc, app_inc_flag, "-DDATA_A_IQ4_XS=1", "-DMAX_COLS=4"]),
+            ("qwen_ps5_glim_ffn_gu_iq4_xs_c5_spv", "ps5_glim_ffn_gu.comp", [vk_inc, app_inc_flag, "-DDATA_A_IQ4_XS=1", "-DMAX_COLS=5"]),
             ("qwen_ps5_glim_qkvg_iq3_xxs_c1_spv",  "ps5_glim_qkvg.comp",   [vk_inc, app_inc_flag, "-DDATA_A_IQ3_XXS=1", "-DMAX_COLS=1"]),
             ("qwen_ps5_glim_qkvg_iq3_xxs_c2_spv",  "ps5_glim_qkvg.comp",   [vk_inc, app_inc_flag, "-DDATA_A_IQ3_XXS=1", "-DMAX_COLS=2"]),
             ("qwen_ps5_glim_qkvg_iq3_xxs_c3_spv",  "ps5_glim_qkvg.comp",   [vk_inc, app_inc_flag, "-DDATA_A_IQ3_XXS=1", "-DMAX_COLS=3"]),
@@ -2204,6 +2249,11 @@ def build_ps5_gdn_fused_spv_header(
             ("qwen_ps5_glim_eagle_swa_spv",        "ps5_glim_eagle_swa.comp", []),
             ("qwen_ps5_glim_eagle_lmh_sl_spv",     "ps5_glim_eagle_lmh_sl.comp", [vk_inc, app_inc_flag]),
         ])
+        if (app_inc / "ps5_glim_dflash2_ops.comp").is_file() and (app_inc / "ps5_glim_dflash2_attn.comp").is_file():
+            fused_kernels.extend([
+                ("qwen_ps5_glim_dflash2_ops_spv",  "ps5_glim_dflash2_ops.comp", []),
+                ("qwen_ps5_glim_dflash2_attn_spv", "ps5_glim_dflash2_attn.comp", []),
+            ])
     lines = ["#pragma once", "#include <cstddef>", "#include <cstdint>", ""]
     for sym, fname, extra_args in fused_kernels:
         src_path = app_inc / fname
