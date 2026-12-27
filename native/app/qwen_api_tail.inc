@@ -377,7 +377,9 @@
                 if (glimmer15_kv_vault_client.init(glimmer15_dual_cfg.peer_host, glimmer15_dual_cfg.peer_port)) {
                     prefix_cache.bind_kv_vault(&glimmer15_kv_vault_client);
                 }
-                (void)glimmer15_lookahead_client.init(glimmer15_dual_cfg.peer_host, glimmer15_dual_cfg.peer_port);
+                if (glimmer15_lookahead_client.init(glimmer15_dual_cfg.peer_host, glimmer15_dual_cfg.peer_port)) {
+                    prefix_cache.bind_lookahead(&glimmer15_lookahead_client);
+                }
             }
 #endif
         }
@@ -692,9 +694,11 @@
                                  : ((glimmer15_dual_cfg.role == glimmer15_dual::PipelineRole::Standalone &&
                                      glimmer15_dual_cfg.dflash2_enabled &&
                                      qwen_glim_dflash2_is_ready && qwen_glim_dflash2_is_ready())
-                                        ? (glimmer15_lookahead_client.is_running()
-                                               ? std::string("standalone_52l_dflash2_tree8_pkf16_plus_remote_gpu_lookahead")
-                                               : std::string("standalone_52l_dflash2_tree8_pkf16_full202k_suffix_hybrid"))
+                                        ? (glimmer15_lookahead_client.remote_has_dflash2()
+                                               ? std::string("standalone_52l_dual_bigapp_dflash2_5l_lookahead")
+                                               : (glimmer15_lookahead_client.is_running()
+                                                      ? std::string("standalone_52l_dflash2_tree8_pkf16_plus_remote_gpu_lookahead")
+                                                      : std::string("standalone_52l_dflash2_tree8_pkf16_full202k_suffix_hybrid")))
                                         :
 #endif
                              ((qwen_glim_eagle1l_is_ready && qwen_glim_eagle1l_is_ready())
@@ -830,6 +834,7 @@
                 if (glimmer15_lookahead_client.is_running() || glimmer15_lookahead_client.sent_jobs.load(std::memory_order_relaxed) > 0ull) {
                     ex["remote_gpu_lookahead"] = {
                         {"running", glimmer15_lookahead_client.is_running()},
+                        {"remote_engine", glimmer15_lookahead_client.remote_has_dflash2() ? "dflash2_5l" : "eagle1l"},
                         {"peer_port", glimmer15_dual_cfg.peer_port},
                         {"sent_jobs", glimmer15_lookahead_client.sent_jobs.load(std::memory_order_relaxed)},
                         {"ready_hits", glimmer15_lookahead_client.ready_hits.load(std::memory_order_relaxed)},

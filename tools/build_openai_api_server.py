@@ -911,7 +911,8 @@ def transform_glimmer15_candidate_entry(
         '                    : std::string("/app0/glimmer15-runtime");\n'
         "                bool v_gpu_drafter_ok = false;\n"
         "                bool v_driver_active  = false;\n"
-        "                if (::access((v_rt_dir + \"/glimmer15-eagle1l.bin\").c_str(), R_OK) == 0 &&\n"
+        "                if ((::access((v_rt_dir + \"/glimmer15-dflash2-5l.bin\").c_str(), R_OK) == 0 ||\n"
+        "                     ::access((v_rt_dir + \"/glimmer15-eagle1l.bin\").c_str(), R_OK) == 0) &&\n"
         "                    ::access((v_rt_dir + \"/glimmer15-lmhead-iq3xxs.bin\").c_str(), R_OK) == 0 &&\n"
         "                    qwen_glim_vault_drafter_init != nullptr) {\n"
         "                    try {\n"

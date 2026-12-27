@@ -31,6 +31,79 @@ class TestDualPs5Pipeline(unittest.TestCase):
 using namespace glimmer15_dual;
 
 static std::atomic<uint64_t> g_mock_la_calls{0};
+static std::atomic<bool>     g_mock_df5_enabled{false};
+static std::atomic<uint64_t> g_mock_df5_inject_toks{0};
+static std::atomic<uint64_t> g_mock_df5_calls{0};
+
+extern "C" bool qwen_glim_vault_dflash2_is_ready() noexcept {
+    return g_mock_df5_enabled.load(std::memory_order_acquire);
+}
+
+extern "C" bool qwen_glim_vault_dflash2_inject(
+    uint32_t flags,
+    int32_t  pos_base,
+    uint32_t n_tok,
+    const float * taps_5x6656) noexcept
+{
+    (void)flags;
+    if (!qwen_glim_vault_dflash2_is_ready() || pos_base < 0) return false;
+    if (n_tok > 0u) assert(taps_5x6656 != nullptr);
+    g_mock_df5_inject_toks.fetch_add(n_tok, std::memory_order_relaxed);
+    return true;
+}
+
+extern "C" uint32_t qwen_glim_vault_dflash2_lookahead(
+    uint32_t flags,
+    int32_t  commit_pos_base,
+    uint32_t n_commit,
+    const float * commit_taps_5x6656,
+    int32_t  step_base_pos,
+    uint32_t block_len_and_cap,
+    float    p_min,
+    uint32_t n_cands,
+    const int32_t * cands3x3,
+    int32_t * out_entries3x30) noexcept
+{
+    (void)flags; (void)block_len_and_cap; (void)p_min;
+    assert(step_base_pos >= 0);
+    if (n_commit > 0u) {
+        assert(commit_pos_base >= 0 && commit_taps_5x6656 != nullptr);
+        g_mock_df5_inject_toks.fetch_add(n_commit, std::memory_order_relaxed);
+    }
+    g_mock_df5_calls.fetch_add(1u, std::memory_order_relaxed);
+    std::memset(out_entries3x30, 0, 90u * sizeof(int32_t));
+    if ((flags & 2u) != 0u) {
+        // Exact-KV 4-Outcome Lattice mode: 4 entries x 21 int32s (stride 21)
+        const int32_t lq_na = cands3x3[1];
+        for (uint32_t e = 0u; e < 4u; ++e) {
+            int32_t * dst = out_entries3x30 + e * 21u;
+            dst[0] = (e == 2u) ? 1 : 0;
+            dst[1] = (e < 2u) ? lq_na : ((e == 2u) ? 1 : 0);
+            dst[2] = 7000 + int32_t(e);
+            dst[3] = 3; // n_a = 3
+            dst[4] = 20000 + dst[2];
+            dst[5] = 20001 + dst[2];
+            dst[6] = 20002 + dst[2];
+        }
+        return 4u;
+    }
+    uint32_t emitted = 0u;
+    for (uint32_t c = 0u; c < std::min<uint32_t>(n_cands, 2u); ++c) {
+        int32_t * dst = out_entries3x30 + emitted * 30u;
+        dst[0] = cands3x3[c * 3u + 0u];
+        dst[1] = cands3x3[c * 3u + 1u];
+        dst[2] = cands3x3[c * 3u + 2u];
+        dst[3] = 3; // n_a = 3
+        dst[4] = 10000 + dst[2];
+        dst[5] = 10001 + dst[2];
+        dst[6] = 10002 + dst[2];
+        dst[21] = 0;
+        dst[22] = 3;
+        dst[23] = 5555; // chained next_cands[0]
+        ++emitted;
+    }
+    return emitted;
+}
 extern "C" uint32_t qwen_glim_vault_drafter_lookahead(
     uint32_t flags,
     int32_t  commit_pos_base,
@@ -74,6 +147,13 @@ extern "C" uint32_t qwen_glim_vault_drafter_lookahead(
 }
 
 extern "C" void qwen_glim_vault_drafter_stats(uint64_t * out4) noexcept {
+    if (g_mock_df5_enabled.load(std::memory_order_acquire)) {
+        out4[0] = 2ull;
+        out4[1] = g_mock_df5_calls.load(std::memory_order_relaxed);
+        out4[2] = g_mock_df5_calls.load(std::memory_order_relaxed) * 2ull;
+        out4[3] = 28500ull;
+        return;
+    }
     out4[0] = 1ull;
     out4[1] = g_mock_la_calls.load(std::memory_order_relaxed);
     out4[2] = g_mock_la_calls.load(std::memory_order_relaxed) * 2ull;
@@ -440,6 +520,46 @@ int main() {
     }
     ::close(hcfd2);
     assert(hresp2.find("\"vault_gpu_drafter\":{\"ready\":true,\"lookahead_calls\":2") != std::string::npos);
+
+    // 9. Dual-BigApp 5-Layer DFlash-2 Multi-Outcome Lookahead (`kDualCmdLookaheadInject5` + `kDualCmdLookaheadDraft5`)
+    g_mock_df5_enabled.store(true, std::memory_order_release);
+    std::vector<float> taps5(4u * kDualTap5Floats, 0.25f);
+    std::vector<uint8_t> taps5_q8(4u * kDualTap5Q8Bytes);
+    std::vector<float> taps5_rt(4u * kDualTap5Floats);
+    quantize_taps_5x6656_q8_0(taps5.data(), 4u, taps5_q8.data());
+    dequantize_taps_5x6656_q8_0(taps5_q8.data(), 4u, taps5_rt.data());
+    assert(std::fabs(taps5_rt[0] - 0.25f) < 0.01f);
+
+    AsyncLookaheadClient df5_client;
+    assert(df5_client.init("127.0.0.1", big_rpc_port));
+    for (int w = 0; w < 100 && !df5_client.remote_has_dflash2(); ++w) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(2));
+    }
+    assert(df5_client.remote_has_dflash2());
+    df5_client.enqueue_prefill_inject5(0, 4u, taps5.data());
+    const int32_t cands9[9] = { 0, 4, 1234,  0, 1, 2345,  -1, -1, -1 };
+    const uint64_t df_jid = df5_client.kickoff_async_df5(
+        0u, 4, 2u, taps5.data(), 6, 5u | (4u << 8u), 0.60f, 2u, cands9);
+    assert(df_jid == 1ull);
+    int32_t df_t18[18]{};
+    int32_t df_nc9[9]{};
+    assert(df5_client.try_consume_df5(df_jid, 0u, 4u, 1234, df_t18, df_nc9, 200000u));
+    assert(df_t18[0] == 3 && df_t18[1] == 11234 && df_nc9[0] == 0 && df_nc9[1] == 3 && df_nc9[2] == 5555);
+    assert(g_mock_df5_inject_toks.load() == 6ull);
+
+    // 9B. Exact-KV Single-Pass 4-Outcome Lattice mode (`flags = 2u`, 4 x 21-int32 entries + `enqueue_commit_inject5` coalescing)
+    df5_client.enqueue_commit_inject5(6, 3u, taps5.data());
+    const int32_t lq9[9] = { 999, 4, 10, 20, 30, 40, 0, 1, 50 };
+    const uint64_t df_jid2 = df5_client.kickoff_async_df5(
+        2u, 0, 0u, nullptr, 9, 5u | (4u << 8u), 0.60f, 3u, lq9);
+    assert(df_jid2 == 2ull);
+    std::memset(df_t18, 0, sizeof(df_t18));
+    std::memset(df_nc9, 0, sizeof(df_nc9));
+    assert(df5_client.try_consume_df5(df_jid2, 0u, 0u, 7003, df_t18, df_nc9, 200000u)); // 4th entry (e = 3, stride 21)
+    assert(df_t18[0] == 3 && df_t18[1] == 27003 && df_nc9[0] == -1);
+    assert(g_mock_df5_inject_toks.load() == 9ull);
+    df5_client.shutdown();
+    g_mock_df5_enabled.store(false, std::memory_order_release);
 
     big_client.shutdown();
     big_stop.store(true, std::memory_order_release);

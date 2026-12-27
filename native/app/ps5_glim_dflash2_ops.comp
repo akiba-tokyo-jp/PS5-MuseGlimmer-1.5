@@ -110,7 +110,7 @@ void main() {
         const float sc = inversesqrt(reduce256_sum(sq) * (1.0f / 6656.0f) + 1.0e-5f);
         [[dont_unroll]] for (uint j = 0u; j < 26u; ++j) {
             const uint k = tid + (j << 8u);
-            float u = save_u ? uintBitsToFloat(d_u32[d1_base + k]) : (add_res ? (b0[s0_base + k] + b2[s2_base + k]) : b0[s0_base + k]);
+            const float u = save_u ? uintBitsToFloat(d_u32[d1_base + k]) : (add_res ? (b0[s0_base + k] + b2[s2_base + k]) : b0[s0_base + k]);
             const float w = uintBitsToFloat(w_u32[p.w0_u32_off + k]);
             d_u32[d0_base + k] = floatBitsToUint((u * sc) * w);
         }
@@ -119,7 +119,7 @@ void main() {
 
     // -------------------------------------------------------------------------
     // mode 1: Coalesced FP16x2 MatMul [6656 -> nrows] ({(nrows+3)/4, (n_cols+3)/4, 1})
-    //   4 rows x 4 cols per WG in a single vec4 acc (ZERO dynamic array indexing!)
+    //   4 rows x 4 cols per WG in a single vec4 acc (64-bit dwordx2 weight loads, ZERO dynamic array indexing!)
     // -------------------------------------------------------------------------
     if (p.mode == 1u) {
         const uint row  = gl_WorkGroupID.x * 4u + wid;
@@ -132,19 +132,29 @@ void main() {
 
         vec4 acc = vec4(0.0f);
         const uint w_row_base = p.w0_u32_off + row * 3328u;
-        [[dont_unroll]] for (uint m = 0u; m < 52u; ++m) {
-            const uint u_idx = (m << 6u) + lane;
-            const vec2 wv    = unpackHalf2x16(w_u32[w_row_base + u_idx]);
+        [[dont_unroll]] for (uint m = 0u; m < 26u; ++m) {
+            const uint u_idx = (m << 7u) + (lane << 1u);
+            const vec2 wv0   = unpackHalf2x16(w_u32[w_row_base + u_idx]);
+            const vec2 wv1   = unpackHalf2x16(w_u32[w_row_base + u_idx + 1u]);
             const uint x_idx = u_idx << 1u;
-            const vec4 x_lo  = vec4(b0[p.src0_off + c0 * 6656u + x_idx],
-                                    b0[p.src0_off + c1 * 6656u + x_idx],
-                                    b0[p.src0_off + c2 * 6656u + x_idx],
-                                    b0[p.src0_off + c3 * 6656u + x_idx]);
-            const vec4 x_hi  = vec4(b0[p.src0_off + c0 * 6656u + x_idx + 1u],
-                                    b0[p.src0_off + c1 * 6656u + x_idx + 1u],
-                                    b0[p.src0_off + c2 * 6656u + x_idx + 1u],
-                                    b0[p.src0_off + c3 * 6656u + x_idx + 1u]);
-            acc = fma(vec4(wv.x), x_lo, fma(vec4(wv.y), x_hi, acc));
+            const vec4 x0 = vec4(b0[p.src0_off + c0 * 6656u + x_idx],
+                                 b0[p.src0_off + c1 * 6656u + x_idx],
+                                 b0[p.src0_off + c2 * 6656u + x_idx],
+                                 b0[p.src0_off + c3 * 6656u + x_idx]);
+            const vec4 x1 = vec4(b0[p.src0_off + c0 * 6656u + x_idx + 1u],
+                                 b0[p.src0_off + c1 * 6656u + x_idx + 1u],
+                                 b0[p.src0_off + c2 * 6656u + x_idx + 1u],
+                                 b0[p.src0_off + c3 * 6656u + x_idx + 1u]);
+            const vec4 x2 = vec4(b0[p.src0_off + c0 * 6656u + x_idx + 2u],
+                                 b0[p.src0_off + c1 * 6656u + x_idx + 2u],
+                                 b0[p.src0_off + c2 * 6656u + x_idx + 2u],
+                                 b0[p.src0_off + c3 * 6656u + x_idx + 2u]);
+            const vec4 x3 = vec4(b0[p.src0_off + c0 * 6656u + x_idx + 3u],
+                                 b0[p.src0_off + c1 * 6656u + x_idx + 3u],
+                                 b0[p.src0_off + c2 * 6656u + x_idx + 3u],
+                                 b0[p.src0_off + c3 * 6656u + x_idx + 3u]);
+            acc = fma(vec4(wv0.x), x0, fma(vec4(wv0.y), x1, acc));
+            acc = fma(vec4(wv1.x), x2, fma(vec4(wv1.y), x3, acc));
         }
         const vec4 sum4 = subgroupAdd(acc);
         if (lane == 0u) {
@@ -275,18 +285,26 @@ void main() {
         const uint gtid     = wg * 256u + tid;
         const uint s_base   = p.src0_off + col * p.nrows;
         const uint out_base = p.dst0_off + (col * 64u + wg) * 32u;
-        const uint max_j    = min(13u, (p.nrows + 16383u) >> 14u);
-        uint used_mask = 0u;
+        float vals[13];
+        uint  rem_mask = 0u;
+        [[unroll]] for (uint j = 0u; j < 13u; ++j) {
+            const uint vid = gtid + (j << 14u);
+            if (vid < p.nrows) {
+                vals[j] = b0[s_base + vid];
+                rem_mask |= (1u << j);
+            } else {
+                vals[j] = -1.0e30f;
+            }
+        }
         [[dont_unroll]] for (uint pick = 0u; pick < 16u; ++pick) {
             float my_best = -1.0e30f;
             uint  my_id   = 0xFFFFFFFFu;
             uint  my_slot = 0u;
-            [[dont_unroll]] for (uint j = 0u; j < max_j; ++j) {
-                const uint vid = gtid + (j << 14u);
-                if (vid < p.nrows && (used_mask & (1u << j)) == 0u) {
-                    const float v = b0[s_base + vid];
-                    if (v > my_best || (v == my_best && vid < my_id)) {
-                        my_best = v;
+            [[unroll]] for (uint j = 0u; j < 13u; ++j) {
+                if ((rem_mask & (1u << j)) != 0u) {
+                    const uint vid = gtid + (j << 14u);
+                    if (vals[j] > my_best || (vals[j] == my_best && vid < my_id)) {
+                        my_best = vals[j];
                         my_id   = vid;
                         my_slot = j;
                     }
@@ -296,7 +314,7 @@ void main() {
             uint  w_id;
             reduce256_argmax(my_best, my_id, w_val, w_id);
             if (my_id == w_id && w_id != 0xFFFFFFFFu) {
-                used_mask |= (1u << my_slot);
+                rem_mask &= ~(1u << my_slot);
             }
             if (tid == 0u) {
                 uint out_tok = w_id;

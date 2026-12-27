@@ -1,8 +1,11 @@
 // SPDX-License-Identifier: MIT
 // PS5 gfx1013 Wave64 256-thread 0-ULP GPU Top-2 Argmax + Margin + IEEE-754 NaN/Inf reduction kernel.
 // Reduces [n_vocab, n_out] FP32 logits in GL2/GDDR6 (448 GB/s) down to [1028, n_out] 32-bit words
-// (16-byte "Q4AM" header + 256 x 16-byte workgroup Top-2 packets = 4,112 B/token vs 993,280 B/token).
+// (16-byte "Q4AM" header + 256 x 16-byte workgroup Top-2 packets = 4,112 B/token vs 993,280 B/token)
+// using Wave64 subgroup arithmetic (128 B LDS, 1 barrier/WG vs 4 KiB LDS & 9 barriers/WG).
 #version 450
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
 
 layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
 
@@ -17,10 +20,10 @@ layout(push_constant) uniform Parameters {
 layout(binding = 0, std430) readonly  buffer SrcBuf { float src[];   };
 layout(binding = 1, std430) writeonly buffer DstBuf { uint  dst_u[]; };
 
-shared float s_b1[256];
-shared float s_b2[256];
-shared int   s_i1[256];
-shared uint  s_bad[256];
+shared float s_b1[8];
+shared float s_b2[8];
+shared int   s_i1[8];
+shared uint  s_bad[8];
 
 void main() {
     const uint tid = gl_LocalInvocationID.x; // 0..255
@@ -51,21 +54,31 @@ void main() {
         }
     }
 
-    s_b1[tid]  = b1;
-    s_b2[tid]  = b2;
-    s_i1[tid]  = i1;
-    s_bad[tid] = bad;
+    const uint  w_bad = subgroupOr(bad);
+    const float w_b1  = subgroupMax(b1);
+    const int   w_i1  = subgroupMin((b1 == w_b1) ? i1 : 2147483647);
+    const float w_b2  = subgroupMax((b1 == w_b1 && i1 == w_i1) ? b2 : b1);
+
+    const uint wid = gl_SubgroupID;
+    if (gl_SubgroupInvocationID == 0u && wid < 8u) {
+        s_b1[wid]  = w_b1;
+        s_b2[wid]  = w_b2;
+        s_i1[wid]  = w_i1;
+        s_bad[wid] = w_bad;
+    }
     barrier();
 
-    for (uint stride = 128u; stride > 0u; stride >>= 1u) {
-        if (tid < stride) {
-            s_bad[tid] |= s_bad[tid + stride];
-            const float v1 = s_b1[tid + stride];
-            const float v2 = s_b2[tid + stride];
-            const int   j1 = s_i1[tid + stride];
-            float cb1 = s_b1[tid];
-            float cb2 = s_b2[tid];
-            int   ci1 = s_i1[tid];
+    if (tid == 0u) {
+        const uint nw = min(gl_NumSubgroups, 8u);
+        float cb1  = s_b1[0];
+        float cb2  = s_b2[0];
+        int   ci1  = s_i1[0];
+        uint  cbad = s_bad[0];
+        for (uint w = 1u; w < nw; ++w) {
+            cbad |= s_bad[w];
+            const float v1 = s_b1[w];
+            const float v2 = s_b2[w];
+            const int   j1 = s_i1[w];
             if (v1 > cb1 || (v1 == cb1 && j1 < ci1)) {
                 cb2 = max(cb1, v2);
                 cb1 = v1;
@@ -73,14 +86,8 @@ void main() {
             } else {
                 cb2 = max(cb2, v1);
             }
-            s_b1[tid] = cb1;
-            s_b2[tid] = cb2;
-            s_i1[tid] = ci1;
         }
-        barrier();
-    }
 
-    if (tid == 0u) {
         const uint out_row = p.dst_off + tok * p.nb_dst1_u32;
         if (wg == 0u) {
             dst_u[out_row + 0u] = 0x5134414Du;
@@ -89,9 +96,9 @@ void main() {
             dst_u[out_row + 3u] = 0xA55AA55Au;
         }
         const uint pkt = out_row + 4u + wg * 4u;
-        dst_u[pkt + 0u] = floatBitsToUint(s_b1[0]);
-        dst_u[pkt + 1u] = floatBitsToUint(s_b2[0]);
-        dst_u[pkt + 2u] = uint(s_i1[0]);
-        dst_u[pkt + 3u] = s_bad[0];
+        dst_u[pkt + 0u] = floatBitsToUint(cb1);
+        dst_u[pkt + 1u] = floatBitsToUint(cb2);
+        dst_u[pkt + 2u] = uint(ci1);
+        dst_u[pkt + 3u] = cbad;
     }
 }

@@ -115,6 +115,8 @@ struct GlimmerEagle1LVkState {
     uint32_t n_vocab = 202048u;
 
     vk_buffer vault_out_w_buf;
+    std::array<vk_buffer, 6> vault_embd_bufs;
+    bool      vault_bigapp_embd_ram = false;
     int       vault_embd_fd = -1;
     uint64_t  vault_embd_offset = 0ull;
     std::vector<int32_t> vault_embd_cache_ids;
@@ -266,12 +268,54 @@ static bool qwen_glim_vault_read_tok_embd_rows_f32(
     uint32_t n_ids,
     float * dst_f32) noexcept
 {
+    if (!ids || !dst_f32) return false;
+    constexpr size_t kRowQ8Bytes = 208ull * 34ull; // 7,072 B
+    constexpr uint32_t kRowsPerBuf = 34000u;
+    auto dequant_q8_row = [](const uint8_t * raw_q8, float * out_row) noexcept {
+        for (uint32_t b = 0u; b < 208u; ++b) {
+            const uint8_t * blk = raw_q8 + size_t(b) * 34ull;
+            uint16_t d_f16 = 0u;
+            std::memcpy(&d_f16, blk, sizeof(d_f16));
+#if defined(__F16C__) && defined(__AVX2__)
+            const float d = _mm_cvtss_f32(_mm_cvtph_ps(_mm_set1_epi16(static_cast<short>(d_f16))));
+#else
+            const uint32_t sgn = uint32_t(d_f16 & 0x8000u) << 16u;
+            const uint32_t exp = (d_f16 >> 10u) & 0x1Fu;
+            const uint32_t mnt = d_f16 & 0x03FFu;
+            uint32_t u = (exp == 0u) ? sgn : ((exp == 31u) ? (sgn | 0x7F800000u | (mnt << 13u))
+                                                           : (sgn | ((exp + 112u) << 23u) | (mnt << 13u)));
+            float d = 0.0f;
+            std::memcpy(&d, &u, sizeof(d));
+#endif
+            const int8_t * qs = reinterpret_cast<const int8_t *>(blk + 2u);
+            float * out32 = out_row + size_t(b) * 32ull;
+            for (uint32_t k = 0u; k < 32u; ++k) {
+                out32[k] = d * float(qs[k]);
+            }
+        }
+    };
+
+    if (eg.vault_bigapp_embd_ram) {
+        for (uint32_t i = 0u; i < n_ids; ++i) {
+            const int32_t tid = ids[i];
+            if (tid < 0 || uint32_t(tid) >= eg.n_vocab) return false;
+            const uint32_t bidx = uint32_t(tid) / kRowsPerBuf;
+            const uint32_t lrow = uint32_t(tid) % kRowsPerBuf;
+            if (bidx >= eg.vault_embd_bufs.size() || !eg.vault_embd_bufs[bidx] || !eg.vault_embd_bufs[bidx]->ptr) {
+                return false;
+            }
+            const uint8_t * row_q8 =
+                static_cast<const uint8_t *>(eg.vault_embd_bufs[bidx]->ptr) + size_t(lrow) * kRowQ8Bytes;
+            dequant_q8_row(row_q8, dst_f32 + size_t(i) * 6656ull);
+        }
+        return true;
+    }
+
     constexpr uint32_t kVaultEmbdCacheRows = 8192u;
-    if (eg.vault_embd_fd < 0 || !ids || !dst_f32 || eg.vault_embd_cache_ids.size() != kVaultEmbdCacheRows ||
+    if (eg.vault_embd_fd < 0 || eg.vault_embd_cache_ids.size() != kVaultEmbdCacheRows ||
         eg.vault_embd_cache_f32.size() < size_t(kVaultEmbdCacheRows) * 6656ull) {
         return false;
     }
-    constexpr size_t kRowQ8Bytes = 208ull * 34ull; // 7,072 B
     alignas(32) uint8_t raw_q8[kRowQ8Bytes];
     for (uint32_t i = 0u; i < n_ids; ++i) {
         const int32_t tid = ids[i];
@@ -283,27 +327,7 @@ static bool qwen_glim_vault_read_tok_embd_rows_f32(
             if (::pread(eg.vault_embd_fd, raw_q8, kRowQ8Bytes, foff) != ssize_t(kRowQ8Bytes)) {
                 return false;
             }
-            for (uint32_t b = 0u; b < 208u; ++b) {
-                const uint8_t * blk = raw_q8 + size_t(b) * 34ull;
-                uint16_t d_f16 = 0u;
-                std::memcpy(&d_f16, blk, sizeof(d_f16));
-#if defined(__F16C__) && defined(__AVX2__)
-                const float d = _mm_cvtss_f32(_mm_cvtph_ps(_mm_set1_epi16(static_cast<short>(d_f16))));
-#else
-                const uint32_t sgn = uint32_t(d_f16 & 0x8000u) << 16u;
-                const uint32_t exp = (d_f16 >> 10u) & 0x1Fu;
-                const uint32_t mnt = d_f16 & 0x03FFu;
-                uint32_t u = (exp == 0u) ? sgn : ((exp == 31u) ? (sgn | 0x7F800000u | (mnt << 13u))
-                                                               : (sgn | ((exp + 112u) << 23u) | (mnt << 13u)));
-                float d = 0.0f;
-                std::memcpy(&d, &u, sizeof(d));
-#endif
-                const int8_t * qs = reinterpret_cast<const int8_t *>(blk + 2u);
-                float * out32 = c_row + size_t(b) * 32ull;
-                for (uint32_t k = 0u; k < 32u; ++k) {
-                    out32[k] = d * float(qs[k]);
-                }
-            }
+            dequant_q8_row(raw_q8, c_row);
             eg.vault_embd_cache_ids[slot] = tid;
         }
         std::memcpy(dst_f32 + size_t(i) * 6656ull, c_row, 6656ull * sizeof(float));
@@ -412,7 +436,9 @@ static bool qwen_glim_eagle_submit_step(
 {
     auto & eg = g_glim_eagle;
     const bool has_out = eg.vault_full_vocab_mode ? bool(eg.vault_out_w_buf) : (eg.target_output != nullptr);
-    const bool has_emb = eg.vault_full_vocab_mode ? (eg.vault_embd_fd >= 0) : (eg.target_tok_embd != nullptr);
+    const bool has_emb = eg.vault_full_vocab_mode
+        ? (eg.vault_bigapp_embd_ram || eg.vault_embd_fd >= 0)
+        : (eg.target_tok_embd != nullptr);
     if (!eg.loaded || !eg.vk_ctx || !eg.vk_ctx->device || !has_out || !has_emb ||
         M == 0u || M > 5u || n_q == 0u || n_q > 4u || (is_step0 && n_q != 1u) || (!is_step0 && n_q != M)) {
         return false;
@@ -835,7 +861,7 @@ static bool qwen_glim_eagle_submit_step(
 
         const bool use_full_vocab_lmh = eg.vault_full_vocab_mode && !prefer_shortlist_lmh;
         if (compute_logits && use_full_vocab_lmh) {
-            // Full 202,048-vocab SOA4 IQ3_XXS LM Head + 2-Stage Exact Top-16 Reduction on .74 Vault GPU
+            // Full 202,048-vocab SOA4 IQ3_XXS LM Head + 2-Stage Exact Top-16 Reduction on Secondary Vault GPU
             vk_pipeline & p_lmh = pick_mmv_q3(n_q);
             req_ds(p_lmh);
             QwenGlimMatVecPushConstants pc_lmh{
@@ -1233,8 +1259,8 @@ extern "C" __attribute__((visibility("default"))) bool qwen_glim_eagle1l_init(
         vk_buffer wk_buf = ggml_vk_create_buffer_check(
             dev,
             kEagleWorkBufBytes,
-            vk::MemoryPropertyFlagBits::eDeviceLocal | vk::MemoryPropertyFlagBits::eHostVisible | vk::MemoryPropertyFlagBits::eHostCoherent | vk::MemoryPropertyFlagBits::eHostCached,
-            vk::MemoryPropertyFlagBits::eDeviceLocal | vk::MemoryPropertyFlagBits::eHostVisible | vk::MemoryPropertyFlagBits::eHostCoherent);
+            vk::MemoryPropertyFlagBits::eDeviceLocal | vk::MemoryPropertyFlagBits::eHostVisible | vk::MemoryPropertyFlagBits::eHostCoherent,
+            vk::MemoryPropertyFlagBits::eHostVisible | vk::MemoryPropertyFlagBits::eHostCoherent);
 
         if (!w_buf || !w_buf->ptr || !t_buf || !k_buf || !wk_buf || !wk_buf->ptr) {
             if (wk_buf) ggml_vk_destroy_buffer(wk_buf);
@@ -1552,15 +1578,26 @@ extern "C" __attribute__((visibility("default"))) uint64_t qwen_glim_c3_dispatch
 }
 
 // =============================================================================
-// Standalone Vault GPU Full-202,048-Vocab Asynchronous Lookahead Drafter (.74)
-// (~670 MiB vm0 GPU-wired <= 49% of .74's 1,376 MiB safe cap + 4.25 GiB RAM KV Vault)
+// Standalone Vault GPU Full-202,048-Vocab Asynchronous Lookahead Drafter (Secondary Console)
+// (~670 MiB vm0 GPU-wired <= 49% of secondary 1,376 MiB safe cap + 4.25 GiB RAM KV Vault)
 // =============================================================================
+extern "C" bool qwen_glim_vault_dflash2_init(const char * runtime_dir) noexcept;
+extern "C" bool qwen_glim_vault_dflash2_is_ready() noexcept;
+extern "C" void qwen_glim_vault_dflash2_reset(int32_t trim_len) noexcept;
+extern "C" void qwen_glim_vault_dflash2_stats(uint64_t * out5) noexcept;
+
 extern "C" __attribute__((visibility("default"))) bool qwen_glim_vault_drafter_init(
     const char * runtime_dir) noexcept
 {
+    if (!runtime_dir || !*runtime_dir) return false;
+    // On BigApp Vault PS5 (~11.1 GiB Direct-RAM GDDR6), prefer the full 5-Layer Official DFlash-2
+    // 2-Stage In-Distribution Block-Diffusion Engine (`glimmer15-dflash2-5l.bin`, 85%+ acceptance, 202,048-vocab)!
+    const std::string df_bundle = std::string(runtime_dir) + "/glimmer15-dflash2-5l.bin";
+    if (::access(df_bundle.c_str(), R_OK) == 0 && qwen_glim_vault_dflash2_init(runtime_dir)) {
+        return true;
+    }
     std::lock_guard<std::mutex> lk(g_glim_eagle.mtx);
     if (g_glim_eagle.loaded) return g_glim_eagle.vault_full_vocab_mode;
-    if (!runtime_dir || !*runtime_dir) return false;
 
     const std::string rt(runtime_dir);
     const std::string eagle_path  = rt + "/glimmer15-eagle1l.bin";
@@ -1702,9 +1739,8 @@ extern "C" __attribute__((visibility("default"))) bool qwen_glim_vault_drafter_i
             dev,
             kEagleVaultWorkBufBytes,
             vk::MemoryPropertyFlagBits::eDeviceLocal | vk::MemoryPropertyFlagBits::eHostVisible |
-                vk::MemoryPropertyFlagBits::eHostCoherent | vk::MemoryPropertyFlagBits::eHostCached,
-            vk::MemoryPropertyFlagBits::eDeviceLocal | vk::MemoryPropertyFlagBits::eHostVisible |
-                vk::MemoryPropertyFlagBits::eHostCoherent);
+                vk::MemoryPropertyFlagBits::eHostCoherent,
+            vk::MemoryPropertyFlagBits::eHostVisible | vk::MemoryPropertyFlagBits::eHostCoherent);
 
         if (!out_buf || !out_buf->ptr || !w_buf || !w_buf->ptr || !t_buf || !t_buf->ptr ||
             !k_buf || !k_buf->ptr || !wk_buf || !wk_buf->ptr) {
@@ -1814,8 +1850,50 @@ extern "C" __attribute__((visibility("default"))) bool qwen_glim_vault_drafter_i
             ggml_vk_command_pool_cleanup(dev, g_glim_eagle.cmd_pool);
         }
 
-        g_glim_eagle.vault_embd_cache_ids.assign(8192u, -1);
-        g_glim_eagle.vault_embd_cache_f32.assign(8192ull * 6656ull, 0.0f);
+        // On BigApp Vault PS5 (~11.1 GiB Direct RAM), preload all 1.33 GiB (202,048 rows) of Q8_0 token_embd.weight
+        // into 6 <= 230 MiB HostCached Direct-RAM buffers (0 B Flexible RAM stolen from 4.25 GiB KV Vault, 0 SSD preads!)
+        std::array<vk_buffer, 6> emb_bufs{};
+        uint64_t emb_direct_bytes = 0ull;
+        try {
+            constexpr size_t kRowQ8Bytes = 208ull * 34ull;
+            constexpr uint32_t kRowsPerBuf = 34000u;
+            bool emb_ok = true;
+            for (uint32_t eb = 0u; eb < 6u; ++eb) {
+                const uint32_t r0 = eb * kRowsPerBuf;
+                const uint32_t rc = std::min<uint32_t>(kRowsPerBuf, 202048u - r0);
+                const size_t bsz = size_t(rc) * kRowQ8Bytes;
+                emb_bufs[eb] = ggml_vk_create_buffer_check(
+                    dev, bsz,
+                    vk::MemoryPropertyFlagBits::eHostVisible | vk::MemoryPropertyFlagBits::eHostCoherent |
+                        vk::MemoryPropertyFlagBits::eHostCached,
+                    vk::MemoryPropertyFlagBits::eDeviceLocal | vk::MemoryPropertyFlagBits::eHostVisible |
+                        vk::MemoryPropertyFlagBits::eHostCoherent);
+                if (!emb_bufs[eb] || !emb_bufs[eb]->ptr ||
+                    !pread_full(fd_emb, static_cast<uint8_t *>(emb_bufs[eb]->ptr), bsz, emb_off + uint64_t(r0) * kRowQ8Bytes)) {
+                    emb_ok = false;
+                    break;
+                }
+                emb_direct_bytes += bsz;
+            }
+            if (!emb_ok) {
+                for (auto & eb : emb_bufs) if (eb) { ggml_vk_destroy_buffer(eb); eb.reset(); }
+                emb_direct_bytes = 0ull;
+            }
+        } catch (...) {
+            for (auto & eb : emb_bufs) if (eb) { ggml_vk_destroy_buffer(eb); eb.reset(); }
+            emb_direct_bytes = 0ull;
+        }
+
+        if (emb_direct_bytes > 0ull) {
+            for (uint32_t eb = 0u; eb < 6u; ++eb) g_glim_eagle.vault_embd_bufs[eb] = std::move(emb_bufs[eb]);
+            g_glim_eagle.vault_bigapp_embd_ram = true;
+            g_glim_eagle.vault_embd_cache_ids.clear();
+            g_glim_eagle.vault_embd_cache_f32.clear();
+        } else {
+            g_glim_eagle.vault_bigapp_embd_ram = false;
+            g_glim_eagle.vault_embd_cache_ids.assign(8192u, -1);
+            g_glim_eagle.vault_embd_cache_f32.assign(8192ull * 6656ull, 0.0f);
+        }
         g_glim_eagle.vault_embd_fd = fd_emb;
         g_glim_eagle.vault_embd_offset = emb_off;
         g_glim_eagle.vault_out_w_buf = std::move(out_buf);
@@ -1830,7 +1908,7 @@ extern "C" __attribute__((visibility("default"))) bool qwen_glim_vault_drafter_i
         g_glim_eagle.kv_buf = std::move(k_buf);
         g_glim_eagle.work_buf = std::move(wk_buf);
         g_glim_eagle.total_direct_bytes =
-            kLmhBytes + hdr.payload_bytes + kEagleTapBufBytes + kEagleKvBufBytes + kEagleVaultWorkBufBytes;
+            kLmhBytes + hdr.payload_bytes + kEagleTapBufBytes + kEagleKvBufBytes + kEagleVaultWorkBufBytes + emb_direct_bytes;
         g_glim_eagle.slots = parsed_slots;
         g_glim_eagle.req_gen = 1u;
         g_glim_eagle.kv_min_pos = 1;
@@ -1839,8 +1917,9 @@ extern "C" __attribute__((visibility("default"))) bool qwen_glim_vault_drafter_i
         g_glim_eagle.sl_live_bits = base_bits;
         g_glim_eagle.sl_active_groups = kGlimmerEagleStaticShortlistGroups;
         g_glim_eagle.loaded = true;
-        std::fprintf(stderr, "[VAULT_DRAFTER] READY (direct_bytes=%llu)\n",
-                     static_cast<unsigned long long>(g_glim_eagle.total_direct_bytes));
+        std::fprintf(stderr, "[VAULT_DRAFTER] READY (direct_bytes=%llu, bigapp_embd_ram=%d)\n",
+                     static_cast<unsigned long long>(g_glim_eagle.total_direct_bytes),
+                     g_glim_eagle.vault_bigapp_embd_ram ? 1 : 0);
         std::fflush(stderr);
         return true;
     } catch (const std::exception & ex) {
@@ -1857,6 +1936,10 @@ extern "C" __attribute__((visibility("default"))) bool qwen_glim_vault_drafter_i
 }
 
 extern "C" __attribute__((visibility("default"))) void qwen_glim_vault_drafter_reset(int32_t trim_len) noexcept {
+    if (qwen_glim_vault_dflash2_is_ready()) {
+        qwen_glim_vault_dflash2_reset(trim_len);
+        return;
+    }
     std::lock_guard<std::mutex> lk(g_glim_eagle.mtx);
     if (!g_glim_eagle.loaded || !g_glim_eagle.vault_full_vocab_mode) return;
     if (trim_len <= 0) {
@@ -1940,12 +2023,14 @@ extern "C" __attribute__((visibility("default"))) uint32_t qwen_glim_vault_draft
     float * work_f32 = static_cast<float *>(eg.work_buf->ptr);
     uint32_t * kv_tags = static_cast<uint32_t *>(eg.kv_buf->ptr) + 262400u;
 
-    // 1. Commit `n_commit` exact teacher-conditioned tokens (ending at `cur_pos` = `pending_tok`!) in <= 5-col chunks,
-    //    evaluating `b_t1[0], b_t2[0]` on the final chunk via the 0.75 ms Fused Shortlist LM Head (0 extra submits, 0 B 491 MiB scan!)
-    int32_t b_t1[4]{-1, -1, -1, -1};
-    int32_t b_t2[4]{-1, -1, -1, -1};
-    float   b_mg[4]{0.0f, 0.0f, 0.0f, 0.0f};
-    float   b_mg2[4]{0.0f, 0.0f, 0.0f, 0.0f};
+    // 1. Commit `n_commit` exact teacher-conditioned tokens (ending at `cur_pos` = `pending_tok`!) in <= 5-col chunks.
+    //    On BigApp Vault (`vault_bigapp_embd_ram`), evaluate Full 202,048-Vocab 491 MiB IQ3_XXS LM Head (`prefer_shortlist_lmh = false`)
+    //    on key leaf & continuation endpoints so Japanese & C++20 tokens outside the 32K shortlist hit at full accuracy!
+    const bool use_full_lmh = eg.vault_bigapp_embd_ram;
+    int32_t b_t1[5]{-1, -1, -1, -1, -1};
+    int32_t b_t2[5]{-1, -1, -1, -1, -1};
+    float   b_mg[5]{0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+    float   b_mg2[5]{0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
 
     for (uint32_t off = 0u; off < n_commit; off += 5u) {
         const uint32_t m = std::min<uint32_t>(5u, n_commit - off);
@@ -1976,7 +2061,7 @@ extern "C" __attribute__((visibility("default"))) uint32_t qwen_glim_vault_draft
                 is_last_commit ? &b_mg2[0] : nullptr,
                 false, 0u, nullptr, nullptr,
                 /*compute_logits=*/is_last_commit,
-                /*prefer_shortlist_lmh=*/true)) {
+                /*prefer_shortlist_lmh=*/(!use_full_lmh))) {
             return 0u;
         }
         eg.kv_min_pos = c_min;
@@ -1999,10 +2084,10 @@ extern "C" __attribute__((visibility("default"))) uint32_t qwen_glim_vault_draft
         eg.kv_max_pos = committed_max;
     };
 
-    // 2. Walk up to 3 active primary draft tokens `cur_a[0..2]` (~0.55 ms/step + 0.75 ms Fused Shortlist LM Head on key endpoints!),
-    //    cutting `.74` total GPU lookahead RPC latency from ~41.8 ms down to ~4.8 ms (finishing ~50 ms ahead of `.70`'s 52L verify)!
-    const uint32_t walk_a = (cur_na > 0u && cur_a != nullptr) ? std::min<uint32_t>(cur_na, 3u) : 0u;
-    std::vector<float> g_raw_all(4u * 6656u);
+    // 2. Walk up to ALL 4 active primary draft tokens `cur_a[0..3]` (covering B = 5 `acc == 4` full-accept steps!),
+    //    finishing in ~11-15 ms << 50 ms primary 52L verify (100% ready rate, 0.000 ms wait)!
+    const uint32_t walk_a = (cur_na > 0u && cur_a != nullptr) ? std::min<uint32_t>(cur_na, 4u) : 0u;
+    std::vector<float> g_raw_all(5u * 6656u);
     auto capture_g_raw = [&](uint32_t slot_idx) noexcept {
         qwen_wc_stream_copy_span(
             reinterpret_cast<uint8_t *>(g_raw_all.data() + size_t(slot_idx) * 6656ull),
@@ -2019,7 +2104,8 @@ extern "C" __attribute__((visibility("default"))) uint32_t qwen_glim_vault_draft
         const int32_t m_kv = std::max<int32_t>(eg.kv_min_pos, p_j - 1023);
         const int32_t tk_j = cur_a[j];
         if (tk_j < 0 || uint32_t(tk_j) >= eg.n_vocab) break;
-        const bool eval_sl = (j == 0u || (j + 1u) == walk_a);
+        const bool is_leaf = ((j + 1u) == walk_a);
+        const bool eval_sl = use_full_lmh ? true : (j == 0u || is_leaf);
         const uint32_t slot_k = 1u + j;
         if (!qwen_glim_eagle_submit_step(
                 false, 1u, 1u, 0u, &p_j, &tk_j,
@@ -2030,7 +2116,7 @@ extern "C" __attribute__((visibility("default"))) uint32_t qwen_glim_vault_draft
                 eval_sl ? &b_mg2[slot_k] : nullptr,
                 /*write_ring_kv=*/true, 0u, nullptr, nullptr,
                 /*compute_logits=*/eval_sl,
-                /*prefer_shortlist_lmh=*/true)) {
+                /*prefer_shortlist_lmh=*/(is_leaf ? (!use_full_lmh) : true))) {
             break;
         }
         max_temp_pos_written = std::max<int32_t>(max_temp_pos_written, p_j);
@@ -2057,21 +2143,30 @@ extern "C" __attribute__((visibility("default"))) uint32_t qwen_glim_vault_draft
 
         int32_t t1[2]{-1, -1}, t2[2]{-1, -1};
         float mg[2]{0.0f, 0.0f}, mg2[2]{0.0f, 0.0f};
+        float pr1[2]{0.0f, 0.0f}, pr2[2]{0.0f, 0.0f};
         if (!qwen_glim_eagle_submit_step(
                 /*is_step0=*/false, take_s, take_s, /*col_map=*/0x00u, pos_b, cur_t,
                 min_kv0, base_pos - 1, /*swa_flags=*/1u,
                 t1, t2, mg, mg2, /*write_ring_kv=*/false, kEagleWorkSavedGF32,
-                nullptr, nullptr, /*compute_logits=*/true, /*prefer_shortlist_lmh=*/true)) {
+                use_full_lmh ? pr1 : nullptr,
+                use_full_lmh ? pr2 : nullptr,
+                /*compute_logits=*/true, /*prefer_shortlist_lmh=*/(!use_full_lmh))) {
             return;
         }
 
-        // Emit strictly calibrated Tier-2 linear fast-bypass entries (~86%+ acceptance -> 0.0 ms drafter cost on .70!):
+        // Emit calibrated Tier-2 linear fast-bypass entries:
+        // - On Full 202,048-vocab (`use_full_lmh`), true Top-2 subword competitors are always present,
+        //   so gate on calibrated Top-16 probability `pr1` + raw margin `mg` (~83-88% target acceptance!).
         for (uint32_t s = 0u; s < take_s && n_entries < 4u; ++s) {
             if (t1[s] < 0 || uint32_t(t1[s]) >= eg.n_vocab) continue;
             const float eff_conf = mg[s] + std::min(mg2[s], 3.5f) * 0.40f;
             int32_t nx1_chain = -1;
+            int32_t nx2_chain = -1;
 
-            if (allow_depth2 && s == 0u && mg[s] >= 12.0f && eff_conf >= 12.8f) {
+            const bool ok_d2 = use_full_lmh
+                ? ((pr1[s] >= 0.62f && mg[s] >= 6.6f) || mg[s] >= 8.4f)
+                : (s == 0u && mg[s] >= 12.0f && eff_conf >= 12.8f);
+            if (allow_depth2 && ok_d2) {
                 std::memcpy(work_f32 + kEagleWorkSavedGF32, g_parent6656, 6656ull * sizeof(float));
                 _mm_sfence();
                 int32_t p_w0 = base_pos;
@@ -2084,23 +2179,51 @@ extern "C" __attribute__((visibility("default"))) uint32_t qwen_glim_vault_draft
                     const int32_t p_cur = base_pos + 1;
                     const int32_t m_kv  = std::max<int32_t>(eg.kv_min_pos, p_cur - 1023);
                     int32_t nx1 = -1, nx2 = -1;
-                    float nmg = 0.0f, nmg2 = 0.0f;
+                    float nmg = 0.0f, nmg2 = 0.0f, npr1 = 0.0f, npr2 = 0.0f;
+                    const bool try_depth3 = use_full_lmh && (s == 0u) && (pr1[s] >= 0.68f || mg[s] >= 9.2f);
                     if (qwen_glim_eagle_submit_step(
                             false, 1u, 1u, 0u, &p_cur, &t1[s],
                             m_kv, p_cur, 0u,
                             &nx1, &nx2, &nmg, &nmg2,
-                            /*write_ring_kv=*/false, 0u, nullptr, nullptr,
-                            /*compute_logits=*/true, /*prefer_shortlist_lmh=*/true)) {
+                            /*write_ring_kv=*/try_depth3, 0u,
+                            use_full_lmh ? &npr1 : nullptr,
+                            use_full_lmh ? &npr2 : nullptr,
+                            /*compute_logits=*/true, /*prefer_shortlist_lmh=*/(!use_full_lmh))) {
+                        if (try_depth3) {
+                            max_temp_pos_written = std::max<int32_t>(max_temp_pos_written, p_cur);
+                        }
                         const float n_eff = nmg + std::min(nmg2, 3.5f) * 0.40f;
-                        if (nx1 >= 0 && uint32_t(nx1) < eg.n_vocab && nmg >= 9.2f && n_eff >= 10.0f) {
+                        const bool accept_d2 = use_full_lmh
+                            ? ((npr1 >= 0.58f && nmg >= 5.8f) || nmg >= 7.6f)
+                            : (nmg >= 9.2f && n_eff >= 10.0f);
+                        if (nx1 >= 0 && uint32_t(nx1) < eg.n_vocab && accept_d2) {
                             nx1_chain = nx1;
+                            if (try_depth3 && ((npr1 >= 0.66f && nmg >= 7.4f) || nmg >= 9.0f)) {
+                                const int32_t p_cur2 = base_pos + 2;
+                                const int32_t m_kv2  = std::max<int32_t>(eg.kv_min_pos, p_cur2 - 1023);
+                                int32_t d3_1 = -1, d3_2 = -1;
+                                float d3_mg = 0.0f, d3_mg2 = 0.0f, d3_pr1 = 0.0f, d3_pr2 = 0.0f;
+                                if (qwen_glim_eagle_submit_step(
+                                        false, 1u, 1u, 0u, &p_cur2, &nx1_chain,
+                                        m_kv2, p_cur2, 0u,
+                                        &d3_1, &d3_2, &d3_mg, &d3_mg2,
+                                        /*write_ring_kv=*/false, 0u, &d3_pr1, &d3_pr2,
+                                        /*compute_logits=*/true, /*prefer_shortlist_lmh=*/false)) {
+                                    if (d3_1 >= 0 && uint32_t(d3_1) < eg.n_vocab &&
+                                        ((d3_pr1 >= 0.60f && d3_mg >= 6.4f) || d3_mg >= 8.2f)) {
+                                        nx2_chain = d3_1;
+                                    }
+                                }
+                            }
                         }
                     }
                     cleanup_temp_kv_after(base_pos - 1);
                 }
             }
 
-            const bool single_tier2_ok = (mg[s] >= 15.2f && eff_conf >= 16.0f);
+            const bool single_tier2_ok = use_full_lmh
+                ? ((pr1[s] >= 0.72f && mg[s] >= 8.6f) || mg[s] >= 10.4f)
+                : (mg[s] >= 15.2f && eff_conf >= 16.0f);
             if (nx1_chain < 0 && !single_tier2_ok) {
                 continue;
             }
@@ -2109,21 +2232,25 @@ extern "C" __attribute__((visibility("default"))) uint32_t qwen_glim_vault_draft
             ent[0] = static_cast<int32_t>(match_path);
             ent[1] = static_cast<int32_t>(match_acc);
             ent[2] = cur_t[s]; // required next_pending
-            ent[3] = (nx1_chain >= 0) ? 2 : 1;
+            ent[3] = (nx2_chain >= 0) ? 3 : ((nx1_chain >= 0) ? 2 : 1);
             ent[4] = t1[s];
             if (nx1_chain >= 0) {
                 ent[5] = nx1_chain;
             }
-            ent[7] = 2; // Tier-2 high-confidence linear bypass of 14 ms DFlash-2!
+            if (nx2_chain >= 0) {
+                ent[6] = nx2_chain;
+            }
+            ent[7] = 2; // Tier-2 high-confidence linear bypass of 15 ms DFlash-2!
             ++n_entries;
         }
     };
 
+    const float alt_seed_max_mg = use_full_lmh ? 10.5f : 6.5f;
     if (n_valid_pos == 1u) {
         int32_t seeds[2]{};
         uint32_t ns = 0u;
         if (b_t1[0] >= 0 && uint32_t(b_t1[0]) < eg.n_vocab) seeds[ns++] = b_t1[0];
-        if (b_t2[0] >= 0 && uint32_t(b_t2[0]) < eg.n_vocab && b_t2[0] != b_t1[0] && b_mg[0] <= 6.5f) seeds[ns++] = b_t2[0];
+        if (b_t2[0] >= 0 && uint32_t(b_t2[0]) < eg.n_vocab && b_t2[0] != b_t1[0] && b_mg[0] <= alt_seed_max_mg) seeds[ns++] = b_t2[0];
         add_batched_continuations(0u, 0u, cur_pos + 1, g_raw_all.data(), seeds, ns, /*allow_depth2=*/true);
     } else {
         const uint32_t leaf_k = n_valid_pos - 1u; // full-accept outcome (`match_acc == leaf_k`)
@@ -2133,7 +2260,7 @@ extern "C" __attribute__((visibility("default"))) uint32_t qwen_glim_vault_draft
             l_seeds[n_ls++] = b_t1[leaf_k];
         }
         if (b_t2[leaf_k] >= 0 && uint32_t(b_t2[leaf_k]) < eg.n_vocab &&
-            b_t2[leaf_k] != b_t1[leaf_k] && b_mg[leaf_k] <= 6.5f) {
+            b_t2[leaf_k] != b_t1[leaf_k] && b_mg[leaf_k] <= alt_seed_max_mg) {
             l_seeds[n_ls++] = b_t2[leaf_k];
         }
         add_batched_continuations(
@@ -2141,33 +2268,41 @@ extern "C" __attribute__((visibility("default"))) uint32_t qwen_glim_vault_draft
             g_raw_all.data() + size_t(leaf_k) * 6656ull,
             l_seeds, n_ls, /*allow_depth2=*/true);
 
-        // Cover highest-likelihood root/partial-accept divergence (`k == 0` or `k == 1`, where next_pending != cur_a[k])!
-        int32_t best_div_k = -1;
-        int32_t best_div_tok = -1;
-        float   best_div_score = -1.0e30f;
-        for (int32_t k = std::min<int32_t>(1, int32_t(leaf_k) - 1); k >= 0; --k) {
-            const int32_t draft_tk = cur_a[k];
-            int32_t cand_tk = -1;
-            float   cand_sc = -1.0e30f;
-            if (b_t1[k] >= 0 && b_t1[k] != draft_tk) {
-                cand_tk = b_t1[k];
-                cand_sc = b_mg[k];
-            } else if (b_t2[k] >= 0 && b_t2[k] != draft_tk && b_mg[k] <= 6.5f) {
-                cand_tk = b_t2[k];
-                cand_sc = 6.5f - b_mg[k];
+        // Cover up to 2 highest-likelihood root/partial-accept divergences across `k in [0 .. leaf_k - 1]`!
+        const int32_t max_div_k = use_full_lmh
+            ? (int32_t(leaf_k) - 1)
+            : std::min<int32_t>(1, int32_t(leaf_k) - 1);
+        int32_t used_div_k = -1;
+        const uint32_t max_divs = use_full_lmh ? 2u : 1u;
+        for (uint32_t dv = 0u; dv < max_divs && n_entries < 4u; ++dv) {
+            int32_t best_div_k = -1;
+            int32_t best_div_tok = -1;
+            float   best_div_score = -1.0e30f;
+            for (int32_t k = max_div_k; k >= 0; --k) {
+                if (k == used_div_k) continue;
+                const int32_t draft_tk = cur_a[k];
+                int32_t cand_tk = -1;
+                float   cand_sc = -1.0e30f;
+                if (b_t1[k] >= 0 && b_t1[k] != draft_tk) {
+                    cand_tk = b_t1[k];
+                    cand_sc = b_mg[k];
+                } else if (b_t2[k] >= 0 && b_t2[k] != draft_tk && b_mg[k] <= alt_seed_max_mg) {
+                    cand_tk = b_t2[k];
+                    cand_sc = alt_seed_max_mg - b_mg[k];
+                }
+                if (cand_tk >= 0 && uint32_t(cand_tk) < eg.n_vocab && cand_sc > best_div_score) {
+                    best_div_score = cand_sc;
+                    best_div_k     = k;
+                    best_div_tok   = cand_tk;
+                }
             }
-            if (cand_tk >= 0 && uint32_t(cand_tk) < eg.n_vocab && cand_sc > best_div_score) {
-                best_div_score = cand_sc;
-                best_div_k     = k;
-                best_div_tok   = cand_tk;
-            }
-        }
-        if (best_div_k >= 0 && n_entries < 4u) {
+            if (best_div_k < 0) break;
+            used_div_k = best_div_k;
             cleanup_temp_kv_after(cur_pos + best_div_k);
             add_batched_continuations(
                 0u, uint32_t(best_div_k), cur_pos + 1 + best_div_k,
                 g_raw_all.data() + size_t(best_div_k) * 6656ull,
-                &best_div_tok, 1u, /*allow_depth2=*/(n_entries < 2u));
+                &best_div_tok, 1u, /*allow_depth2=*/(n_entries < 3u));
         }
     }
 
@@ -2182,6 +2317,15 @@ extern "C" __attribute__((visibility("default"))) uint32_t qwen_glim_vault_draft
 
 extern "C" __attribute__((visibility("default"))) void qwen_glim_vault_drafter_stats(uint64_t * out4) noexcept {
     if (!out4) return;
+    if (qwen_glim_vault_dflash2_is_ready()) {
+        uint64_t df_st[5]{};
+        qwen_glim_vault_dflash2_stats(df_st);
+        out4[0] = 2ull; // 2 = BigApp 5-Layer DFlash-2 Multi-Outcome Lookahead active!
+        out4[1] = df_st[1];
+        out4[2] = df_st[2];
+        out4[3] = df_st[3];
+        return;
+    }
     out4[0] = (g_glim_eagle.loaded && g_glim_eagle.vault_full_vocab_mode) ? 1ull : 0ull;
     out4[1] = g_glim_eagle.vault_lookahead_calls.load(std::memory_order_relaxed);
     out4[2] = g_glim_eagle.vault_lookahead_entries.load(std::memory_order_relaxed);

@@ -794,11 +794,11 @@ inline void serve_openai_api(
             }
             if (body.contains("ps5_dflash2_max_verify") && !body["ps5_dflash2_max_verify"].is_null()) {
                 if (body["ps5_dflash2_max_verify"].is_boolean() || !body["ps5_dflash2_max_verify"].is_number_integer()) {
-                    throw std::invalid_argument("ps5_dflash2_max_verify must be an integer in [0, 15]");
+                    throw std::invalid_argument("ps5_dflash2_max_verify must be an integer in [0, 255]");
                 }
                 const auto mv = body["ps5_dflash2_max_verify"].get<std::int64_t>();
-                if (mv < 0 || mv > 15) {
-                    throw std::invalid_argument("ps5_dflash2_max_verify must lie in [0, 15]");
+                if (mv < 0 || mv > 255 || ((mv & 0x3F) > 15)) {
+                    throw std::invalid_argument("ps5_dflash2_max_verify must lie in [0, 255] with low 6 bits in [0, 15]");
                 }
                 job->req.ps5_dflash2_max_verify = static_cast<std::uint32_t>(mv);
             }

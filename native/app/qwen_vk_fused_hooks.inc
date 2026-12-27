@@ -215,8 +215,10 @@ struct QwenGlimPnpPushConstants {
     uint32_t d_off;
     float    eps1;
     float    eps2;
+    uint32_t tap_enable;
+    uint32_t tap_off;
 };
-static_assert(sizeof(QwenGlimPnpPushConstants) == 40, "QwenGlimPnpPushConstants size mismatch");
+static_assert(sizeof(QwenGlimPnpPushConstants) == 48, "QwenGlimPnpPushConstants size mismatch");
 
 struct QwenGlimQkNormRopePushConstants {
     uint32_t n_tok;
@@ -991,7 +993,7 @@ static void qwen_ensure_gdn_pipelines(ggml_backend_vk_context * ctx) {
         5, sizeof(QwenGdnConvSiluL2Dec1PushConstants), {128u, 1u, 1u}, true, sg);
     g_qwen_gdn_pipes.argmax_m = qwen_create_raw_spv_pipeline(
         dev, "qwen_ps5_argmax_margin", qwen_ps5_argmax_margin_spv, qwen_ps5_argmax_margin_spv_bytes,
-        2, sizeof(QwenArgmaxMarginPushConstants), {256u, 1u, 1u}, false, 0);
+        2, sizeof(QwenArgmaxMarginPushConstants), {256u, 1u, 1u}, sg == 64u, sg == 64u ? sg : 0u);
     if (sg == 64u) {
         g_qwen_gdn_pipes.mtp_sl = qwen_create_raw_spv_pipeline(
             dev, "qwen_ps5_mtp_shortlist_q8_0", qwen_ps5_mtp_shortlist_q8_0_spv, qwen_ps5_mtp_shortlist_q8_0_spv_bytes,
@@ -1253,7 +1255,7 @@ static void qwen_ensure_gdn_pipelines(ggml_backend_vk_context * ctx) {
             3, sizeof(QwenGlimMatVecPushConstants), {128u, 16u, 1u}, true, sg);
         g_qwen_gdn_pipes.glim_pnp = qwen_create_raw_spv_pipeline(
             dev, "qwen_ps5_glim_pnp_eq6656", qwen_ps5_glim_pnp_eq6656_spv, qwen_ps5_glim_pnp_eq6656_spv_bytes,
-            5, sizeof(QwenGlimPnpPushConstants), {1u, 1u, 1u}, true, sg);
+            6, sizeof(QwenGlimPnpPushConstants), {1u, 1u, 1u}, true, sg);
         g_qwen_gdn_pipes.glim_qknr = qwen_create_raw_spv_pipeline(
             dev, "qwen_ps5_glim_qknorm_rope", qwen_ps5_glim_qknorm_rope_spv, qwen_ps5_glim_qknorm_rope_spv_bytes,
             6, sizeof(QwenGlimQkNormRopePushConstants), {1u, 1u, 1u}, true, sg);
@@ -2134,6 +2136,19 @@ void __wrap__Z15ggml_vk_upscaleP23ggml_backend_vk_contextRNSt3__110shared_ptrI17
 
         _Z37ggml_pipeline_request_descriptor_setsP23ggml_backend_vk_contextRNSt3__110shared_ptrI18vk_pipeline_structEEj(ctx, pipe, 1);
 
+        const vk_subbuffer b_x   = _Z24ggml_vk_tensor_subbufferPK23ggml_backend_vk_contextPK11ggml_tensorb(ctx, t_x,   true);
+        const vk_subbuffer b_w1  = _Z24ggml_vk_tensor_subbufferPK23ggml_backend_vk_contextPK11ggml_tensorb(ctx, t_w1,  true);
+        const vk_subbuffer b_rin = _Z24ggml_vk_tensor_subbufferPK23ggml_backend_vk_contextPK11ggml_tensorb(ctx, t_rin, true);
+        const vk_subbuffer b_w2  = _Z24ggml_vk_tensor_subbufferPK23ggml_backend_vk_contextPK11ggml_tensorb(ctx, t_w2,  true);
+        const vk_subbuffer b_dst = _Z24ggml_vk_tensor_subbufferPK23ggml_backend_vk_contextPK11ggml_tensorb(ctx, dst,   true);
+
+        vk_subbuffer b_tap = b_dst;
+        uint32_t tap_enable = 0u;
+        uint32_t tap_f32_off = 0u;
+        uint32_t tap_flush_flags = 0u;
+        qwen_glim_prepare_pnpf_direct_tap(
+            ctx, dst->name, b_dst, n_cols, &b_tap, &tap_enable, &tap_f32_off, &tap_flush_flags);
+
         QwenGlimPnpPushConstants pc{
             n_cols,
             x_mis / 4u,
@@ -2145,17 +2160,13 @@ void __wrap__Z15ggml_vk_upscaleP23ggml_backend_vk_contextRNSt3__110shared_ptrI17
             d_mis / 4u,
             eps1,
             eps2,
+            tap_enable,
+            tap_f32_off,
         };
 
-        const vk_subbuffer b_x   = _Z24ggml_vk_tensor_subbufferPK23ggml_backend_vk_contextPK11ggml_tensorb(ctx, t_x,   true);
-        const vk_subbuffer b_w1  = _Z24ggml_vk_tensor_subbufferPK23ggml_backend_vk_contextPK11ggml_tensorb(ctx, t_w1,  true);
-        const vk_subbuffer b_rin = _Z24ggml_vk_tensor_subbufferPK23ggml_backend_vk_contextPK11ggml_tensorb(ctx, t_rin, true);
-        const vk_subbuffer b_w2  = _Z24ggml_vk_tensor_subbufferPK23ggml_backend_vk_contextPK11ggml_tensorb(ctx, t_w2,  true);
-        const vk_subbuffer b_dst = _Z24ggml_vk_tensor_subbufferPK23ggml_backend_vk_contextPK11ggml_tensorb(ctx, dst,   true);
-
-        ggml_vk_dispatch_pipeline(ctx, subctx, pipe, { b_x, b_w1, b_rin, b_w2, b_dst }, pc, { n_cols, 1u, 1u });
+        ggml_vk_dispatch_pipeline(ctx, subctx, pipe, { b_x, b_w1, b_rin, b_w2, b_dst, b_tap }, pc, { n_cols, 1u, 1u });
         qwen_glim_maybe_capture_eagle_tap(ctx, subctx, dst->name, b_dst, d_mis, n_cols);
-        qwen_glim_maybe_capture_dual_or_dflash_tap(ctx, subctx, dst->name, b_dst, d_mis, n_cols);
+        qwen_glim_finish_pnpf_direct_tap(subctx, b_dst, d_mis, n_cols, tap_flush_flags);
         g_qwen_glim_stage_a_counts[0].fetch_add(1, std::memory_order_relaxed);
         return;
     }

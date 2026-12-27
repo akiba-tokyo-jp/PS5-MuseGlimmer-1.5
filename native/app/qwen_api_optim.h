@@ -106,14 +106,18 @@ extern "C" bool glimmer15_decode_needs_full_logits() noexcept __attribute__((wea
 extern "C" void qwen_glim_head_tap_arm(bool, bool) noexcept __attribute__((weak));
 extern "C" const float * qwen_glim_head_tap_slot_ptr(std::uint32_t, std::uint32_t) noexcept __attribute__((weak));
 extern "C" void qwen_glim_tail_tap_arm(bool) noexcept __attribute__((weak));
+extern "C" void qwen_glim_tail_tap_set_want_h51(bool) noexcept __attribute__((weak));
 extern "C" bool qwen_glim_dflash2_is_ready() noexcept __attribute__((weak));
 extern "C" void qwen_glim_dflash2_reset_kv() noexcept __attribute__((weak));
 extern "C" void qwen_glim_dflash2_trim_kv(std::int32_t) noexcept __attribute__((weak));
 extern "C" bool qwen_glim_dflash2_inject_kv(std::int32_t, std::uint32_t, const float *, std::uint32_t) noexcept __attribute__((weak));
 extern "C" bool qwen_glim_dflash2_inject_kv_cols(std::int32_t, std::uint32_t, const std::uint32_t *) noexcept __attribute__((weak));
+extern "C" bool qwen_glim_dflash2_inject_kv_host5(std::int32_t, std::uint32_t, const float *) noexcept __attribute__((weak));
+extern "C" bool qwen_glim_dflash2_read_committed_taps5_f32(const std::uint32_t *, std::uint32_t, float *) noexcept __attribute__((weak));
 extern "C" bool qwen_glim_dflash2_read_committed_eagle_taps_f32(const std::uint32_t *, std::uint32_t, float *, float *, float *) noexcept __attribute__((weak));
 extern "C" std::uint32_t qwen_glim_dflash2_draft_block(std::int32_t, std::int32_t, std::uint32_t, float, std::int32_t *) noexcept __attribute__((weak));
 extern "C" std::uint32_t qwen_glim_dflash2_draft_tree8(std::int32_t, std::int32_t, std::uint32_t, float, std::int32_t *) noexcept __attribute__((weak));
+extern "C" std::uint32_t qwen_glim_dflash2_draft_tree8_with_cands(std::int32_t, std::int32_t, std::uint32_t, float, std::int32_t *, std::int32_t *) noexcept __attribute__((weak));
 extern "C" void qwen_glim_dflash2_observe_tokens(const std::int32_t *, std::uint32_t) noexcept __attribute__((weak));
 extern "C" void qwen_glim_dflash2_stats(std::uint64_t *) noexcept __attribute__((weak));
 #endif
@@ -126,7 +130,63 @@ inline std::atomic<bool> in_prefill_need_last_logit{true};
 inline std::atomic<bool>          g_glim_local_dflash2_enabled{true};
 inline std::atomic<std::uint32_t> g_glim_local_dflash2_block_tokens{5u};
 inline std::atomic<std::uint32_t> g_glim_local_dflash2_max_verify{4u};
-inline std::atomic<float>         g_glim_local_dflash2_p_min{0.60f};
+inline std::atomic<float>         g_glim_local_dflash2_p_min{0.58f};
+
+struct DeferredLocalDFlash2TapQueue {
+    static constexpr std::uint32_t kCapTokens = 64u;
+    static constexpr std::size_t   kTap5Floats = 33280ull;
+    std::int32_t       pos_base = 0;
+    std::uint32_t      count    = 0u;
+    std::vector<float> buf;
+
+    void discard() noexcept {
+        count = 0u;
+    }
+
+    void flush() noexcept {
+#if defined(GLIMMER15_NATIVE_TITLE) && defined(__ELF__)
+        if (count > 0u && !buf.empty() && qwen_glim_dflash2_inject_kv_host5 != nullptr) {
+            (void)qwen_glim_dflash2_inject_kv_host5(pos_base, count, buf.data());
+        }
+#endif
+        count = 0u;
+    }
+
+    void append(std::int32_t step_pos, std::uint32_t n_tok, const float * taps_5x6656) noexcept {
+        if (n_tok == 0u || !taps_5x6656 || step_pos < 0) return;
+        if (buf.size() < std::size_t(kCapTokens) * kTap5Floats) {
+            try {
+                buf.resize(std::size_t(kCapTokens) * kTap5Floats);
+            } catch (...) {
+                return;
+            }
+        }
+        if (count > 0u && (pos_base + static_cast<std::int32_t>(count) != step_pos || count + n_tok > kCapTokens)) {
+            flush();
+        }
+        if (n_tok > kCapTokens) {
+#if defined(GLIMMER15_NATIVE_TITLE) && defined(__ELF__)
+            if (qwen_glim_dflash2_inject_kv_host5 != nullptr) {
+                (void)qwen_glim_dflash2_inject_kv_host5(step_pos, n_tok, taps_5x6656);
+            }
+#endif
+            return;
+        }
+        if (count == 0u) {
+            pos_base = step_pos;
+        }
+        std::memcpy(
+            buf.data() + std::size_t(count) * kTap5Floats,
+            taps_5x6656,
+            std::size_t(n_tok) * kTap5Floats * sizeof(float));
+        count += n_tok;
+    }
+};
+
+inline DeferredLocalDFlash2TapQueue & deferred_local_df2_taps() noexcept {
+    static DeferredLocalDFlash2TapQueue s_q;
+    return s_q;
+}
 
 inline void enable_single_submit_decode_tail() noexcept {
 #if defined(__ELF__)
@@ -841,6 +901,8 @@ struct GlimmerTreeDraft {
     llama_token   b[3]{};
     std::uint32_t n_c = 0u;
     llama_token   c[2]{};
+    llama_token   bonus_hint = -1;
+    llama_token   alt0_hint  = -1;
 };
 
 // Phase 3-B + Plan C + Plan 4: Zero-VRAM Multi-Order (4-gram Identifier Priority + 3-gram + 2-gram)
@@ -1411,6 +1473,16 @@ public:
                     vtail[vtlen++] = cand;
                 }
                 ++k;
+            }
+            if (out.n_a > 0u && static_cast<std::size_t>(best_pos + 1) + k < corpus_.size()) {
+                const llama_token bh = corpus_[static_cast<std::size_t>(best_pos + 1) + k];
+                if (bh >= 0) out.bonus_hint = bh;
+            } else {
+                out.bonus_hint = -1;
+            }
+            if (seg == 0 && alt_pos >= 0 && static_cast<std::size_t>(alt_pos + 1) < corpus_.size()) {
+                const llama_token ah = corpus_[static_cast<std::size_t>(alt_pos + 1)];
+                if (ah >= 0 && (out.n_a == 0u || ah != out.a[0])) out.alt0_hint = ah;
             }
             if (out.n_a >= a_target_cap || best_len < 3u) break;
         }
@@ -2555,7 +2627,9 @@ struct PrefixCacheHelper {
 #if QWEN_HAS_GLIMMER15_DUAL_PIPELINE
     glimmer15_dual::DualPipelineClient * dual_head_ = nullptr;
     glimmer15_dual::RemoteKvVaultClient * kv_vault_ = nullptr;
+    glimmer15_dual::AsyncLookaheadClient * la_sync_ = nullptr;
     void bind_dual_head(glimmer15_dual::DualPipelineClient * dh) noexcept { dual_head_ = dh; }
+    void bind_lookahead(glimmer15_dual::AsyncLookaheadClient * la) noexcept { la_sync_ = la; }
     void bind_kv_vault(glimmer15_dual::RemoteKvVaultClient * v) noexcept {
         kv_vault_ = v;
         if (kv_vault_ && kv_vault_->is_configured()) {
@@ -4030,9 +4104,13 @@ struct PrefixCacheHelper {
 #endif
         {
 #if defined(GLIMMER15_NATIVE_TITLE) && defined(__ELF__)
+            qwen_api_opt::deferred_local_df2_taps().discard();
             if (qwen_glim_dflash2_reset_kv) {
                 qwen_glim_dflash2_reset_kv();
             }
+#if QWEN_HAS_GLIMMER15_DUAL_PIPELINE
+            if (la_sync_) la_sync_->enqueue_reset_or_trim5(0);
+#endif
 #endif
         }
         slot.last_used = ++lru_tick_;
@@ -4058,7 +4136,11 @@ struct PrefixCacheHelper {
 #endif
             {
 #if defined(__ELF__)
+                qwen_api_opt::deferred_local_df2_taps().discard();
                 if (qwen_glim_dflash2_reset_kv) qwen_glim_dflash2_reset_kv();
+#if QWEN_HAS_GLIMMER15_DUAL_PIPELINE
+                if (la_sync_) la_sync_->enqueue_reset_or_trim5(0);
+#endif
 #endif
             }
             engine.finish();
@@ -4100,7 +4182,11 @@ struct PrefixCacheHelper {
 #endif
                 {
 #if defined(__ELF__)
+                    qwen_api_opt::deferred_local_df2_taps().discard();
                     if (qwen_glim_dflash2_reset_kv) qwen_glim_dflash2_reset_kv();
+#if QWEN_HAS_GLIMMER15_DUAL_PIPELINE
+                    if (la_sync_) la_sync_->enqueue_reset_or_trim5(0);
+#endif
 #endif
                 }
             } else {
@@ -4114,9 +4200,15 @@ struct PrefixCacheHelper {
 #endif
                 {
 #if defined(__ELF__)
+                    qwen_api_opt::deferred_local_df2_taps().flush();
                     if (qwen_glim_dflash2_trim_kv) {
                         qwen_glim_dflash2_trim_kv(static_cast<std::int32_t>(live_kv_tokens_.size()));
                     }
+#if QWEN_HAS_GLIMMER15_DUAL_PIPELINE
+                    if (la_sync_) {
+                        la_sync_->enqueue_reset_or_trim5(static_cast<std::int32_t>(live_kv_tokens_.size()));
+                    }
+#endif
 #endif
                 }
             }
@@ -4388,6 +4480,17 @@ struct PrefixCacheHelper {
                                 stats.last_restore_ms = double(profile_elapsed_ns(t_lkv)) / 1e6;
                                 restored_partial = true;
                                 used_live_kv = true;
+#if defined(GLIMMER15_NATIVE_TITLE) && defined(__ELF__)
+                                qwen_api_opt::deferred_local_df2_taps().flush();
+                                if (qwen_glim_dflash2_trim_kv) {
+                                    qwen_glim_dflash2_trim_kv(static_cast<std::int32_t>(live_lcp));
+                                }
+#if QWEN_HAS_GLIMMER15_DUAL_PIPELINE
+                                if (la_sync_) {
+                                    la_sync_->enqueue_reset_or_trim5(static_cast<std::int32_t>(live_lcp));
+                                }
+#endif
+#endif
                                 engine.stage("inference_live_kv_swa_restored_completed");
                             } else {
                                 invalidate_live_kv();
@@ -4473,9 +4576,13 @@ struct PrefixCacheHelper {
 #endif
                 {
 #if defined(GLIMMER15_NATIVE_TITLE) && defined(__ELF__)
+                    qwen_api_opt::deferred_local_df2_taps().discard();
                     if (qwen_glim_dflash2_reset_kv) {
                         qwen_glim_dflash2_reset_kv();
                     }
+#if QWEN_HAS_GLIMMER15_DUAL_PIPELINE
+                    if (la_sync_) la_sync_->enqueue_reset_or_trim5(0);
+#endif
 #endif
                 }
                 engine.restored_logits_active_ = false;
@@ -4665,11 +4772,32 @@ struct PrefixCacheHelper {
                         qwen_glim_tail_tap_arm(false);
                     }
                     if (local_df_tap_cnt > 0u && qwen_glim_dflash2_inject_kv) {
+                        const std::int32_t pf_tap_pos_base =
+                            static_cast<std::int32_t>(engine.position_) + static_cast<std::int32_t>(local_df_tap_col_off);
                         (void)qwen_glim_dflash2_inject_kv(
-                            static_cast<std::int32_t>(engine.position_) + static_cast<std::int32_t>(local_df_tap_col_off),
+                            pf_tap_pos_base,
                             local_df_tap_cnt,
                             nullptr,
                             local_df_tap_col_off);
+#if QWEN_HAS_GLIMMER15_DUAL_PIPELINE
+                        if (la_sync_ != nullptr && la_sync_->is_running() &&
+                            qwen_glim_dflash2_read_committed_taps5_f32 != nullptr &&
+                            local_df_tap_cnt <= 512u) {
+                            std::uint32_t pf_cols[512];
+                            for (std::uint32_t ci = 0u; ci < local_df_tap_cnt; ++ci) {
+                                pf_cols[ci] = local_df_tap_col_off + ci;
+                            }
+                            static thread_local std::vector<float> s_pf_taps5;
+                            const std::size_t need_f = std::size_t(local_df_tap_cnt) * 33280ull;
+                            if (s_pf_taps5.size() < need_f) {
+                                try { s_pf_taps5.resize(need_f); } catch (...) {}
+                            }
+                            if (s_pf_taps5.size() >= need_f &&
+                                qwen_glim_dflash2_read_committed_taps5_f32(pf_cols, local_df_tap_cnt, s_pf_taps5.data())) {
+                                la_sync_->enqueue_prefill_inject5(pf_tap_pos_base, local_df_tap_cnt, s_pf_taps5.data());
+                            }
+                        }
+#endif
                     }
                 }
 #endif
@@ -5749,7 +5877,8 @@ struct PrefixCacheHelper {
                     const std::uint32_t ov_bt      = dflash2_block_override & 0xFFu;
                     const std::uint32_t raw_ov_cap = (dflash2_block_override >> 8u) & 0xFFu;
                     const bool force_linear_df     = ((raw_ov_cap & 0x80u) != 0u);
-                    const std::uint32_t ov_cap     = raw_ov_cap & 0x7Fu;
+                    const bool disable_remote_la   = ((raw_ov_cap & 0x40u) != 0u);
+                    const std::uint32_t ov_cap     = raw_ov_cap & 0x3Fu;
                     const std::uint32_t cfg_bt_raw =
                         (ov_bt >= 2u && ov_bt <= 16u)
                             ? ov_bt
@@ -5765,10 +5894,17 @@ struct PrefixCacheHelper {
                         : qwen_api_opt::g_glim_local_dflash2_p_min.load(std::memory_order_relaxed);
                     std::uint32_t df_consec_zero = 0u;
                     std::uint32_t df_cooldown    = 0u;
-                    float         df_acc_ema     = 0.62f;
+                    float         df_acc_ema     = 0.78f;
 
 #if QWEN_HAS_GLIMMER15_DUAL_PIPELINE
+                    const bool use_la_df5 =
+                        !disable_remote_la &&
+                        (lookahead_client != nullptr) &&
+                        lookahead_client->remote_has_dflash2() &&
+                        (qwen_glim_dflash2_read_committed_taps5_f32 != nullptr);
                     const bool use_la =
+                        !disable_remote_la &&
+                        !use_la_df5 &&
                         (lookahead_client != nullptr) &&
                         lookahead_client->is_running() &&
                         (qwen_glim_dflash2_read_committed_eagle_taps_f32 != nullptr);
@@ -5778,14 +5914,47 @@ struct PrefixCacheHelper {
                     std::uint32_t la_prev_acc     = 0u;
                     std::uint32_t la_consec_zero  = 0u;
                     std::uint32_t la_cooldown     = 0u;
-                    float         la_acc_ema      = 0.62f;
+                    float         la_acc_ema      = 0.72f;
                     std::uint32_t la_stg_n        = 0u;
                     std::int32_t  la_stg_pos_base = 0;
                     std::int32_t  la_stg_toks[8]{};
                     std::vector<float> la_stg_h1(use_la ? (8u * 6656u) : 0u);
                     std::vector<float> la_stg_h25(use_la ? (8u * 6656u) : 0u);
                     std::vector<float> la_stg_h51(use_la ? (8u * 6656u) : 0u);
+
+                    std::uint64_t      la_df5_inflight_jid = 0ull;
+                    std::vector<float> la_stg5_taps(use_la_df5 ? (16u * 33280u) : 0u);
+                    if (qwen_glim_tail_tap_set_want_h51) {
+                        qwen_glim_tail_tap_set_want_h51(use_la);
+                    }
+#else
+                    if (qwen_glim_tail_tap_set_want_h51) {
+                        qwen_glim_tail_tap_set_want_h51(false);
+                    }
 #endif
+                    bool          pend_gpu_taps       = false;
+                    std::int32_t  pend_gpu_pos_base   = 0;
+                    std::uint32_t pend_gpu_n          = 0u;
+                    std::uint32_t pend_gpu_cols[16]{};
+                    bool          pend_host5_in_stg5  = false;
+                    std::vector<float> tmp_skip_taps5;
+                    struct DeferredDf2ScopeFlush {
+                        bool *          p_pend;
+                        std::int32_t *  p_pos;
+                        std::uint32_t * p_n;
+                        std::uint32_t * p_cols;
+                        ~DeferredDf2ScopeFlush() {
+                            qwen_api_opt::deferred_local_df2_taps().flush();
+                            if (p_pend && *p_pend && *p_n > 0u) {
+                                *p_pend = false;
+                                if (qwen_glim_dflash2_inject_kv_cols) {
+                                    (void)qwen_glim_dflash2_inject_kv_cols(*p_pos, *p_n, p_cols);
+                                } else if (qwen_glim_dflash2_inject_kv) {
+                                    (void)qwen_glim_dflash2_inject_kv(*p_pos, *p_n, nullptr, 0u);
+                                }
+                            }
+                        }
+                    } df_def_flush_guard{ &pend_gpu_taps, &pend_gpu_pos_base, &pend_gpu_n, pend_gpu_cols };
 
                     while (generated < max_out && std::uint64_t(cur_pos) + 1u <= n_ctx_live) {
                         abort_spec_batch = false;
@@ -5806,13 +5975,11 @@ struct PrefixCacheHelper {
                             sampling.is_pure_greedy() &&
                             !cur_full_logits_mode &&
                             spec_allowed_now;
-                        // Adaptive B=5 <-> B=4 block sizing: during confident code/prose spans (df_acc_ema >= 0.68),
-                        // use B=5 (_c5 verify, 28.15-28.66 tok/s); during high-entropy <|thought|> spans (df_acc_ema < 0.68),
-                        // step down to B=4 (14.4 ms DFlash-2 + _c4 verify) to save 1.85 ms/call!
-                        const std::uint32_t dyn_bt =
-                            (cfg_bt == 5u && ov_cap == 0u && df_acc_ema < 0.68f) ? 4u : cfg_bt;
-                        const std::uint32_t dyn_mv =
-                            (dyn_bt < cfg_bt) ? std::min<std::uint32_t>(3u, cfg_mv) : cfg_mv;
+                        // Keep full B=5 (_c5 verify, max_tot_df=4) active across normal decode so neither Secondary Lookahead's
+                        // free 4-token drafts nor confident 4-token local DFlash-2 blocks are truncated to 3 tokens
+                        // (DFlash-2's per-step p_min gate already self-truncates low-confidence blocks to _c1.._c4 in 0.001 ms!).
+                        const std::uint32_t dyn_bt = cfg_bt;
+                        const std::uint32_t dyn_mv = cfg_mv;
                         const std::uint32_t max_tot_df = allow_tree_df
                             ? std::min<std::uint32_t>({7u, max_rem_draft, dyn_mv})
                             : std::min<std::uint32_t>({max_rem_draft, dyn_bt - 1u, dyn_mv});
@@ -5823,7 +5990,7 @@ struct PrefixCacheHelper {
                         std::uint32_t m_a = 0u;
                         std::uint32_t split_b = 0u, m_b = 0u;
                         std::uint32_t split_c = 0u, m_c = 0u;
-                        // draft_origin: 0 = none, 1 = suffix automaton, 2 = remote .74 GPU lookahead, 3 = local 5L DFlash-2
+                        // draft_origin: 0 = none, 1 = suffix automaton, 2 = secondary GPU lookahead, 3 = local 5L DFlash-2
                         std::uint32_t draft_origin = 0u;
 
                         auto unpack_validated_tree18 = [&](const std::int32_t * t18, std::uint32_t cap_tot) noexcept {
@@ -5873,6 +6040,8 @@ struct PrefixCacheHelper {
                             }
                         };
 
+                        std::int32_t step_cands9[9]{ -1, -1, -1, -1, -1, -1, -1, -1, -1 };
+
                         // 1. Run 0.002 ms multi-order Session Suffix Automaton (single-sequence linear _c2.._c5 on 128K!) FIRST!
                         if (max_rem_draft >= 1u && allow_suffix_cfg &&
                             (!gram_guard.chain || pending_tok != kGlimmerEomTokenId)) {
@@ -5886,11 +6055,59 @@ struct PrefixCacheHelper {
                             }
                             if (m_a > 0u) {
                                 draft_origin = 1u;
+                                std::uint32_t sc_n = 0u;
+                                if (m_a == td_suf.n_a && td_suf.bonus_hint >= 0 && td_suf.bonus_hint < n_vocab) {
+                                    step_cands9[sc_n * 3u + 0u] = 0;
+                                    step_cands9[sc_n * 3u + 1u] = static_cast<std::int32_t>(m_a);
+                                    step_cands9[sc_n * 3u + 2u] = static_cast<std::int32_t>(td_suf.bonus_hint);
+                                    ++sc_n;
+                                }
+                                if (td_suf.alt0_hint >= 0 && td_suf.alt0_hint < n_vocab && sc_n < 3u) {
+                                    step_cands9[sc_n * 3u + 0u] = 0;
+                                    step_cands9[sc_n * 3u + 1u] = 0;
+                                    step_cands9[sc_n * 3u + 2u] = static_cast<std::int32_t>(td_suf.alt0_hint);
+                                    ++sc_n;
+                                }
                             }
                         }
 
 #if QWEN_HAS_GLIMMER15_DUAL_PIPELINE
-                        // 2. Zero-Wait Tier-2 High-Confidence .74 GPU Shortlist Lookahead (~4.8 ms RPC << 55 ms verify -> 0.000 ms wait!)
+                        // 2A. Zero-Wait Dual-BigApp Secondary 2-Stage 5-Layer DFlash-2 Lattice Lookahead (~32 ms RPC << 50 ms verify -> 0.000 ms wait!)
+                        if (use_la_df5 && la_df5_inflight_jid != 0ull) {
+                            if (m_a == 0u && max_tot_df >= 1u && sampling.is_pure_greedy() &&
+                                gram_guard.chain == nullptr && !cur_full_logits_mode) {
+                                if (la_cooldown > 0u) {
+                                    --la_cooldown;
+                                } else {
+                                    std::int32_t la_t18[18]{};
+                                    if (lookahead_client->try_consume_df5(
+                                            la_df5_inflight_jid,
+                                            la_prev_path,
+                                            la_prev_acc,
+                                            static_cast<std::int32_t>(pending_tok),
+                                            la_t18,
+                                            nullptr,
+                                            /*max_wait_us=*/0u)) {
+                                        const std::uint32_t cand_na =
+                                            (la_t18[0] > 0) ? static_cast<std::uint32_t>(la_t18[0]) : 0u;
+                                        // Preempt local DFlash-2 whenever secondary lookahead drafted >=2 tokens, OR drafted 1 high-confidence
+                                        // token when NOT inside a 3..4-token full-accept streak (saving 15.8 ms local DFlash-2!).
+                                        const bool accept_la_df5 =
+                                            (cand_na >= 2u) ||
+                                            (cand_na == 1u && (la_prev_acc < 3u || df_cooldown > 0u || max_tot_df <= 1u));
+                                        if (accept_la_df5) {
+                                            unpack_validated_tree18(la_t18, max_tot_df);
+                                            if (m_a > 0u) {
+                                                draft_origin = 2u;
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            la_df5_inflight_jid = 0ull;
+                        }
+
+                        // 2B. Zero-Wait Tier-2 High-Confidence Secondary Full-202K Eagle1L HASS Autoregressive Lookahead (~12 ms RPC << 50 ms verify -> 0.000 ms wait!)
                         if (use_la && la_inflight_jid != 0ull) {
                             if (m_a == 0u && max_tot_df >= 1u && sampling.is_pure_greedy() &&
                                 gram_guard.chain == nullptr && !cur_full_logits_mode) {
@@ -5918,12 +6135,36 @@ struct PrefixCacheHelper {
                         }
 #endif
 
-                        // 3. When neither Suffix Automaton nor Tier-2 .74 Lookahead matched, run Local 5-Layer DFlash-2 + Root-Rescue Tree!
+                        // 3. When neither Suffix Automaton nor Secondary BigApp Lookahead matched, coalesce any skipped taps & run Local 5-Layer DFlash-2!
                         if (m_a == 0u && max_tot_df >= 1u && sampling.is_pure_greedy() &&
                             gram_guard.chain == nullptr && !cur_full_logits_mode) {
                             if (df_cooldown > 0u) {
                                 --df_cooldown;
                             } else {
+                                if (qwen_api_opt::deferred_local_df2_taps().count > 0u) {
+#if QWEN_HAS_GLIMMER15_DUAL_PIPELINE
+                                    if (pend_gpu_taps && pend_gpu_n > 0u && pend_host5_in_stg5 &&
+                                        la_stg5_taps.size() >= std::size_t(pend_gpu_n) * 33280ull) {
+                                        // Coalesce skipped steps + latest step into ONE single GPU inject_kv submit!
+                                        qwen_api_opt::deferred_local_df2_taps().append(
+                                            pend_gpu_pos_base, pend_gpu_n, la_stg5_taps.data());
+                                        pend_gpu_taps      = false;
+                                        pend_host5_in_stg5 = false;
+                                    }
+#endif
+                                    qwen_api_opt::deferred_local_df2_taps().flush();
+                                }
+                                if (pend_gpu_taps && pend_gpu_n > 0u) {
+                                    if (qwen_glim_dflash2_inject_kv_cols) {
+                                        (void)qwen_glim_dflash2_inject_kv_cols(
+                                            pend_gpu_pos_base, pend_gpu_n, pend_gpu_cols);
+                                    } else {
+                                        (void)qwen_glim_dflash2_inject_kv(
+                                            pend_gpu_pos_base, pend_gpu_n, nullptr, 0u);
+                                    }
+                                    pend_gpu_taps      = false;
+                                    pend_host5_in_stg5 = false;
+                                }
                                 const std::uint32_t eff_df_b = std::min<std::uint32_t>(dyn_bt, 1u + max_rem_draft);
                                 if (allow_tree_df) {
                                     std::int32_t df_t18[18]{};
@@ -5954,10 +6195,43 @@ struct PrefixCacheHelper {
                                 if (m_a > 0u) {
                                     draft_origin = 3u;
                                 } else if (++df_consec_zero >= 2u) {
-                                    df_cooldown = 2u;
+                                    df_cooldown = 1u;
                                     df_consec_zero = 0u;
                                 }
                             }
+                        }
+
+                        // If local DFlash-2 was skipped on this step (Suffix hit, Secondary Lookahead hit, or cooldown),
+                        // stash `pend_gpu_taps` before `llama_process` overwrites `tail_tap_buf` (~1.2 ms GPU submit saved!)
+                        if (pend_gpu_taps && pend_gpu_n > 0u) {
+                            bool stashed = false;
+#if QWEN_HAS_GLIMMER15_DUAL_PIPELINE
+                            if (pend_host5_in_stg5 && la_stg5_taps.size() >= std::size_t(pend_gpu_n) * 33280ull) {
+                                qwen_api_opt::deferred_local_df2_taps().append(
+                                    pend_gpu_pos_base, pend_gpu_n, la_stg5_taps.data());
+                                stashed = true;
+                            }
+#endif
+                            if (!stashed && qwen_glim_dflash2_read_committed_taps5_f32) {
+                                if (tmp_skip_taps5.size() < std::size_t(pend_gpu_n) * 33280ull) {
+                                    tmp_skip_taps5.resize(16u * 33280u);
+                                }
+                                if (qwen_glim_dflash2_read_committed_taps5_f32(
+                                        pend_gpu_cols, pend_gpu_n, tmp_skip_taps5.data())) {
+                                    qwen_api_opt::deferred_local_df2_taps().append(
+                                        pend_gpu_pos_base, pend_gpu_n, tmp_skip_taps5.data());
+                                    stashed = true;
+                                }
+                            }
+                            if (!stashed) {
+                                qwen_api_opt::deferred_local_df2_taps().flush();
+                                if (qwen_glim_dflash2_inject_kv_cols) {
+                                    (void)qwen_glim_dflash2_inject_kv_cols(
+                                        pend_gpu_pos_base, pend_gpu_n, pend_gpu_cols);
+                                }
+                            }
+                            pend_gpu_taps      = false;
+                            pend_host5_in_stg5 = false;
                         }
 
                         // Prune already-masked SWA cells BEFORE seq_cp so seq 1 / seq 2 never retain stale SWA cells!
@@ -5975,8 +6249,31 @@ struct PrefixCacheHelper {
                             spec_allowed_now;
 
 #if QWEN_HAS_GLIMMER15_DUAL_PIPELINE
-                        // Kick off .74's ~3.8 ms GPU Shortlist Lookahead BEFORE `.70`'s ~50 ms 52-layer verification pass!
-                        if (use_la && want_df_now && cur_pos < 2048 && la_stg_n > 0u) {
+                        // Kick off Secondary BigApp 2-Stage 5-Layer DFlash-2 Lattice Lookahead (~32 ms << 50 ms primary verify!)
+                        if (use_la_df5 && want_df_now) {
+                            const std::uint32_t send_na = std::min<std::uint32_t>(4u, m_a);
+                            std::int32_t lq9[9]{
+                                static_cast<std::int32_t>(pending_tok),
+                                static_cast<std::int32_t>(send_na),
+                                (send_na > 0u) ? a_buf[0] : -1,
+                                (send_na > 1u) ? a_buf[1] : -1,
+                                (send_na > 2u) ? a_buf[2] : -1,
+                                (send_na > 3u) ? a_buf[3] : -1,
+                                static_cast<std::int32_t>(split_b),
+                                static_cast<std::int32_t>((m_b > 0u) ? 1u : 0u),
+                                (m_b > 0u) ? b_buf[0] : -1
+                            };
+                            la_df5_inflight_jid = lookahead_client->kickoff_async_df5(
+                                2u, // kDualLa5FlagExactKvLattice
+                                0,
+                                0u,
+                                nullptr,
+                                static_cast<std::int32_t>(step_base_pos),
+                                cfg_bt | (cfg_mv << 8u) | (allow_tree_df ? 0u : (1u << 18u)),
+                                cfg_pmin,
+                                3u,
+                                lq9);
+                        } else if (use_la && want_df_now && cur_pos < 131072 && la_stg_n > 0u) {
                             la_inflight_jid = lookahead_client->kickoff_async(
                                 la_first_kick ? 1u : 0u,
                                 la_stg_pos_base,
@@ -6299,21 +6596,47 @@ struct PrefixCacheHelper {
                         engine.position_ = cur_pos;
 
                         if (want_df_now && n_committed_kv > 0u) {
-                            if (qwen_glim_dflash2_inject_kv_cols) {
-                                (void)qwen_glim_dflash2_inject_kv_cols(
+                            bool deferred_for_la5 = false;
+#if QWEN_HAS_GLIMMER15_DUAL_PIPELINE
+                            if (use_la_df5 && !done_loop && !abort_spec_batch && n_committed_kv <= 16u &&
+                                la_stg5_taps.size() >= std::size_t(n_committed_kv) * 33280ull &&
+                                qwen_glim_dflash2_read_committed_taps5_f32(
+                                    committed_cols,
+                                    n_committed_kv,
+                                    la_stg5_taps.data())) {
+                                pend_gpu_taps      = true;
+                                pend_gpu_pos_base  = static_cast<std::int32_t>(step_base_pos);
+                                pend_gpu_n         = n_committed_kv;
+                                pend_host5_in_stg5 = true;
+                                for (std::uint32_t i = 0u; i < n_committed_kv; ++i) {
+                                    pend_gpu_cols[i] = committed_cols[i];
+                                }
+                                la_prev_path = win_path;
+                                la_prev_acc  = n_acc;
+                                lookahead_client->enqueue_commit_inject5(
                                     static_cast<std::int32_t>(step_base_pos),
                                     n_committed_kv,
-                                    committed_cols);
-                            } else {
-                                (void)qwen_glim_dflash2_inject_kv(
-                                    static_cast<std::int32_t>(step_base_pos),
-                                    n_committed_kv,
-                                    nullptr,
-                                    0u);
+                                    la_stg5_taps.data());
+                                deferred_for_la5 = true;
+                            }
+#endif
+                            if (!deferred_for_la5) {
+                                qwen_api_opt::deferred_local_df2_taps().flush();
+                                if (qwen_glim_dflash2_inject_kv_cols) {
+                                    (void)qwen_glim_dflash2_inject_kv_cols(
+                                        static_cast<std::int32_t>(step_base_pos),
+                                        n_committed_kv,
+                                        committed_cols);
+                                } else {
+                                    (void)qwen_glim_dflash2_inject_kv(
+                                        static_cast<std::int32_t>(step_base_pos),
+                                        n_committed_kv,
+                                        nullptr,
+                                        0u);
+                                }
                             }
 #if QWEN_HAS_GLIMMER15_DUAL_PIPELINE
-                            if (use_la && cur_pos < 2048 && !done_loop && !abort_spec_batch && n_committed_kv <= 8u &&
-                                !(draft_origin == 1u && n_acc >= 3u) &&
+                            if (use_la && cur_pos < 131072 && !done_loop && !abort_spec_batch && n_committed_kv <= 8u &&
                                 qwen_glim_dflash2_read_committed_eagle_taps_f32(
                                     committed_cols,
                                     n_committed_kv,

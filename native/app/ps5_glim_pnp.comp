@@ -22,6 +22,8 @@ layout(push_constant) uniform Parameters {
     uint  d_off;
     float eps1;
     float eps2;
+    uint  tap_enable;
+    uint  tap_off;
 } p;
 
 layout(binding = 0) readonly  buffer XBuf   { float data_x[];   };
@@ -29,6 +31,7 @@ layout(binding = 1) readonly  buffer W1Buf  { float data_w1[];  };
 layout(binding = 2) readonly  buffer RinBuf { float data_rin[]; };
 layout(binding = 3) readonly  buffer W2Buf  { float data_w2[];  };
 layout(binding = 4) writeonly buffer DstBuf { float data_dst[]; };
+layout(binding = 5) writeonly buffer TapBuf { float data_tap[]; };
 
 shared float sumsh1[8];
 shared float sumsh2[8];
@@ -91,12 +94,24 @@ void main() {
     const uint  d0_base = p.d_off + col * 6656u;
 
     float sum2 = 0.0f;
-    [[unroll]] for (uint j = 0u; j < 13u; ++j) {
-        const uint  k = tid + 512u * j;
-        const float u = fma(xv[j] * sc1, data_w1[p.w1_off + k], rv[j]);
-        xv[j] = u;
-        data_dst[d0_base + k] = u;
-        sum2 = fma(u, u, sum2);
+    if (p.tap_enable != 0u) {
+        const uint tap_base = p.tap_off + col * 6656u;
+        [[unroll]] for (uint j = 0u; j < 13u; ++j) {
+            const uint  k = tid + 512u * j;
+            const float u = fma(xv[j] * sc1, data_w1[p.w1_off + k], rv[j]);
+            xv[j] = u;
+            data_dst[d0_base + k] = u;
+            data_tap[tap_base + k] = u;
+            sum2 = fma(u, u, sum2);
+        }
+    } else {
+        [[unroll]] for (uint j = 0u; j < 13u; ++j) {
+            const uint  k = tid + 512u * j;
+            const float u = fma(xv[j] * sc1, data_w1[p.w1_off + k], rv[j]);
+            xv[j] = u;
+            data_dst[d0_base + k] = u;
+            sum2 = fma(u, u, sum2);
+        }
     }
 
     const float sc2     = inversesqrt(reduce512_pass2(sum2) * (1.0f / 6656.0f) + p.eps2);

@@ -43,6 +43,13 @@
 #include <unistd.h>
 #endif
 
+#if defined(__PROSPERO__) || defined(__ORBIS__) || __has_include(<ps5platform/kernel.h>)
+#define GLIMMER15_DUAL_HAS_PS5_DIRECT_MEMORY 1
+#include <ps5platform/kernel.h>
+#else
+#define GLIMMER15_DUAL_HAS_PS5_DIRECT_MEMORY 0
+#endif
+
 #if defined(__ELF__)
 extern "C" bool qwen_glim_vault_drafter_init(const char * runtime_dir) noexcept __attribute__((weak));
 extern "C" void qwen_glim_vault_drafter_reset(std::int32_t trim_len) noexcept __attribute__((weak));
@@ -61,6 +68,23 @@ extern "C" std::uint32_t qwen_glim_vault_drafter_lookahead(
     const std::int32_t * cur_b,
     std::int32_t * out_entries4x12) noexcept __attribute__((weak));
 extern "C" void qwen_glim_vault_drafter_stats(std::uint64_t * out4) noexcept __attribute__((weak));
+extern "C" bool qwen_glim_vault_dflash2_is_ready() noexcept __attribute__((weak));
+extern "C" bool qwen_glim_vault_dflash2_inject(
+    std::uint32_t flags,
+    std::int32_t  pos_base,
+    std::uint32_t n_tok,
+    const float * taps_5x6656) noexcept __attribute__((weak));
+extern "C" std::uint32_t qwen_glim_vault_dflash2_lookahead(
+    std::uint32_t flags,
+    std::int32_t  commit_pos_base,
+    std::uint32_t n_commit,
+    const float * commit_taps_5x6656,
+    std::int32_t  step_base_pos,
+    std::uint32_t block_len_and_cap,
+    float         p_min,
+    std::uint32_t n_cands,
+    const std::int32_t * cands3x3,
+    std::int32_t * out_entries3x30) noexcept __attribute__((weak));
 #endif
 
 namespace glimmer15_dual {
@@ -112,6 +136,10 @@ static constexpr std::uint32_t kDualQ4amBytes     = kDualQ4amFloats * sizeof(flo
 static constexpr std::uint32_t kDualTapFloats     = 3u * kDualEmbdDim;               // 19,968 floats
 static constexpr std::uint32_t kDualTapQ8Blocks   = kDualTapFloats / 32u;            // 624 Q8_0 blocks
 static constexpr std::uint32_t kDualTapQ8Bytes    = kDualTapQ8Blocks * 34u;          // 21,216 B/token
+static constexpr std::uint32_t kDualTap5Floats    = 5u * kDualEmbdDim;               // 33,280 floats ([x_1, x_13, x_25, x_37, x_49])
+static constexpr std::uint32_t kDualTap5Q8Blocks  = kDualTap5Floats / 32u;           // 1,040 Q8_0 blocks
+static constexpr std::uint32_t kDualTap5Q8Bytes   = kDualTap5Q8Blocks * 34u;         // 35,360 B/token
+static constexpr std::uint32_t kDualMaxInject5Batch = 64u;
 
 // Wire commands
 static constexpr std::uint16_t kDualCmdPingStatus   = 1u;
@@ -124,6 +152,8 @@ static constexpr std::uint16_t kDualCmdVaultGet        = 12u;
 static constexpr std::uint16_t kDualCmdVaultDelete     = 13u;
 static constexpr std::uint16_t kDualCmdLookaheadDraft  = 14u;
 static constexpr std::uint16_t kDualCmdLookaheadReset  = 15u;
+static constexpr std::uint16_t kDualCmdLookaheadInject5 = 16u;
+static constexpr std::uint16_t kDualCmdLookaheadDraft5  = 17u;
 
 static constexpr std::uint32_t kDualKvVaultMaxSlots = 32u;
 static constexpr std::size_t   kDualKvVaultMaxBlobBytes = (384ull << 20);
@@ -243,6 +273,18 @@ struct DualLookaheadReqPayloadHdr {
     std::int32_t  cur_b[4];
 };
 static_assert(sizeof(DualLookaheadReqPayloadHdr) == 108, "DualLookaheadReqPayloadHdr must be 108 bytes");
+
+struct DualLookahead5ReqPayloadHdr {
+    std::uint32_t flags;             // bit 0: reset KV ring before commit
+    std::int32_t  commit_pos_base;
+    std::uint32_t n_commit;          // 0..16
+    std::int32_t  step_base_pos;
+    std::uint32_t block_len_and_cap;
+    float         p_min;
+    std::uint32_t n_cands;           // 0..3
+    std::int32_t  cands3x3[9];       // [path, acc, next_pending_tok] x 3
+};
+static_assert(sizeof(DualLookahead5ReqPayloadHdr) == 64, "DualLookahead5ReqPayloadHdr must be 64 bytes");
 #pragma pack(pop)
 
 // =============================================================================
@@ -446,6 +488,24 @@ inline void dequantize_taps_3x6656_q8_0(
             kDualTapFloats,
             dst_f32 + std::size_t(c) * kDualTapFloats);
     }
+}
+
+inline void quantize_taps_5x6656_q8_0(
+    const float * src_5x6656,
+    std::uint32_t tap_count,
+    std::uint8_t * dst_q8) noexcept
+{
+    if (tap_count == 0u) return;
+    quantize_q8_0_span_f32(src_5x6656, tap_count * kDualTap5Floats, dst_q8);
+}
+
+inline void dequantize_taps_5x6656_q8_0(
+    const std::uint8_t * src_q8,
+    std::uint32_t tap_count,
+    float * dst_5x6656) noexcept
+{
+    if (tap_count == 0u) return;
+    dequantize_q8_0_span_f32(src_q8, tap_count * kDualTap5Floats, dst_5x6656);
 }
 
 // =============================================================================
@@ -1417,18 +1477,23 @@ public:
 class RemoteKvVaultStore {
     struct VaultSlot {
         bool           valid      = false;
+        bool           is_direct  = false;
+        std::int64_t   phys       = -1;
         std::uint8_t * ptr        = nullptr;
         std::size_t    map_bytes  = 0u;
         std::size_t    blob_bytes = 0u;
         std::uint64_t  last_used  = 0u;
     };
 
+    static constexpr std::uint64_t kMinDirectVaultReserveBytes = (1024ull << 20); // >= 1,024 MiB Direct-RAM floor
+
     mutable std::mutex mtx_;
     std::array<VaultSlot, kDualKvVaultMaxSlots> slots_{};
     std::uint64_t max_bytes_           = (5632ull << 20);
     std::uint64_t min_free_flex_bytes_ = (1280ull << 20);
     std::uint64_t (*avail_flex_fn_)() noexcept = nullptr;
-    std::uint64_t used_bytes_ = 0u;
+    std::uint64_t used_bytes_        = 0u;
+    std::uint64_t direct_used_bytes_ = 0u;
     std::uint64_t lru_tick_   = 0u;
     std::uint64_t put_calls_  = 0u;
     std::uint64_t get_hits_   = 0u;
@@ -1442,9 +1507,75 @@ class RemoteKvVaultStore {
         return ((n + kGran - 1u) / kGran) * kGran;
     }
 
+    static std::uint64_t query_largest_direct_bytes() noexcept {
+#if GLIMMER15_DUAL_HAS_PS5_DIRECT_MEMORY
+        const auto pool = sceKernelGetDirectMemorySize();
+        std::int64_t start = -1;
+        std::size_t avail = 0u;
+        return (pool > 0 && sceKernelAvailableDirectMemorySize(
+            0, pool, PS5_KERNEL_DIRECT_ALIGNMENT, &start, &avail) == 0) ? avail : 0ull;
+#else
+        return 0ull;
+#endif
+    }
+
+    static std::uint64_t query_total_direct_bytes() noexcept {
+#if GLIMMER15_DUAL_HAS_PS5_DIRECT_MEMORY
+        const auto pool = sceKernelGetDirectMemorySize();
+        if (pool <= 0) return 0ull;
+        struct Span { std::int64_t lo, hi; };
+        Span stk[64];
+        int sp = 0;
+        stk[sp++] = {0, pool};
+        std::uint64_t total = 0ull;
+        int iters = 0;
+        while (sp > 0 && iters++ < 128) {
+            const Span cur = stk[--sp];
+            if (cur.hi - cur.lo < std::int64_t(PS5_KERNEL_DIRECT_ALIGNMENT)) continue;
+            std::int64_t start = -1;
+            std::size_t avail = 0u;
+            if (sceKernelAvailableDirectMemorySize(
+                    cur.lo, cur.hi, PS5_KERNEL_DIRECT_ALIGNMENT, &start, &avail) != 0 ||
+                avail == 0u || start < cur.lo) {
+                continue;
+            }
+            total += avail;
+            const std::int64_t end = start + static_cast<std::int64_t>(avail);
+            if (start > cur.lo && sp < 64) stk[sp++] = {cur.lo, start};
+            if (end < cur.hi && sp < 64)   stk[sp++] = {end, cur.hi};
+        }
+        return total;
+#else
+        return 0ull;
+#endif
+    }
+
+    static bool can_fit_direct_bytes(std::size_t need_map) noexcept {
+#if GLIMMER15_DUAL_HAS_PS5_DIRECT_MEMORY
+        const std::uint64_t largest = query_largest_direct_bytes();
+        if (largest < need_map) return false;
+        const std::uint64_t total = query_total_direct_bytes();
+        return total >= (static_cast<std::uint64_t>(need_map) + kMinDirectVaultReserveBytes);
+#else
+        (void)need_map;
+        return false;
+#endif
+    }
+
     void free_slot_locked(VaultSlot & s) noexcept {
         if (s.ptr && s.map_bytes > 0u) {
-#if !defined(_WIN32)
+#if GLIMMER15_DUAL_HAS_PS5_DIRECT_MEMORY
+            if (s.is_direct) {
+                (void)sceKernelMunmap(s.ptr, s.map_bytes);
+                if (s.phys >= 0) {
+                    (void)sceKernelReleaseDirectMemory(s.phys, s.map_bytes);
+                }
+                if (direct_used_bytes_ >= s.map_bytes) direct_used_bytes_ -= s.map_bytes;
+                else direct_used_bytes_ = 0u;
+            } else {
+                (void)::munmap(s.ptr, s.map_bytes);
+            }
+#elif !defined(_WIN32)
             (void)::munmap(s.ptr, s.map_bytes);
 #else
             delete[] s.ptr;
@@ -1457,6 +1588,11 @@ class RemoteKvVaultStore {
 
     std::uint64_t query_flex_locked() const noexcept {
         return avail_flex_fn_ ? avail_flex_fn_() : std::numeric_limits<std::uint64_t>::max();
+    }
+
+    bool can_fit_any_backing_locked(std::size_t need_map) const noexcept {
+        if (can_fit_direct_bytes(need_map)) return true;
+        return (avail_flex_fn_ == nullptr) || (query_flex_locked() >= need_map + min_free_flex_bytes_);
     }
 
     bool evict_oldest_locked(int avoid_idx) noexcept {
@@ -1543,14 +1679,12 @@ public:
             if (slots_[slot_idx].valid) {
                 free_slot_locked(slots_[slot_idx]);
             }
-            while (used_bytes_ + need_map > max_bytes_ ||
-                   (avail_flex_fn_ != nullptr && query_flex_locked() < need_map + min_free_flex_bytes_)) {
+            while (used_bytes_ + need_map > max_bytes_ || !can_fit_any_backing_locked(need_map)) {
                 if (!evict_oldest_locked(static_cast<int>(slot_idx))) {
                     break;
                 }
             }
-            if (used_bytes_ + need_map > max_bytes_ ||
-                (avail_flex_fn_ != nullptr && query_flex_locked() < need_map + min_free_flex_bytes_)) {
+            if (used_bytes_ + need_map > max_bytes_ || !can_fit_any_backing_locked(need_map)) {
                 // Drain payload cleanly and report miss/oom
                 std::uint8_t drain[65536];
                 std::size_t rem = blob_bytes;
@@ -1564,8 +1698,45 @@ public:
             used_bytes_ += need_map; // reserve quota while receiving
         }
 
-        void * mem = ::mmap(nullptr, need_map, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-        if (mem == MAP_FAILED || mem == nullptr) {
+        void * mem = nullptr;
+        bool   mem_is_direct = false;
+        std::int64_t mem_phys = -1;
+#if GLIMMER15_DUAL_HAS_PS5_DIRECT_MEMORY
+        if (can_fit_direct_bytes(need_map)) {
+            const auto pool = sceKernelGetDirectMemorySize();
+            std::int64_t phys = -1;
+            if (pool > 0 &&
+                sceKernelAllocateDirectMemory(
+                    0, pool, need_map, PS5_KERNEL_DIRECT_ALIGNMENT,
+                    PS5_KERNEL_DIRECT_TYPE_CPU, &phys) == 0 && phys >= 0) {
+                void * daddr = nullptr;
+                if (sceKernelMapDirectMemory(
+                        &daddr, need_map,
+                        PS5_KERNEL_PROT_CPU_READ | PS5_KERNEL_PROT_CPU_WRITE,
+                        0, phys, PS5_KERNEL_DIRECT_ALIGNMENT) == 0 && daddr != nullptr) {
+                    mem = daddr;
+                    mem_is_direct = true;
+                    mem_phys = phys;
+                } else {
+                    (void)sceKernelReleaseDirectMemory(phys, need_map);
+                }
+            }
+        }
+#endif
+        if (mem == nullptr) {
+            bool allow_flex = true;
+            {
+                std::lock_guard<std::mutex> lk(mtx_);
+                allow_flex = (avail_flex_fn_ == nullptr) || (query_flex_locked() >= need_map + min_free_flex_bytes_);
+            }
+            if (allow_flex) {
+                void * maddr = ::mmap(nullptr, need_map, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+                if (maddr != MAP_FAILED && maddr != nullptr) {
+                    mem = maddr;
+                }
+            }
+        }
+        if (mem == nullptr) {
             {
                 std::lock_guard<std::mutex> lk(mtx_);
                 if (used_bytes_ >= need_map) used_bytes_ -= need_map;
@@ -1581,8 +1752,21 @@ public:
             return false;
         }
 
-        if (!recv_all_exact(cfd, mem, blob_bytes)) {
+        auto release_uncommitted_mem = [&]() noexcept {
+#if GLIMMER15_DUAL_HAS_PS5_DIRECT_MEMORY
+            if (mem_is_direct) {
+                (void)sceKernelMunmap(mem, need_map);
+                if (mem_phys >= 0) {
+                    (void)sceKernelReleaseDirectMemory(mem_phys, need_map);
+                }
+                return;
+            }
+#endif
             (void)::munmap(mem, need_map);
+        };
+
+        if (!recv_all_exact(cfd, mem, blob_bytes)) {
+            release_uncommitted_mem();
             std::lock_guard<std::mutex> lk(mtx_);
             if (used_bytes_ >= need_map) used_bytes_ -= need_map;
             else used_bytes_ = 0u;
@@ -1590,8 +1774,8 @@ public:
         }
 
         std::lock_guard<std::mutex> lk(mtx_);
-        if (avail_flex_fn_ != nullptr && query_flex_locked() < (min_free_flex_bytes_ * 3ull) / 4ull) {
-            (void)::munmap(mem, need_map);
+        if (!mem_is_direct && avail_flex_fn_ != nullptr && query_flex_locked() < (min_free_flex_bytes_ * 3ull) / 4ull) {
+            release_uncommitted_mem();
             if (used_bytes_ >= need_map) used_bytes_ -= need_map;
             else used_bytes_ = 0u;
             return false;
@@ -1601,10 +1785,15 @@ public:
             free_slot_locked(dst);
         }
         dst.valid      = true;
+        dst.is_direct  = mem_is_direct;
+        dst.phys       = mem_phys;
         dst.ptr        = static_cast<std::uint8_t *>(mem);
         dst.map_bytes  = need_map;
         dst.blob_bytes = blob_bytes;
         dst.last_used  = ++lru_tick_;
+        if (mem_is_direct) {
+            direct_used_bytes_ += need_map;
+        }
         bytes_rx_     += blob_bytes;
         return true;
     }
@@ -1640,6 +1829,15 @@ public:
         return ok;
     }
 #endif
+
+    std::uint64_t direct_used_bytes() const noexcept {
+        std::lock_guard<std::mutex> lk(mtx_);
+        return direct_used_bytes_;
+    }
+
+    static std::uint64_t available_direct_bytes() noexcept {
+        return query_total_direct_bytes();
+    }
 
     DualKvVaultStatusPayload snapshot_status() const noexcept {
         std::lock_guard<std::mutex> lk(mtx_);
@@ -1754,14 +1952,102 @@ inline bool serve_vault_rpc_one_request(int cfd, RemoteKvVaultStore * store) noe
     }
     if (req.cmd == kDualCmdLookaheadReset) {
         if (req.payload_bytes != 0u) return false;
+        std::int32_t mode_id = 0;
 #if defined(__ELF__)
         if (qwen_glim_vault_drafter_reset) {
             qwen_glim_vault_drafter_reset(req.arg0);
         }
+        if (qwen_glim_vault_dflash2_is_ready && qwen_glim_vault_dflash2_is_ready()) {
+            mode_id = 2;
+        } else if (qwen_glim_vault_drafter_stats) {
+            std::uint64_t vs[4]{};
+            qwen_glim_vault_drafter_stats(vs);
+            mode_id = static_cast<std::int32_t>(vs[0]);
+        }
 #endif
-        DualRpcRespHeader resp{ kDualRespMagic, req.cmd, kDualStatusOk, req.seq_no, 0u, 0, 0, 0u, 0u };
+        DualRpcRespHeader resp{ kDualRespMagic, req.cmd, kDualStatusOk, req.seq_no, 0u, mode_id, 0, 0u, 0u };
         if (!send_all_exact(cfd, &resp, sizeof(resp))) return false;
         store->add_wire_tx(sizeof(resp));
+        return true;
+    }
+    if (req.cmd == kDualCmdLookaheadInject5) {
+        const std::int32_t pos_base = req.arg0;
+        const std::uint32_t n_tok = (req.arg1 > 0) ? static_cast<std::uint32_t>(req.arg1) : 0u;
+        if (pos_base < 0 || n_tok > kDualMaxInject5Batch ||
+            req.payload_bytes != std::size_t(n_tok) * kDualTap5Q8Bytes) {
+            return false;
+        }
+        static thread_local std::vector<std::uint8_t> rx_inj_q8(kDualMaxInject5Batch * kDualTap5Q8Bytes);
+        static thread_local std::vector<float>        inj_f32(kDualMaxInject5Batch * kDualTap5Floats);
+        if (req.payload_bytes > 0u && !recv_all_exact(cfd, rx_inj_q8.data(), req.payload_bytes)) {
+            return false;
+        }
+        store->add_wire_rx(req.payload_bytes);
+        if (n_tok > 0u) {
+            dequantize_taps_5x6656_q8_0(rx_inj_q8.data(), n_tok, inj_f32.data());
+        }
+        bool ok = false;
+#if defined(__ELF__)
+        if (qwen_glim_vault_dflash2_inject) {
+            ok = qwen_glim_vault_dflash2_inject(req.flags, pos_base, n_tok, (n_tok > 0u) ? inj_f32.data() : nullptr);
+        }
+#endif
+        DualRpcRespHeader resp{
+            kDualRespMagic, req.cmd, ok ? kDualStatusOk : kDualStatusMiss,
+            req.seq_no, 0u, ok ? 2 : 0, 0, 0u, 0u
+        };
+        if (!send_all_exact(cfd, &resp, sizeof(resp))) return false;
+        store->add_wire_tx(sizeof(resp));
+        return true;
+    }
+    if (req.cmd == kDualCmdLookaheadDraft5) {
+        if (req.payload_bytes < sizeof(DualLookahead5ReqPayloadHdr) ||
+            req.payload_bytes > sizeof(DualLookahead5ReqPayloadHdr) + 16u * kDualTap5Q8Bytes) {
+            return false;
+        }
+        DualLookahead5ReqPayloadHdr lhdr{};
+        if (!recv_all_exact(cfd, &lhdr, sizeof(lhdr))) return false;
+        const std::size_t rem_q8 = req.payload_bytes - sizeof(lhdr);
+        if (lhdr.n_commit > 16u || rem_q8 != std::size_t(lhdr.n_commit) * kDualTap5Q8Bytes) {
+            return false;
+        }
+        static thread_local std::vector<std::uint8_t> rx5_q8(16u * kDualTap5Q8Bytes);
+        static thread_local std::vector<float>        f32_5taps(16u * kDualTap5Floats);
+        if (rem_q8 > 0u && !recv_all_exact(cfd, rx5_q8.data(), rem_q8)) {
+            return false;
+        }
+        store->add_wire_rx(req.payload_bytes);
+        if (lhdr.n_commit > 0u) {
+            dequantize_taps_5x6656_q8_0(rx5_q8.data(), lhdr.n_commit, f32_5taps.data());
+        }
+        std::int32_t entries3x30[90]{};
+        std::uint32_t n_ent = 0u;
+        std::int32_t mode_id = 0;
+#if defined(__ELF__)
+        if (qwen_glim_vault_dflash2_is_ready && qwen_glim_vault_dflash2_is_ready() &&
+            qwen_glim_vault_dflash2_lookahead) {
+            mode_id = 2;
+            n_ent = qwen_glim_vault_dflash2_lookahead(
+                lhdr.flags,
+                lhdr.commit_pos_base,
+                lhdr.n_commit,
+                (lhdr.n_commit > 0u) ? f32_5taps.data() : nullptr,
+                lhdr.step_base_pos,
+                lhdr.block_len_and_cap,
+                lhdr.p_min,
+                lhdr.n_cands,
+                lhdr.cands3x3,
+                entries3x30);
+        }
+#endif
+        const std::uint32_t pay_b = (n_ent > 0u) ? static_cast<std::uint32_t>(sizeof(entries3x30)) : 0u;
+        DualRpcRespHeader resp{
+            kDualRespMagic, req.cmd, (n_ent > 0u) ? kDualStatusOk : kDualStatusMiss,
+            req.seq_no, pay_b, static_cast<std::int32_t>(n_ent), mode_id, 0u, 0u
+        };
+        if (!send_all_exact(cfd, &resp, sizeof(resp))) return false;
+        if (pay_b > 0u && !send_all_exact(cfd, entries3x30, pay_b)) return false;
+        store->add_wire_tx(sizeof(resp) + pay_b);
         return true;
     }
     if (req.cmd == kDualCmdLookaheadDraft) {
@@ -1828,6 +2114,8 @@ inline void serve_vault_http_once(
     const ssize_t got = ::recv(cfd, req_buf, sizeof(req_buf) - 1u, 0);
     if (got > 0) {
         const DualKvVaultStatusPayload st = store->snapshot_status();
+        const std::uint64_t dir_used  = store->direct_used_bytes();
+        const std::uint64_t dir_avail = RemoteKvVaultStore::available_direct_bytes();
         std::uint64_t vd_st[4]{0ull, 0ull, 0ull, 0ull};
 #if defined(__ELF__)
         if (qwen_glim_vault_drafter_stats) {
@@ -1835,22 +2123,25 @@ inline void serve_vault_http_once(
         }
 #endif
         const double up_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_boot).count();
-        char body[1792];
+        char body[1920];
         const int body_len = std::snprintf(
             body, sizeof(body),
             "{\"status\":\"ok\",\"state\":\"READY\",\"ready\":true,\"busy\":false,"
             "\"title_id\":\"PPSA99195\",\"model\":\"muse-glimmer-1.5-30b\",\"n_ctx\":131072,"
             "\"pipeline_role\":\"kv_vault\",\"rpc_port\":%d,\"uptime_s\":%.3f,"
-            "\"kv_vault\":{\"max_bytes\":%llu,\"used_bytes\":%llu,\"available_flexible_bytes\":%llu,"
+            "\"kv_vault\":{\"max_bytes\":%llu,\"used_bytes\":%llu,\"direct_used_bytes\":%llu,"
+            "\"available_direct_bytes\":%llu,\"available_flexible_bytes\":%llu,"
             "\"active_slots\":%u,\"max_slots\":%u,\"put_calls\":%llu,\"get_hits\":%llu,"
             "\"get_misses\":%llu,\"evictions\":%llu,\"bytes_rx\":%llu,\"bytes_tx\":%llu},"
-            "\"vault_gpu_drafter\":{\"ready\":%s,\"lookahead_calls\":%llu,\"lookahead_entries\":%llu,\"lookahead_us\":%llu},"
+            "\"vault_gpu_drafter\":{\"ready\":%s,\"lookahead_calls\":%llu,\"lookahead_entries\":%llu,\"lookahead_us\":%llu,\"engine\":\"%s\"},"
             "\"extra\":{\"title_id\":\"PPSA99195\",\"n_ctx\":131072,\"pipeline_role\":\"kv_vault\","
             "\"profile\":\"profile_remote_kv_vault\"}}\n",
             rpc_port,
             up_s,
             static_cast<unsigned long long>(st.max_bytes),
             static_cast<unsigned long long>(st.used_bytes),
+            static_cast<unsigned long long>(dir_used),
+            static_cast<unsigned long long>(dir_avail),
             static_cast<unsigned long long>(st.avail_flex_bytes),
             st.active_slots,
             st.max_slots,
@@ -1863,7 +2154,8 @@ inline void serve_vault_http_once(
             vd_st[0] ? "true" : "false",
             static_cast<unsigned long long>(vd_st[1]),
             static_cast<unsigned long long>(vd_st[2]),
-            static_cast<unsigned long long>(vd_st[3]));
+            static_cast<unsigned long long>(vd_st[3]),
+            (vd_st[0] == 2ull) ? "dflash2_5l" : (vd_st[0] ? "eagle1l" : "none"));
         const int safe_blen = (body_len > 0 && body_len < static_cast<int>(sizeof(body))) ? body_len : 0;
         char hdr[384];
         const int hdr_len = std::snprintf(
@@ -2355,10 +2647,18 @@ public:
     }
 };
 
-// Dedicated Non-Blocking Background Lookahead RPC Coordinator (.70 -> .74:8089):
-// Runs `.74`'s Full-202,048-Vocab Eagle1L GPU Lookahead CONCURRENTLY during `.70`'s ~50 ms 52-layer verification pass!
+// Dedicated Non-Blocking Background Lookahead RPC Coordinator (Primary -> Secondary :8089):
+// Runs the Secondary Console's 5-Layer DFlash-2 / Eagle1L GPU Lookahead CONCURRENTLY during the Primary Console's ~50 ms 52-layer verification pass!
 class AsyncLookaheadClient {
 #if !defined(_WIN32)
+    struct Sync5Op {
+        bool                     is_reset_or_trim = false;
+        std::int32_t             arg_pos = 0; // trim_len (<=0 = full reset) OR pos_base
+        std::uint32_t            n_tok   = 0u;
+        std::uint16_t            flags   = 0u;
+        std::vector<std::uint8_t> q8_bytes;
+    };
+
     std::string             peer_host_;
     int                     peer_port_ = 8089;
     std::mutex              mtx_;
@@ -2370,16 +2670,32 @@ class AsyncLookaheadClient {
     bool                    running_   = false;
     bool                    stop_      = false;
     bool                    remote_gpu_unavailable_ = false;
+    std::atomic<int>        remote_engine_mode_{-1}; // -1 = unprobed, 0 = none, 1 = Eagle1L, 2 = BigApp 5L DFlash-2
 
+    std::vector<Sync5Op>       sync5_queue_;
     std::uint64_t              queued_job_id_ = 0ull;
     std::uint64_t              done_job_id_   = 0ull;
+    bool                       pending_is_df5_ = false;
+
+    // Legacy 3-tap Eagle1L payload
     DualLookaheadReqPayloadHdr pending_hdr_{};
     std::vector<float>         pending_h1_;
     std::vector<float>         pending_h25_;
     std::vector<float>         pending_h51_;
 
+    // BigApp 5-tap 5-Layer DFlash-2 Multi-Outcome payload
+    DualLookahead5ReqPayloadHdr pending_hdr5_{};
+    std::vector<std::uint8_t>   pending_q8_5_;
+    bool                        has_pending_commit5_f32_ = false;
+    std::int32_t                pending_commit5_pos_     = 0;
+    std::uint32_t               pending_commit5_n_       = 0u;
+    std::vector<float>          pending_commit5_f32_;
+
     std::uint32_t              ready_n_entries_ = 0u;
     std::array<std::int32_t, 48> ready_entries_{};
+    std::uint32_t              ready_n_entries5_ = 0u;
+    bool                       ready_is_lattice4_ = false;
+    std::array<std::int32_t, 90> ready_entries5_{};
 
     void close_fd() noexcept {
         if (fd_ >= 0) {
@@ -2393,34 +2709,214 @@ class AsyncLookaheadClient {
         if (peer_host_.empty() || peer_port_ <= 0) return false;
         fd_ = connect_tcp_nodelay(peer_host_, peer_port_);
         if (fd_ >= 0) {
-            configure_vault_client_timeouts(fd_, 400);
+            configure_vault_client_timeouts(fd_, 1500);
+            if (remote_engine_mode_.load(std::memory_order_acquire) < 0) {
+                DualRpcReqHeader preq{};
+                preq.magic  = kDualReqMagic;
+                preq.cmd    = kDualCmdLookaheadReset;
+                preq.seq_no = ++seq_no_;
+                preq.arg0   = 0;
+                DualRpcRespHeader presp{};
+                if (send_all_exact(fd_, &preq, sizeof(preq)) &&
+                    recv_all_exact(fd_, &presp, sizeof(presp)) &&
+                    presp.magic == kDualRespMagic &&
+                    presp.cmd == kDualCmdLookaheadReset) {
+                    remote_engine_mode_.store(presp.res0, std::memory_order_release);
+                } else {
+                    close_fd();
+                    return false;
+                }
+            }
             return true;
         }
         return false;
     }
 
+    void execute_sync5_op(const Sync5Op & op) noexcept {
+        if (remote_gpu_unavailable_ || !ensure_fd()) return;
+        if (op.is_reset_or_trim) {
+            DualRpcReqHeader req{};
+            req.magic  = kDualReqMagic;
+            req.cmd    = kDualCmdLookaheadReset;
+            req.seq_no = ++seq_no_;
+            req.arg0   = op.arg_pos;
+            DualRpcRespHeader resp{};
+            if (send_all_exact(fd_, &req, sizeof(req)) &&
+                recv_all_exact(fd_, &resp, sizeof(resp)) &&
+                resp.magic == kDualRespMagic &&
+                resp.cmd == kDualCmdLookaheadReset) {
+                if (resp.res0 >= 0) {
+                    remote_engine_mode_.store(resp.res0, std::memory_order_release);
+                }
+            } else {
+                close_fd();
+            }
+            return;
+        }
+        if (remote_engine_mode_.load(std::memory_order_acquire) != 2) {
+            return;
+        }
+        DualRpcReqHeader req{};
+        req.magic         = kDualReqMagic;
+        req.cmd           = kDualCmdLookaheadInject5;
+        req.flags         = op.flags;
+        req.seq_no        = ++seq_no_;
+        req.payload_bytes = static_cast<std::uint32_t>(op.q8_bytes.size());
+        req.arg0          = op.arg_pos;
+        req.arg1          = static_cast<std::int32_t>(op.n_tok);
+        DualRpcRespHeader resp{};
+        if (!send_all_exact(fd_, &req, sizeof(req)) ||
+            (!op.q8_bytes.empty() && !send_all_exact(fd_, op.q8_bytes.data(), op.q8_bytes.size())) ||
+            !recv_all_exact(fd_, &resp, sizeof(resp)) ||
+            resp.magic != kDualRespMagic ||
+            resp.cmd != kDualCmdLookaheadInject5) {
+            close_fd();
+        }
+    }
+
     void worker_loop() noexcept {
-        DualLookaheadReqPayloadHdr loc_hdr{};
-        std::vector<float>         loc_h1(8u * kDualEmbdDim);
-        std::vector<float>         loc_h25(8u * kDualEmbdDim);
-        std::vector<float>         loc_h51(8u * kDualEmbdDim);
-        std::vector<std::uint8_t>  loc_q8(8u * kDualTapQ8Bytes);
+        DualLookaheadReqPayloadHdr  loc_hdr{};
+        DualLookahead5ReqPayloadHdr loc_hdr5{};
+        std::vector<float>          loc_h1(8u * kDualEmbdDim);
+        std::vector<float>          loc_h25(8u * kDualEmbdDim);
+        std::vector<float>          loc_h51(8u * kDualEmbdDim);
+        std::vector<std::uint8_t>   loc_q8(8u * kDualTapQ8Bytes);
+        std::vector<std::uint8_t>   loc_q8_5(16u * kDualTap5Q8Bytes);
+        std::vector<float>          loc_commit5_f32(16u * kDualTap5Floats);
+        std::vector<Sync5Op>        loc_syncs;
+
+        // Immediately probe the secondary PS5 on worker startup so Request #1 and /api/status see dflash2_5l!
+        (void)ensure_fd();
+
         for (;;) {
             std::uint64_t jid = 0ull;
-            std::size_t   q8_len = 0u;
+            bool          is_df5 = false;
+            std::size_t   q8_5_len = 0u;
+            bool          have_fast_commit5 = false;
+            std::int32_t  fast_commit5_pos  = 0;
+            std::uint32_t fast_commit5_n    = 0u;
+            loc_syncs.clear();
             {
                 std::unique_lock<std::mutex> lk(mtx_);
-                cv_work_.wait(lk, [&]() { return stop_ || (queued_job_id_ > done_job_id_); });
+                cv_work_.wait(lk, [&]() {
+                    return stop_ || !sync5_queue_.empty() || has_pending_commit5_f32_ || (queued_job_id_ > done_job_id_);
+                });
                 if (stop_) break;
-                jid = queued_job_id_;
-                loc_hdr = pending_hdr_;
-                const std::size_t f_bytes = std::size_t(loc_hdr.n_commit) * kDualEmbdDim * sizeof(float);
-                if (f_bytes > 0u && pending_h1_.size() * sizeof(float) >= f_bytes) {
-                    std::memcpy(loc_h1.data(),  pending_h1_.data(),  f_bytes);
-                    std::memcpy(loc_h25.data(), pending_h25_.data(), f_bytes);
-                    std::memcpy(loc_h51.data(), pending_h51_.data(), f_bytes);
+                if (!sync5_queue_.empty()) {
+                    loc_syncs.swap(sync5_queue_);
+                }
+                if (has_pending_commit5_f32_) {
+                    have_fast_commit5 = true;
+                    fast_commit5_pos  = pending_commit5_pos_;
+                    fast_commit5_n    = pending_commit5_n_;
+                    const std::size_t fn = std::size_t(fast_commit5_n) * kDualTap5Floats;
+                    if (loc_commit5_f32.size() < fn) loc_commit5_f32.resize(fn);
+                    std::memcpy(loc_commit5_f32.data(), pending_commit5_f32_.data(), fn * sizeof(float));
+                    has_pending_commit5_f32_ = false;
+                    pending_commit5_n_       = 0u;
+                }
+                if (queued_job_id_ > done_job_id_) {
+                    jid    = queued_job_id_;
+                    is_df5 = pending_is_df5_;
+                    if (is_df5) {
+                        loc_hdr5 = pending_hdr5_;
+                        q8_5_len = std::size_t(loc_hdr5.n_commit) * kDualTap5Q8Bytes;
+                        if (q8_5_len > 0u && pending_q8_5_.size() >= q8_5_len) {
+                            if (loc_q8_5.size() < q8_5_len) loc_q8_5.resize(q8_5_len);
+                            std::memcpy(loc_q8_5.data(), pending_q8_5_.data(), q8_5_len);
+                        }
+                    } else {
+                        loc_hdr = pending_hdr_;
+                        const std::size_t f_bytes = std::size_t(loc_hdr.n_commit) * kDualEmbdDim * sizeof(float);
+                        if (f_bytes > 0u && pending_h1_.size() * sizeof(float) >= f_bytes) {
+                            std::memcpy(loc_h1.data(),  pending_h1_.data(),  f_bytes);
+                            std::memcpy(loc_h25.data(), pending_h25_.data(), f_bytes);
+                            std::memcpy(loc_h51.data(), pending_h51_.data(), f_bytes);
+                        }
+                    }
                 }
             }
+
+            for (const auto & sop : loc_syncs) {
+                execute_sync5_op(sop);
+            }
+            if (have_fast_commit5 && fast_commit5_n > 0u && fast_commit5_n <= 16u) {
+                // Quantize on idle background Zen 2 worker core (0.000 ms on primary decode thread!)
+                const std::size_t c_q8_len = std::size_t(fast_commit5_n) * kDualTap5Q8Bytes;
+                if (jid != 0ull && is_df5 && loc_hdr5.n_commit == 0u) {
+                    // Coalesce into simultaneous LookaheadDraft5 RPC when Suffix/Lookahead hit skipped local DFlash-2!
+                    if (loc_q8_5.size() < c_q8_len) loc_q8_5.resize(c_q8_len);
+                    quantize_taps_5x6656_q8_0(loc_commit5_f32.data(), fast_commit5_n, loc_q8_5.data());
+                    loc_hdr5.commit_pos_base = fast_commit5_pos;
+                    loc_hdr5.n_commit        = fast_commit5_n;
+                    q8_5_len                 = c_q8_len;
+                } else {
+                    // Stream & inject on secondary GPU immediately in parallel with primary local DFlash-2 pass!
+                    Sync5Op fast_op{};
+                    fast_op.is_reset_or_trim = false;
+                    fast_op.arg_pos          = fast_commit5_pos;
+                    fast_op.n_tok            = fast_commit5_n;
+                    fast_op.q8_bytes.resize(c_q8_len);
+                    quantize_taps_5x6656_q8_0(loc_commit5_f32.data(), fast_commit5_n, fast_op.q8_bytes.data());
+                    execute_sync5_op(fast_op);
+                }
+            }
+            if (jid == 0ull) {
+                cv_done_.notify_all();
+                continue;
+            }
+
+            if (is_df5) {
+                std::uint32_t got_entries5 = 0u;
+                std::array<std::int32_t, 90> loc_ent5{};
+                if (!remote_gpu_unavailable_ && ensure_fd() &&
+                    remote_engine_mode_.load(std::memory_order_acquire) == 2) {
+                    DualRpcReqHeader req{};
+                    req.magic         = kDualReqMagic;
+                    req.cmd           = kDualCmdLookaheadDraft5;
+                    req.seq_no        = ++seq_no_;
+                    req.payload_bytes = static_cast<std::uint32_t>(sizeof(loc_hdr5) + q8_5_len);
+
+                    bool ok = send_all_exact(fd_, &req, sizeof(req)) &&
+                              send_all_exact(fd_, &loc_hdr5, sizeof(loc_hdr5)) &&
+                              (q8_5_len == 0u || send_all_exact(fd_, loc_q8_5.data(), q8_5_len));
+                    DualRpcRespHeader resp{};
+                    if (ok &&
+                        recv_all_exact(fd_, &resp, sizeof(resp)) &&
+                        resp.magic == kDualRespMagic &&
+                        resp.cmd == kDualCmdLookaheadDraft5 &&
+                        resp.seq_no == req.seq_no) {
+                        if (resp.res1 > 0) {
+                            remote_engine_mode_.store(resp.res1, std::memory_order_release);
+                        }
+                        if (resp.status == kDualStatusOk && resp.payload_bytes == sizeof(loc_ent5) &&
+                            resp.res0 > 0 && resp.res0 <= 4) {
+                            if (recv_all_exact(fd_, loc_ent5.data(), sizeof(loc_ent5))) {
+                                got_entries5 = static_cast<std::uint32_t>(resp.res0);
+                            } else {
+                                close_fd();
+                            }
+                        } else if (resp.payload_bytes > 0u) {
+                            close_fd();
+                        }
+                    } else {
+                        close_fd();
+                    }
+                }
+                {
+                    std::lock_guard<std::mutex> lk(mtx_);
+                    if (jid >= done_job_id_) {
+                        done_job_id_        = jid;
+                        ready_n_entries5_   = got_entries5;
+                        ready_is_lattice4_  = ((loc_hdr5.flags & 2u) != 0u);
+                        ready_entries5_     = loc_ent5;
+                    }
+                }
+                cv_done_.notify_all();
+                continue;
+            }
+
+            std::size_t q8_len = 0u;
             if (loc_hdr.n_commit > 0u) {
                 quantize_taps_3x6656_q8_0(loc_h1.data(), loc_h25.data(), loc_h51.data(), 0u, loc_hdr.n_commit, loc_q8.data());
                 q8_len = std::size_t(loc_hdr.n_commit) * kDualTapQ8Bytes;
@@ -2488,7 +2984,6 @@ public:
 #if !defined(_WIN32)
         shutdown();
         if (host.empty() || port <= 0 || port > 65535) return false;
-        // Probe /api/status or ping once lazily in worker; start background overlap thread immediately
         {
             std::lock_guard<std::mutex> lk(mtx_);
             peer_host_ = host;
@@ -2496,15 +2991,25 @@ public:
             pending_h1_.resize(8u * kDualEmbdDim);
             pending_h25_.resize(8u * kDualEmbdDim);
             pending_h51_.resize(8u * kDualEmbdDim);
+            pending_q8_5_.resize(16u * kDualTap5Q8Bytes);
+            pending_commit5_f32_.resize(16u * kDualTap5Floats);
+            has_pending_commit5_f32_ = false;
+            pending_commit5_n_       = 0u;
+            sync5_queue_.clear();
             stop_ = false;
             running_ = true;
             remote_gpu_unavailable_ = false;
+            remote_engine_mode_.store(-1, std::memory_order_relaxed);
             queued_job_id_ = 0ull;
             done_job_id_   = 0ull;
-            ready_n_entries_ = 0u;
+            pending_is_df5_ = false;
+            ready_n_entries_  = 0u;
+            ready_n_entries5_ = 0u;
         }
         try {
             worker_ = std::thread(&AsyncLookaheadClient::worker_loop, this);
+            // Trigger immediate non-blocking probe of remote drafter engine mode (`2` = BigApp 5L DFlash-2)
+            enqueue_reset_or_trim5(0);
             return true;
         } catch (...) {
             running_ = false;
@@ -2535,6 +3040,224 @@ public:
 #if !defined(_WIN32)
         return running_ && !remote_gpu_unavailable_;
 #else
+        return false;
+#endif
+    }
+
+    bool remote_has_dflash2() const noexcept {
+#if !defined(_WIN32)
+        return is_running() && (remote_engine_mode_.load(std::memory_order_acquire) == 2);
+#else
+        return false;
+#endif
+    }
+
+    void enqueue_reset_or_trim5(std::int32_t trim_len) noexcept {
+#if !defined(_WIN32)
+        if (!is_running()) return;
+        {
+            std::lock_guard<std::mutex> lk(mtx_);
+            if (trim_len <= 0) {
+                sync5_queue_.clear();
+                has_pending_commit5_f32_ = false;
+                pending_commit5_n_       = 0u;
+            }
+            Sync5Op op{};
+            op.is_reset_or_trim = true;
+            op.arg_pos = trim_len;
+            try {
+                sync5_queue_.push_back(std::move(op));
+            } catch (...) {
+                return;
+            }
+        }
+        cv_work_.notify_one();
+#else
+        (void)trim_len;
+#endif
+    }
+
+    void enqueue_prefill_inject5(
+        std::int32_t  pos_base,
+        std::uint32_t n_tok,
+        const float * taps_5x6656) noexcept
+    {
+#if !defined(_WIN32)
+        if (!is_running() || pos_base < 0 || n_tok == 0u || !taps_5x6656) return;
+        const int rmode = remote_engine_mode_.load(std::memory_order_acquire);
+        if (rmode == 0 || rmode == 1) return; // Only stream 5-tap prefill chunks when remote is 5L DFlash-2 (or still probing)
+        for (std::uint32_t off = 0u; off < n_tok; off += kDualMaxInject5Batch) {
+            const std::uint32_t m = std::min<std::uint32_t>(kDualMaxInject5Batch, n_tok - off);
+            Sync5Op op{};
+            op.is_reset_or_trim = false;
+            op.arg_pos = pos_base + static_cast<std::int32_t>(off);
+            op.n_tok   = m;
+            try {
+                op.q8_bytes.resize(std::size_t(m) * kDualTap5Q8Bytes);
+            } catch (...) {
+                return;
+            }
+            quantize_taps_5x6656_q8_0(
+                taps_5x6656 + std::size_t(off) * kDualTap5Floats,
+                m,
+                op.q8_bytes.data());
+            {
+                std::lock_guard<std::mutex> lk(mtx_);
+                try {
+                    sync5_queue_.push_back(std::move(op));
+                } catch (...) {
+                    return;
+                }
+            }
+            cv_work_.notify_one();
+        }
+#else
+        (void)pos_base; (void)n_tok; (void)taps_5x6656;
+#endif
+    }
+
+    void enqueue_commit_inject5(
+        std::int32_t  pos_base,
+        std::uint32_t n_tok,
+        const float * taps_5x6656) noexcept
+    {
+#if !defined(_WIN32)
+        if (!remote_has_dflash2() || pos_base < 0 || n_tok == 0u || n_tok > 16u || !taps_5x6656) return;
+        {
+            std::lock_guard<std::mutex> lk(mtx_);
+            if (has_pending_commit5_f32_ && pending_commit5_n_ > 0u) {
+                // Flush any unconsumed prior commit into sync5_queue_ so sequence order is strictly preserved
+                Sync5Op prev_op{};
+                prev_op.is_reset_or_trim = false;
+                prev_op.arg_pos          = pending_commit5_pos_;
+                prev_op.n_tok            = pending_commit5_n_;
+                try {
+                    prev_op.q8_bytes.resize(std::size_t(pending_commit5_n_) * kDualTap5Q8Bytes);
+                    quantize_taps_5x6656_q8_0(pending_commit5_f32_.data(), pending_commit5_n_, prev_op.q8_bytes.data());
+                    sync5_queue_.push_back(std::move(prev_op));
+                } catch (...) {}
+                has_pending_commit5_f32_ = false;
+                pending_commit5_n_       = 0u;
+            }
+            const std::size_t fn = std::size_t(n_tok) * kDualTap5Floats;
+            if (pending_commit5_f32_.size() < fn) return;
+            std::memcpy(pending_commit5_f32_.data(), taps_5x6656, fn * sizeof(float));
+            pending_commit5_pos_     = pos_base;
+            pending_commit5_n_       = n_tok;
+            has_pending_commit5_f32_ = true;
+        }
+        cv_work_.notify_one();
+#else
+        (void)pos_base; (void)n_tok; (void)taps_5x6656;
+#endif
+    }
+
+    std::uint64_t kickoff_async_df5(
+        std::uint32_t flags,
+        std::int32_t  commit_pos_base,
+        std::uint32_t n_commit,
+        const float * commit_taps_5x6656,
+        std::int32_t  step_base_pos,
+        std::uint32_t block_len_and_cap,
+        float         p_min,
+        std::uint32_t n_cands,
+        const std::int32_t * cands3x3) noexcept
+    {
+#if !defined(_WIN32)
+        if (!remote_has_dflash2() || n_commit > 16u || (n_commit > 0u && !commit_taps_5x6656) ||
+            n_cands > 3u || (n_cands > 0u && !cands3x3)) {
+            return 0ull;
+        }
+        DualLookahead5ReqPayloadHdr hdr{};
+        hdr.flags             = flags;
+        hdr.commit_pos_base   = commit_pos_base;
+        hdr.n_commit          = n_commit;
+        hdr.step_base_pos     = step_base_pos;
+        hdr.block_len_and_cap = block_len_and_cap;
+        hdr.p_min             = p_min;
+        hdr.n_cands           = n_cands;
+        for (std::uint32_t i = 0u; i < 9u; ++i) {
+            hdr.cands3x3[i] = (cands3x3 && (i < n_cands * 3u)) ? cands3x3[i] : -1;
+        }
+
+        // Quantize `n_commit` 5-tap vectors using AVX2+F16C (~0.10 ms) right before waking worker
+        std::uint8_t local_q8[16u * kDualTap5Q8Bytes];
+        const std::size_t q8_bytes = std::size_t(n_commit) * kDualTap5Q8Bytes;
+        if (n_commit > 0u) {
+            quantize_taps_5x6656_q8_0(commit_taps_5x6656, n_commit, local_q8);
+        }
+
+        std::uint64_t jid = 0ull;
+        {
+            std::lock_guard<std::mutex> lk(mtx_);
+            if (pending_q8_5_.size() < q8_bytes) {
+                try { pending_q8_5_.resize(q8_bytes); } catch (...) { return 0ull; }
+            }
+            if (q8_bytes > 0u) {
+                std::memcpy(pending_q8_5_.data(), local_q8, q8_bytes);
+            }
+            pending_hdr5_   = hdr;
+            pending_is_df5_ = true;
+            jid = ++queued_job_id_;
+        }
+        sent_jobs.fetch_add(1u, std::memory_order_relaxed);
+        cv_work_.notify_one();
+        return jid;
+#else
+        (void)flags; (void)commit_pos_base; (void)n_commit; (void)commit_taps_5x6656;
+        (void)step_base_pos; (void)block_len_and_cap; (void)p_min; (void)n_cands; (void)cands3x3;
+        return 0ull;
+#endif
+    }
+
+    bool try_consume_df5(
+        std::uint64_t expected_job_id,
+        std::uint32_t actual_path,
+        std::uint32_t actual_acc,
+        std::int32_t  actual_next_pending,
+        std::int32_t * out_tree18,
+        std::int32_t * out_next_cands9,
+        std::uint32_t max_wait_us = 0u) noexcept
+    {
+#if !defined(_WIN32)
+        if (!running_ || expected_job_id == 0ull || !out_tree18) return false;
+        std::unique_lock<std::mutex> lk(mtx_);
+        if (done_job_id_ < expected_job_id && max_wait_us > 0u) {
+            cv_done_.wait_for(lk, std::chrono::microseconds(max_wait_us), [&]() {
+                return stop_ || done_job_id_ >= expected_job_id;
+            });
+        }
+        if (done_job_id_ != expected_job_id || ready_n_entries5_ == 0u) {
+            return false;
+        }
+        ready_hits.fetch_add(1u, std::memory_order_relaxed);
+        const std::uint32_t max_e  = ready_is_lattice4_ ? 4u : 3u;
+        const std::uint32_t stride = ready_is_lattice4_ ? 21u : 30u;
+        for (std::uint32_t e = 0u; e < ready_n_entries5_ && e < max_e; ++e) {
+            const std::int32_t * ent = ready_entries5_.data() + e * stride;
+            if (static_cast<std::uint32_t>(ent[0]) == actual_path &&
+                static_cast<std::uint32_t>(ent[1]) == actual_acc &&
+                ent[2] == actual_next_pending &&
+                ent[3] >= 1 && ent[3] <= 7) {
+                std::memcpy(out_tree18, ent + 3u, 18u * sizeof(std::int32_t));
+                if (out_next_cands9) {
+                    if (ready_is_lattice4_) {
+                        for (std::uint32_t i = 0u; i < 9u; ++i) out_next_cands9[i] = -1;
+                    } else {
+                        std::memcpy(out_next_cands9, ent + 21u, 9u * sizeof(std::int32_t));
+                    }
+                }
+                const std::uint32_t na = static_cast<std::uint32_t>(ent[3]);
+                const std::uint32_t nb = (ent[3 + 9] > 0) ? static_cast<std::uint32_t>(ent[3 + 9]) : 0u;
+                table_matches.fetch_add(1u, std::memory_order_relaxed);
+                drafted_tokens.fetch_add(na + nb, std::memory_order_relaxed);
+                return true;
+            }
+        }
+        return false;
+#else
+        (void)expected_job_id; (void)actual_path; (void)actual_acc;
+        (void)actual_next_pending; (void)out_tree18; (void)out_next_cands9; (void)max_wait_us;
         return false;
 #endif
     }
@@ -2585,7 +3308,8 @@ public:
             std::memcpy(pending_h1_.data(),  h1_f32,  f_cnt * sizeof(float));
             std::memcpy(pending_h25_.data(), h25_f32, f_cnt * sizeof(float));
             std::memcpy(pending_h51_.data(), h51_f32, f_cnt * sizeof(float));
-            pending_hdr_ = hdr;
+            pending_hdr_    = hdr;
+            pending_is_df5_ = false;
             jid = ++queued_job_id_;
         }
         sent_jobs.fetch_add(1u, std::memory_order_relaxed);
