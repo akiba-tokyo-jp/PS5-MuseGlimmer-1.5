@@ -1908,6 +1908,234 @@ class Glimmer15Phase5FusionAndSpeculativeTest(unittest.TestCase):
             rr_s = subprocess.run([str(exe_scalar)], capture_output=True, text=True)
             self.assertEqual(rr_s.returncode, 0, rr_s.stderr)
 
+    def test_plans_abc_iq4nl_lds_lut_df2_gpu_pairwise_and_ctree5_nb2_rpc(self) -> None:
+        cxx = shutil.which("clang++") or shutil.which("g++")
+        if not cxx:
+            self.skipTest("Host C++20 compiler not available")
+
+        with tempfile.TemporaryDirectory() as td:
+            src = Path(td) / "plans_abc_probe.cpp"
+            exe = Path(td) / "plans_abc_probe"
+            src.write_text(
+                r'''
+                #define GLIMMER15_NATIVE_TITLE 1
+                #include "glimmer15_dual_pipeline.h"
+                #include "immutable_row_cache.h"
+                #include <cassert>
+                #include <cmath>
+                #include <cstdint>
+                #include <cstring>
+                #include <random>
+                #include <thread>
+                #include <vector>
+
+                using namespace glimmer15_dual;
+
+                static constexpr int8_t kIq4nlRef[16] = {
+                    -127, -104, -83, -65, -49, -35, -22, -10,
+                       1,   13,  25,  38,  53,  69,  89, 113
+                };
+
+                int main() {
+                    // 1. Plan B: Verify 256-entry 2-nibble packed FP16x2 LUT is 0-ULP exact vs scalar iq4nl_val
+                    uint32_t lut[256]{};
+                    for (uint32_t b = 0; b < 256u; ++b) {
+                        const uint16_t lo_h = fp32_to_fp16_scalar(static_cast<float>(kIq4nlRef[b & 15u]));
+                        const uint16_t hi_h = fp32_to_fp16_scalar(static_cast<float>(kIq4nlRef[b >> 4u]));
+                        lut[b] = static_cast<uint32_t>(lo_h) | (static_cast<uint32_t>(hi_h) << 16u);
+                    }
+                    for (uint32_t b = 0; b < 256u; ++b) {
+                        const float lo_f = fp16_to_fp32_scalar(static_cast<uint16_t>(lut[b] & 0xFFFFu));
+                        const float hi_f = fp16_to_fp32_scalar(static_cast<uint16_t>(lut[b] >> 16u));
+                        assert(lo_f == static_cast<float>(kIq4nlRef[b & 15u]));
+                        assert(hi_f == static_cast<float>(kIq4nlRef[b >> 4u]));
+                    }
+
+                    // 2. Plan C: Verify mode-6 4x64 tiled BF16 pairwise codebook transition matrix vs CPU reference
+                    std::mt19937 rng(2026);
+                    std::uniform_real_distribution<float> dist(-0.75f, 0.75f);
+                    auto f32_to_bf16 = [](float x) -> uint16_t {
+                        uint32_t u = 0;
+                        std::memcpy(&u, &x, sizeof(u));
+                        return static_cast<uint16_t>(u >> 16u);
+                    };
+                    auto bf16_to_f32 = [](uint16_t h) -> float {
+                        uint32_t u = static_cast<uint32_t>(h) << 16u;
+                        float x = 0.0f;
+                        std::memcpy(&x, &u, sizeof(x));
+                        return x;
+                    };
+
+                    std::vector<uint16_t> pred_cb(16u * 256u), succ_cb(16u * 256u);
+                    std::vector<float> gate(256u), unary(16u);
+                    for (auto & v : pred_cb) v = f32_to_bf16(dist(rng));
+                    for (auto & v : succ_cb) v = f32_to_bf16(dist(rng));
+                    for (auto & v : gate)    v = dist(rng);
+                    for (auto & v : unary)   v = dist(rng) * 12.0f;
+
+                    float s_pred[16][65]{}, s_succ[16][65]{};
+                    float gpu_out[16][16]{};
+                    for (uint32_t tile = 0; tile < 4u; ++tile) {
+                        for (uint32_t r = 0; r < 16u; ++r) {
+                            for (uint32_t w = 0; w < 16u; ++w) {
+                                const uint32_t d0 = w * 4u;
+                                const uint32_t base = r * 256u + tile * 64u + d0;
+                                for (uint32_t j = 0; j < 4u; ++j) {
+                                    s_pred[r][d0 + j] = bf16_to_f32(pred_cb[base + j]) * gate[tile * 64u + d0 + j];
+                                    s_succ[r][d0 + j] = bf16_to_f32(succ_cb[base + j]);
+                                }
+                            }
+                        }
+                        for (uint32_t p = 0; p < 16u; ++p) {
+                            for (uint32_t s = 0; s < 16u; ++s) {
+                                float acc = (tile == 0u) ? 0.0f : gpu_out[p][s];
+                                for (uint32_t d = 0; d < 64u; ++d) {
+                                    acc = std::fma(s_succ[s][d], s_pred[p][d], acc);
+                                }
+                                gpu_out[p][s] = acc;
+                            }
+                        }
+                    }
+                    for (uint32_t p = 0; p < 16u; ++p) {
+                        for (uint32_t s = 0; s < 16u; ++s) {
+                            const float got = unary[s] + gpu_out[p][s];
+                            float ref_dot = 0.0f;
+                            for (uint32_t d = 0; d < 256u; ++d) {
+                                const float cond_d = bf16_to_f32(pred_cb[p * 256u + d]) * gate[d];
+                                ref_dot += bf16_to_f32(succ_cb[s * 256u + d]) * cond_d;
+                            }
+                            const float ref = unary[s] + ref_dot;
+                            assert(std::fabs(got - ref) < 1.0e-5f);
+                        }
+                    }
+
+                    // 3. Plan A: Verify Dynamic CTree-5 2-token Branch B (na=2, split_b=0, nb=2 -> n_cols=5) RPC + truncation
+                    const int lfd = ::socket(AF_INET, SOCK_STREAM, 0);
+                    assert(lfd >= 0);
+                    int one = 1;
+                    (void)::setsockopt(lfd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
+                    sockaddr_in sa{};
+                    sa.sin_family = AF_INET;
+                    sa.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+                    sa.sin_port = 0;
+                    assert(::bind(lfd, reinterpret_cast<sockaddr *>(&sa), sizeof(sa)) == 0);
+                    socklen_t slen = sizeof(sa);
+                    assert(::getsockname(lfd, reinterpret_cast<sockaddr *>(&sa), &slen) == 0);
+                    const int bound_port = ntohs(sa.sin_port);
+                    assert(::listen(lfd, 4) == 0);
+
+                    std::thread tail_sim([&]() {
+                        const int cfd = ::accept(lfd, nullptr, nullptr);
+                        assert(cfd >= 0);
+                        configure_pipeline_socket(cfd);
+                        for (int iter = 0; iter < 3; ++iter) {
+                            DualRpcReqHeader req{};
+                            if (!recv_all_exact(cfd, &req, sizeof(req))) break;
+                            if (req.cmd == kDualCmdPingStatus) {
+                                DualTailStatusPayload st{};
+                                st.n_ctx = 131072u;
+                                st.trunk_layers = 24u;
+                                DualRpcRespHeader resp{ kDualRespMagic, req.cmd, kDualStatusOk, req.seq_no, sizeof(st), 0, 0, 0u, 0u };
+                                assert(send_all_exact(cfd, &resp, sizeof(resp)));
+                                assert(send_all_exact(cfd, &st, sizeof(st)));
+                                continue;
+                            }
+                            assert(req.cmd == kDualCmdDecodeVerify);
+                            assert((req.flags & kDualDecodeFlagTreeVerify) != 0u);
+                            assert(req.arg1 == 5);
+                            DualDecodeMetaPayload meta{};
+                            assert(recv_all_exact(cfd, &meta, sizeof(meta)));
+                            const uint32_t tree_na = (meta.block_tokens >> 16u) & 0xFu;
+                            const uint32_t tree_sb = (meta.block_tokens >> 20u) & 0xFu;
+                            const uint32_t tree_nb = (meta.block_tokens >> 24u) & 0xFu;
+                            assert(tree_na == 2u && tree_sb == 0u && tree_nb == 2u);
+                            assert(meta.draft_ids[0] == 100 && meta.draft_ids[1] == 101);
+                            assert(meta.draft_ids[2] == 301 && meta.draft_ids[3] == 302);
+
+                            const size_t rem_b = req.payload_bytes - sizeof(meta);
+                            std::vector<uint8_t> sink(rem_b);
+                            assert(recv_all_exact(cfd, sink.data(), rem_b));
+
+                            std::vector<float> lg(kDualVocabSize, -4.0f);
+                            std::vector<float> tx_t2(5u * kDualQ4t2Floats, 0.0f);
+                            const int32_t winners[5] = { 301, 999, 998, 302, 400 };
+                            for (uint32_t c = 0; c < 5u; ++c) {
+                                lg[winners[c]] = 18.0f;
+                                assert(encode_q4t2_packet_from_logits(
+                                    lg.data(), kDualVocabSize, tx_t2.data() + c * kDualQ4t2Floats));
+                                lg[winners[c]] = -4.0f;
+                            }
+                            DualDraftBlockTail dtail{};
+                            dtail.anchor_tok = 400;
+                            dtail.n_draft = 2u | (1u << 8u) | (2u << 16u);
+                            dtail.draft_ids[0] = 501;
+                            dtail.draft_ids[1] = 502;
+                            dtail.draft_ids[2] = 601;
+                            dtail.draft_ids[3] = 602;
+
+                            DualRpcRespHeader resp{};
+                            resp.magic = kDualRespMagic;
+                            resp.cmd = req.cmd;
+                            resp.status = kDualStatusOk;
+                            resp.seq_no = req.seq_no;
+                            resp.payload_bytes = static_cast<uint32_t>(tx_t2.size() * sizeof(float) + sizeof(dtail));
+                            resp.res0 = 2 | 0x100; // 2 Branch B tokens rescued -> committed_end = 10 + 1 + 2 = 13!
+                            assert(send_all_exact(cfd, &resp, sizeof(resp)));
+                            assert(send_all_exact(cfd, tx_t2.data(), tx_t2.size() * sizeof(float)));
+                            assert(send_all_exact(cfd, &dtail, sizeof(dtail)));
+                            break;
+                        }
+                        ::close(cfd);
+                    });
+
+                    DualPipelineConfig cfg{};
+                    cfg.role = PipelineRole::Head;
+                    cfg.peer_host = "127.0.0.1";
+                    cfg.peer_port = bound_port;
+                    cfg.dflash2_enabled = true;
+                    cfg.dflash2_block_tokens = 4u;
+                    DualPipelineClient cli;
+                    assert(cli.init(cfg));
+
+                    std::vector<float> x27(5u * kDualEmbdDim, 0.1f);
+                    std::vector<float> t0(5u * kDualEmbdDim, 0.2f), t1(5u * kDualEmbdDim, -0.1f), t2(5u * kDualEmbdDim, 0.05f);
+                    const int32_t d_in[2] = { 100, 101 };
+                    uint32_t stride = 0u;
+                    const float * rx = cli.decode_verify_step(
+                        10, 5u, d_in, x27.data(), t0.data(), t1.data(), t2.data(),
+                        false, true, kDualVocabSize, &stride, true,
+                        2u, 0u, 2u, 301, 0u, -1.0f, true, 302);
+                    assert(rx != nullptr && stride == kDualQ4t2Floats);
+                    int32_t w_root = -1, w_b0 = -1, w_b1 = -1;
+                    assert(decode_q4am_greedy_id(rx + 0u * stride, kDualVocabSize, &w_root) && w_root == 301);
+                    assert(decode_q4am_greedy_id(rx + 3u * stride, kDualVocabSize, &w_b0)   && w_b0 == 302);
+                    assert(decode_q4am_greedy_id(rx + 4u * stride, kDualVocabSize, &w_b1)   && w_b1 == 400);
+
+                    int32_t out_a[8]{};
+                    uint32_t out_na = 0u, out_sb = 0u, out_nb = 0u;
+                    int32_t out_b0 = -1, out_b1 = -1;
+                    const uint32_t tot = cli.take_staged_tree_draft(
+                        400, 13, 4u, out_a, &out_na, &out_sb, &out_b0, &out_nb, true, &out_b1);
+                    assert(tot == 4u && out_na == 2u && out_sb == 1u && out_nb == 2u);
+                    assert(out_a[0] == 501 && out_a[1] == 502 && out_b0 == 601 && out_b1 == 602);
+
+                    cli.shutdown();
+                    tail_sim.join();
+                    ::close(lfd);
+                    return 0;
+                }
+                ''',
+                encoding="utf-8",
+            )
+            rc = subprocess.run(
+                [cxx, "-std=c++20", "-O2", "-mavx2", "-mf16c", "-pthread", f"-I{ROOT / 'native/app'}", str(src), "-o", str(exe)],
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(rc.returncode, 0, rc.stderr)
+            rr = subprocess.run([str(exe)], capture_output=True, text=True)
+            self.assertEqual(rr.returncode, 0, rr.stderr)
+
 
 if __name__ == "__main__":
     unittest.main()

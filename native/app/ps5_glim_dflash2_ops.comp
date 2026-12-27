@@ -6,6 +6,7 @@
 //   mode 3 (QKNORM_NEOX_ROPE_KV) : {n_wgs, n_cols, 1}   - 4-head/WG 128-dim RMSNorm + NEOX rotate_half RoPE (theta=500000) + optional SWA-2560 KV ring write
 //   mode 4 (TOP16_STAGE1)        : {64, n_cols, 1}      - Stage-1 256-thread WG Top-16 over [202048] raw logits -> 64*16 (val,id) pairs/col
 //   mode 5 (TOP16_STAGE2)        : {1, n_cols, 1}       - Stage-2 256-thread WG exact global Top-16 reduction over 1024 Stage-1 pairs/col
+//   mode 6 (PAIRWISE_16X16)      : {n_cols, 1, 1}       - 16x16 BF16 pred/succ codebook pairwise transition matrix (8.3 KiB LDS tiled)
 #version 450
 
 #extension GL_EXT_control_flow_attributes : enable
@@ -36,6 +37,11 @@ layout(binding = 3)          buffer DstBuf  { uint  d_u32[]; };
 
 shared float s_f32[4];
 shared uint  s_u32[4];
+shared float s_pred_tile[1040];
+shared float s_succ_tile[1040];
+shared uint  s_prev_ids[16];
+shared uint  s_succ_ids[16];
+shared float s_succ_unary[16];
 
 float reduce256_sum(const float v) {
     const float ws = subgroupAdd(v);
@@ -288,39 +294,55 @@ void main() {
     }
 
     // -------------------------------------------------------------------------
-    // mode 4: Stage-1 Top-16 Reduction over [202048] raw logits ({64, n_cols, 1})
-    //   64 WGs * 256 threads = 16,384 threads/col -> 13 vocab items/thread
-    //   Writes 64 * 16 = 1,024 (val, uintBitsToFloat(id)) pairs per col to dst0
+    // mode 4 & mode 5: Unified 2-Stage Exact Top-16 Reduction
+    //   mode 4 ({64, n_cols, 1}): Stage-1 WG Top-16 over [202048] raw logits (13 items/thread)
+    //   mode 5 ({1,  n_cols, 1}): Stage-2 Global Top-16 over 1,024 Stage-1 pairs (4 items/thread)
     // -------------------------------------------------------------------------
-    if (p.mode == 4u) {
-        const uint wg  = gl_WorkGroupID.x;
-        const uint col = gl_WorkGroupID.y;
-        if (wg >= 64u || col >= p.n_cols) return;
+    if (p.mode == 4u || p.mode == 5u) {
+        const bool is_m4 = (p.mode == 4u);
+        const uint wg    = gl_WorkGroupID.x;
+        const uint col   = gl_WorkGroupID.y;
+        if (col >= p.n_cols || (is_m4 && wg >= 64u)) return;
 
-        const uint gtid     = wg * 256u + tid;
-        const uint s_base   = p.src0_off + col * p.nrows;
-        const uint out_base = p.dst0_off + (col * 64u + wg) * 32u;
         float vals[13];
+        uint  ids[4];
         uint  rem_mask = 0u;
-        [[unroll]] for (uint j = 0u; j < 13u; ++j) {
-            const uint vid = gtid + (j << 14u);
-            if (vid < p.nrows) {
-                vals[j] = b0[s_base + vid];
+        uint  out_base;
+        const uint gtid = wg * 256u + tid;
+        if (is_m4) {
+            const uint s_base = p.src0_off + col * p.nrows;
+            out_base = p.dst0_off + (col * 64u + wg) * 32u;
+            [[dont_unroll]] for (uint j = 0u; j < 13u; ++j) {
+                const uint vid = gtid + (j << 14u);
+                if (vid < p.nrows) {
+                    vals[j] = b0[s_base + vid];
+                    rem_mask |= (1u << j);
+                } else {
+                    vals[j] = -1.0e30f;
+                }
+            }
+        } else {
+            const uint in_base = p.src0_off + col * 2048u;
+            out_base = p.dst0_off + col * 32u;
+            [[dont_unroll]] for (uint j = 0u; j < 4u; ++j) {
+                const uint cidx = tid + (j << 8u);
+                vals[j] = b0[in_base + 2u * cidx + 0u];
+                ids[j]  = floatBitsToUint(b0[in_base + 2u * cidx + 1u]);
                 rem_mask |= (1u << j);
-            } else {
-                vals[j] = -1.0e30f;
             }
         }
+
+        const uint j_lim = is_m4 ? 13u : 4u;
         [[dont_unroll]] for (uint pick = 0u; pick < 16u; ++pick) {
             float my_best = -1.0e30f;
             uint  my_id   = 0xFFFFFFFFu;
             uint  my_slot = 0u;
-            [[unroll]] for (uint j = 0u; j < 13u; ++j) {
+            [[dont_unroll]] for (uint j = 0u; j < j_lim; ++j) {
                 if ((rem_mask & (1u << j)) != 0u) {
-                    const uint vid = gtid + (j << 14u);
-                    if (vals[j] > my_best || (vals[j] == my_best && vid < my_id)) {
+                    const uint cid = is_m4 ? (gtid + (j << 14u)) : ids[j];
+                    if (vals[j] > my_best || (vals[j] == my_best && cid < my_id)) {
                         my_best = vals[j];
-                        my_id   = vid;
+                        my_id   = cid;
                         my_slot = j;
                     }
                 }
@@ -333,7 +355,7 @@ void main() {
             }
             if (tid == 0u) {
                 uint out_tok = w_id;
-                if (p.flags != 0u && w_id < p.nrows) {
+                if (is_m4 && p.flags != 0u && w_id < p.nrows) {
                     const uint cgrp     = w_id >> 2u;
                     const uint pair_u32 = w_u32[p.w0_u32_off + (cgrp >> 1u)];
                     const uint real_grp = (pair_u32 >> ((cgrp & 1u) << 4u)) & 0xFFFFu;
@@ -347,47 +369,67 @@ void main() {
     }
 
     // -------------------------------------------------------------------------
-    // mode 5: Stage-2 Global Top-16 Reduction over 1,024 Stage-1 pairs ({1, n_cols, 1})
-    //   256 threads * 4 candidates/thread = 1,024 candidates -> exact sorted Top-16
+    // mode 6: 16x16 Pairwise BF16 Codebook Transition Matrix ({n_cols, 1, 1})
+    //   b0[src0_off]        : top16_out [n_cols * 32] (16 (unary_f32, id_u32) pairs/col)
+    //   w_u64[w0_u32_off/2] : pred_codebook_bf16 [n_vocab * 256] (64 uvec2/row)
+    //   w_u64[dst1_off/2]   : succ_codebook_bf16 [n_vocab * 256] (64 uvec2/row)
+    //   b2[src2_off]        : gate_out [n_cols * 256]
+    //   d_u32[dst0_off]     : pairwise_out [n_cols * 256] ([col][p_idx * 16 + s_idx])
+    //   p.nrows             : n_vocab (202048), p.pos_base : anchor_tok_id (for col == 0)
     // -------------------------------------------------------------------------
-    if (p.mode == 5u) {
-        const uint col = gl_WorkGroupID.y;
+    if (p.mode == 6u) {
+        const uint col = gl_WorkGroupID.x;
         if (col >= p.n_cols) return;
 
-        const uint in_base = p.src0_off + col * 2048u;
-        float vals[4];
-        uint  ids[4];
-        [[unroll]] for (uint j = 0u; j < 4u; ++j) {
-            const uint cidx = tid + (j << 8u);
-            vals[j] = b0[in_base + 2u * cidx + 0u];
-            ids[j]  = floatBitsToUint(b0[in_base + 2u * cidx + 1u]);
+        if (tid < 16u) {
+            const uint cur_top = p.src0_off + col * 32u + 2u * tid;
+            s_succ_unary[tid] = b0[cur_top + 0u];
+            s_succ_ids[tid]   = floatBitsToUint(b0[cur_top + 1u]);
+            if (col == 0u) {
+                s_prev_ids[tid] = (tid == 0u && p.pos_base >= 0) ? uint(p.pos_base) : 0xFFFFFFFFu;
+            } else {
+                s_prev_ids[tid] = floatBitsToUint(b0[p.src0_off + (col - 1u) * 32u + 2u * tid + 1u]);
+            }
+        }
+        barrier();
+
+        const uint row_ld = tid >> 4u;
+        const uint w_ld   = tid & 15u;
+        const uint prev_row_id = s_prev_ids[row_ld];
+        const uint succ_row_id = s_succ_ids[row_ld];
+        const bool prev_ld_ok  = (prev_row_id < p.nrows);
+        const bool succ_ld_ok  = (succ_row_id < p.nrows);
+        const uint pred_u64_base = (p.w0_u32_off >> 1u) + (prev_ld_ok ? (prev_row_id * 64u) : 0u);
+        const uint succ_u64_base = (p.dst1_off   >> 1u) + (succ_ld_ok ? (succ_row_id * 64u) : 0u);
+        const uint gate_col_base = p.src2_off + col * 256u;
+
+        const uint lds_ld_base = row_ld * 65u + (w_ld << 2u);
+        const uint p_lds_base  = row_ld * 65u;
+        const uint s_lds_base  = w_ld   * 65u;
+        float acc = 0.0f;
+
+        [[dont_unroll]] for (uint tile = 0u; tile < 4u; ++tile) {
+            const uint  g_off = gate_col_base + (tile << 6u) + (w_ld << 2u);
+            const uvec2 pw    = prev_ld_ok ? w_u64[pred_u64_base + (tile << 4u) + w_ld] : uvec2(0u);
+            const uvec2 sw    = succ_ld_ok ? w_u64[succ_u64_base + (tile << 4u) + w_ld] : uvec2(0u);
+            [[dont_unroll]] for (uint j = 0u; j < 4u; ++j) {
+                const uint pword = (j < 2u) ? pw.x : pw.y;
+                const uint sword = (j < 2u) ? sw.x : sw.y;
+                const uint pbits = ((j & 1u) == 0u) ? (pword << 16u) : (pword & 0xFFFF0000u);
+                const uint sbits = ((j & 1u) == 0u) ? (sword << 16u) : (sword & 0xFFFF0000u);
+                s_pred_tile[lds_ld_base + j] = prev_ld_ok ? (uintBitsToFloat(pbits) * b2[g_off + j]) : 0.0f;
+                s_succ_tile[lds_ld_base + j] = uintBitsToFloat(sbits);
+            }
+            barrier();
+
+            [[dont_unroll]] for (uint d = 0u; d < 64u; ++d) {
+                acc = fma(s_succ_tile[s_lds_base + d], s_pred_tile[p_lds_base + d], acc);
+            }
+            barrier();
         }
 
-        const uint out_base = p.dst0_off + col * 32u;
-        uint used_mask = 0u;
-        [[dont_unroll]] for (uint pick = 0u; pick < 16u; ++pick) {
-            float my_best = -1.0e30f;
-            uint  my_id   = 0xFFFFFFFFu;
-            uint  my_slot = 0u;
-            [[unroll]] for (uint j = 0u; j < 4u; ++j) {
-                if ((used_mask & (1u << j)) == 0u &&
-                    (vals[j] > my_best || (vals[j] == my_best && ids[j] < my_id))) {
-                    my_best = vals[j];
-                    my_id   = ids[j];
-                    my_slot = j;
-                }
-            }
-            float w_val;
-            uint  w_id;
-            reduce256_argmax(my_best, my_id, w_val, w_id);
-            if (my_id == w_id && w_id != 0xFFFFFFFFu) {
-                used_mask |= (1u << my_slot);
-            }
-            if (tid == 0u) {
-                d_u32[out_base + 2u * pick + 0u] = floatBitsToUint(w_val);
-                d_u32[out_base + 2u * pick + 1u] = w_id;
-            }
-        }
+        const bool pair_ok = prev_ld_ok && (s_succ_ids[w_ld] < p.nrows);
+        d_u32[p.dst0_off + col * 256u + tid] = floatBitsToUint(pair_ok ? (s_succ_unary[w_ld] + acc) : -1.0e30f);
         return;
     }
 }

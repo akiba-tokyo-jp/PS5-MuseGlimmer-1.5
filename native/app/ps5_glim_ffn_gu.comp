@@ -86,9 +86,24 @@ void apply_sign8(const uvec2 gr, const uint sg, const uint last_bit, out vec4 g0
 #endif
 }
 #else
+shared uint s_iq4nl_pair_f16[256];
+#if defined(GLIM_PK_FP16) && !defined(GLIM_SPLIT_GU) && (N_CP <= 3)
+#define GLIM_IQ4_COOP_LDS 1
+shared f16vec2 s_hb_lo[2][N_CP][4][64];
+shared f16vec2 s_hb_hi[2][N_CP][4][64];
+shared float   s_inv_cp[2][N_CP][64];
+#endif
 float iq4nl_val(const uint idx) {
     const uvec4 lut = uvec4(0xBFAD9881u, 0xF6EADDCFu, 0x26190D01u, 0x71594535u);
     return float(bitfieldExtract(int(lut[idx >> 2u]), int((idx & 3u) << 3u), 8));
+}
+void decode_iq4nl_byte4(const uint w, out vec4 g0, out vec4 g1) {
+    const vec2 p0 = unpackHalf2x16(s_iq4nl_pair_f16[w & 0xFFu]);
+    const vec2 p1 = unpackHalf2x16(s_iq4nl_pair_f16[(w >> 8u) & 0xFFu]);
+    const vec2 p2 = unpackHalf2x16(s_iq4nl_pair_f16[(w >> 16u) & 0xFFu]);
+    const vec2 p3 = unpackHalf2x16(s_iq4nl_pair_f16[w >> 24u]);
+    g0 = vec4(p0.x, p1.x, p2.x, p3.x);
+    g1 = vec4(p0.y, p1.y, p2.y, p3.y);
 }
 #endif
 
@@ -107,6 +122,10 @@ void main() {
 #elif defined(GLIM_IQ2_S)
     const uint tid = gl_LocalInvocationID.x;
     load_ps5_iq2s_lds_256(tid, iq2_lut4[tid], iq2_lut4[256u + tid]);
+#elif defined(GLIM_IQ4_XS)
+    const uint tid = gl_LocalInvocationID.x;
+    s_iq4nl_pair_f16[tid] = packHalf2x16(vec2(iq4nl_val(tid & 15u), iq4nl_val(tid >> 4u)));
+    barrier();
 #endif
 
     const uint lane       = gl_SubgroupInvocationID;
@@ -150,9 +169,17 @@ void main() {
 #endif
     const uint row4_group = row_wg * 4u + wave_id;
     const uint first_row  = row4_group * 4u;
+#if defined(GLIM_IQ4_COOP_LDS)
+    if (row_wg * 16u >= p.nrows || col_base >= p.n_cols) {
+        return;
+    }
+    const bool row_valid = (first_row < p.nrows);
+#else
     if (first_row >= p.nrows || col_base >= p.n_cols) {
         return;
     }
+    const bool row_valid = true;
+#endif
 #endif
 
     const uint n_pairs  = p.ncols >> 9u;
@@ -313,11 +340,7 @@ void main() {
                 const uint sg = qs_arr[r] >> 16u;
                 apply_sign8(ps5_iq2_grid[qs_arr[r] & 1023u], sg, sg & 128u, w0, w1);
 #elif defined(GLIM_IQ4_XS)
-                const uint w = qs_arr[r];
-                const u8vec4 q0 = unpack8(w & 0x0F0F0F0Fu);
-                const u8vec4 q1 = unpack8((w >> 4u) & 0x0F0F0F0Fu);
-                w0 = vec4(iq4nl_val(uint(q0.x)), iq4nl_val(uint(q0.y)), iq4nl_val(uint(q0.z)), iq4nl_val(uint(q0.w)));
-                w1 = vec4(iq4nl_val(uint(q1.x)), iq4nl_val(uint(q1.y)), iq4nl_val(uint(q1.z)), iq4nl_val(uint(q1.w)));
+                decode_iq4nl_byte4(qs_arr[r], w0, w1);
 #endif
                 w0 *= db_arr[r];
                 w1 *= db_arr[r];
@@ -361,11 +384,7 @@ void main() {
                 const uint sg = qs_arr[r] >> 16u;
                 apply_sign8(ps5_iq2_grid[qs_arr[r] & 1023u], sg, sg & 128u, w0, w1);
 #elif defined(GLIM_IQ4_XS)
-                const uint w = qs_arr[r];
-                const u8vec4 q0 = unpack8(w & 0x0F0F0F0Fu);
-                const u8vec4 q1 = unpack8((w >> 4u) & 0x0F0F0F0Fu);
-                w0 = vec4(iq4nl_val(uint(q0.x)), iq4nl_val(uint(q0.y)), iq4nl_val(uint(q0.z)), iq4nl_val(uint(q0.w)));
-                w1 = vec4(iq4nl_val(uint(q1.x)), iq4nl_val(uint(q1.y)), iq4nl_val(uint(q1.z)), iq4nl_val(uint(q1.w)));
+                decode_iq4nl_byte4(qs_arr[r], w0, w1);
 #endif
                 w0 *= db_arr[r];
                 w1 *= db_arr[r];
@@ -467,25 +486,34 @@ void main() {
             udb_arr[r] = ud_v[r] * (0.5f + float((usc16 >> (4u * r)) & 0xFu)) * 0.25f;
         }
 #elif defined(GLIM_IQ4_XS)
-        const uint  tbase4 = row4_group * n_pairs * 68u + p_idx * 68u;
-        const uvec4 gq4    = gate_u4[tbase4 + lane];
-        const uvec4 gdsh4  = gate_u4[tbase4 + 64u + ix2];
-        const uvec4 gsl4   = gate_u4[tbase4 + 66u + ix2];
-        const uvec4 uq4    = up_u4[tbase4 + lane];
-        const uvec4 udsh4  = up_u4[tbase4 + 64u + ix2];
-        const uvec4 usl4   = up_u4[tbase4 + 66u + ix2];
-        [[unroll]] for (uint r = 0u; r < 4u; ++r) {
-            gqs_arr[r]       = gq4[r];
-            const float gd_r = unpackHalf2x16(gdsh4[r] & 0xFFFFu).x;
-            const uint  gsh  = (gdsh4[r] >> (16u + 2u * ib32)) & 3u;
-            const uint  gsl  = (gsl4[r]  >> (4u * ib32)) & 0xFu;
-            gdb_arr[r]       = gd_r * float(int(gsl | (gsh << 4u)) - 32);
+        if (row_valid) {
+            const uint  tbase4 = row4_group * n_pairs * 68u + p_idx * 68u;
+            const uvec4 gq4    = gate_u4[tbase4 + lane];
+            const uvec4 gdsh4  = gate_u4[tbase4 + 64u + ix2];
+            const uvec4 gsl4   = gate_u4[tbase4 + 66u + ix2];
+            const uvec4 uq4    = up_u4[tbase4 + lane];
+            const uvec4 udsh4  = up_u4[tbase4 + 64u + ix2];
+            const uvec4 usl4   = up_u4[tbase4 + 66u + ix2];
+            [[unroll]] for (uint r = 0u; r < 4u; ++r) {
+                gqs_arr[r]       = gq4[r];
+                const float gd_r = unpackHalf2x16(gdsh4[r] & 0xFFFFu).x;
+                const uint  gsh  = (gdsh4[r] >> (16u + 2u * ib32)) & 3u;
+                const uint  gsl  = (gsl4[r]  >> (4u * ib32)) & 0xFu;
+                gdb_arr[r]       = gd_r * float(int(gsl | (gsh << 4u)) - 32);
 
-            uqs_arr[r]       = uq4[r];
-            const float ud_r = unpackHalf2x16(udsh4[r] & 0xFFFFu).x;
-            const uint  ush  = (udsh4[r] >> (16u + 2u * ib32)) & 3u;
-            const uint  usl  = (usl4[r]  >> (4u * ib32)) & 0xFu;
-            udb_arr[r]       = ud_r * float(int(usl | (ush << 4u)) - 32);
+                uqs_arr[r]       = uq4[r];
+                const float ud_r = unpackHalf2x16(udsh4[r] & 0xFFFFu).x;
+                const uint  ush  = (udsh4[r] >> (16u + 2u * ib32)) & 3u;
+                const uint  usl  = (usl4[r]  >> (4u * ib32)) & 0xFu;
+                udb_arr[r]       = ud_r * float(int(usl | (ush << 4u)) - 32);
+            }
+        } else {
+            [[unroll]] for (uint r = 0u; r < 4u; ++r) {
+                gqs_arr[r] = 0u;
+                uqs_arr[r] = 0u;
+                gdb_arr[r] = 0.0f;
+                udb_arr[r] = 0.0f;
+            }
         }
 #endif
 
@@ -512,16 +540,8 @@ void main() {
             apply_sign8(ps5_iq2_grid[gqs_arr[r] & 1023u], gsg, gsg & 128u, gg0, gg1);
             apply_sign8(ps5_iq2_grid[uqs_arr[r] & 1023u], usg, usg & 128u, ug0, ug1);
 #elif defined(GLIM_IQ4_XS)
-            const uint gw = gqs_arr[r];
-            const u8vec4 gq0 = unpack8(gw & 0x0F0F0F0Fu);
-            const u8vec4 gq1 = unpack8((gw >> 4u) & 0x0F0F0F0Fu);
-            gg0 = vec4(iq4nl_val(uint(gq0.x)), iq4nl_val(uint(gq0.y)), iq4nl_val(uint(gq0.z)), iq4nl_val(uint(gq0.w)));
-            gg1 = vec4(iq4nl_val(uint(gq1.x)), iq4nl_val(uint(gq1.y)), iq4nl_val(uint(gq1.z)), iq4nl_val(uint(gq1.w)));
-            const uint uw = uqs_arr[r];
-            const u8vec4 uq0 = unpack8(uw & 0x0F0F0F0Fu);
-            const u8vec4 uq1 = unpack8((uw >> 4u) & 0x0F0F0F0Fu);
-            ug0 = vec4(iq4nl_val(uint(uq0.x)), iq4nl_val(uint(uq0.y)), iq4nl_val(uint(uq0.z)), iq4nl_val(uint(uq0.w)));
-            ug1 = vec4(iq4nl_val(uint(uq1.x)), iq4nl_val(uint(uq1.y)), iq4nl_val(uint(uq1.z)), iq4nl_val(uint(uq1.w)));
+            decode_iq4nl_byte4(gqs_arr[r], gg0, gg1);
+            decode_iq4nl_byte4(uqs_arr[r], ug0, ug1);
 #endif
             gate_acc[r] = fma(gdb_arr[r], dot(b0, gg0) + dot(b4, gg1), gate_acc[r]);
             up_acc[r]   = fma(udb_arr[r], dot(b0, ug0) + dot(b4, ug1), up_acc[r]);
@@ -530,6 +550,43 @@ void main() {
         f16vec2 hb_lo[N_CP][4];
         f16vec2 hb_hi[N_CP][4];
         float   inv_cp[N_CP];
+#if defined(GLIM_IQ4_COOP_LDS)
+        const uint buf_sel = p_idx & 1u;
+        if (wave_id < uint(N_CP)) {
+            const uint cp = wave_id;
+            const uint c0 = 2u * cp;
+            const uint c1 = c0 + 1u;
+            vec4 b0_0 = vec4(0.0f), b4_0 = vec4(0.0f);
+            vec4 b0_1 = vec4(0.0f), b4_1 = vec4(0.0f);
+            if (c0 < active_cols) {
+                const uint base0 = p.x_v4_off + (col_base + c0) * p.x_v4_stride + b_v4_idx;
+                b0_0 = data_b_v4[base0];
+                b4_0 = data_b_v4[base0 + b1_off];
+            }
+            if (c1 < active_cols) {
+                const uint base1 = p.x_v4_off + (col_base + c1) * p.x_v4_stride + b_v4_idx;
+                b0_1 = data_b_v4[base1];
+                b4_1 = data_b_v4[base1 + b1_off];
+            }
+            const vec4 am = max(max(abs(b0_0), abs(b4_0)), max(abs(b0_1), abs(b4_1)));
+            const float m_cp = max(max(am.x, am.y), max(am.z, am.w));
+            float sc = 1.0f, inv_s = 1.0f;
+            pk_fp16_pow2_scale(m_cp, sc, inv_s);
+            s_inv_cp[buf_sel][cp][lane] = inv_s;
+            [[unroll]] for (uint k = 0u; k < 4u; ++k) {
+                s_hb_lo[buf_sel][cp][k][lane] = f16vec2(float16_t(b0_0[k] * sc), float16_t(b0_1[k] * sc));
+                s_hb_hi[buf_sel][cp][k][lane] = f16vec2(float16_t(b4_0[k] * sc), float16_t(b4_1[k] * sc));
+            }
+        }
+        barrier();
+        [[unroll]] for (uint cp = 0u; cp < uint(N_CP); ++cp) {
+            inv_cp[cp] = s_inv_cp[buf_sel][cp][lane];
+            [[unroll]] for (uint k = 0u; k < 4u; ++k) {
+                hb_lo[cp][k] = s_hb_lo[buf_sel][cp][k][lane];
+                hb_hi[cp][k] = s_hb_hi[buf_sel][cp][k][lane];
+            }
+        }
+#else
         for (uint cp = 0u; cp < uint(N_CP); ++cp) {
             const uint c0 = 2u * cp;
             const uint c1 = c0 + 1u;
@@ -554,6 +611,7 @@ void main() {
                 hb_hi[cp][k] = f16vec2(float16_t(b4_0[k] * sc), float16_t(b4_1[k] * sc));
             }
         }
+#endif
         for (uint r = 0u; r < 4u; ++r) {
             vec4 w0, w1;
 #if defined(GLIM_IQ2_XS)
@@ -563,11 +621,7 @@ void main() {
             const uint gsg = gqs_arr[r] >> 16u;
             apply_sign8(ps5_iq2_grid[gqs_arr[r] & 1023u], gsg, gsg & 128u, w0, w1);
 #elif defined(GLIM_IQ4_XS)
-            const uint gw = gqs_arr[r];
-            const u8vec4 gq0 = unpack8(gw & 0x0F0F0F0Fu);
-            const u8vec4 gq1 = unpack8((gw >> 4u) & 0x0F0F0F0Fu);
-            w0 = vec4(iq4nl_val(uint(gq0.x)), iq4nl_val(uint(gq0.y)), iq4nl_val(uint(gq0.z)), iq4nl_val(uint(gq0.w)));
-            w1 = vec4(iq4nl_val(uint(gq1.x)), iq4nl_val(uint(gq1.y)), iq4nl_val(uint(gq1.z)), iq4nl_val(uint(gq1.w)));
+            decode_iq4nl_byte4(gqs_arr[r], w0, w1);
 #endif
             w0 *= gdb_arr[r];
             w1 *= gdb_arr[r];
@@ -600,11 +654,7 @@ void main() {
             const uint usg = uqs_arr[r] >> 16u;
             apply_sign8(ps5_iq2_grid[uqs_arr[r] & 1023u], usg, usg & 128u, w0, w1);
 #elif defined(GLIM_IQ4_XS)
-            const uint uw = uqs_arr[r];
-            const u8vec4 uq0 = unpack8(uw & 0x0F0F0F0Fu);
-            const u8vec4 uq1 = unpack8((uw >> 4u) & 0x0F0F0F0Fu);
-            w0 = vec4(iq4nl_val(uint(uq0.x)), iq4nl_val(uint(uq0.y)), iq4nl_val(uint(uq0.z)), iq4nl_val(uint(uq0.w)));
-            w1 = vec4(iq4nl_val(uint(uq1.x)), iq4nl_val(uint(uq1.y)), iq4nl_val(uint(uq1.z)), iq4nl_val(uint(uq1.w)));
+            decode_iq4nl_byte4(uqs_arr[r], w0, w1);
 #endif
             w0 *= udb_arr[r];
             w1 *= udb_arr[r];
@@ -635,7 +685,7 @@ void main() {
     [[unroll]] for (uint r = 0u; r < 4u; ++r) {
         const float gs = subgroupAdd(gate_acc[r]);
         const float us = subgroupAdd(up_acc[r]);
-        if (lane == 0u) {
+        if (lane == 0u && row_valid && (first_row + r) < p.nrows) {
             data_d[p.d_off + first_row + r] = (gs / (1.0f + exp(-gs))) * us;
         }
     }
@@ -645,7 +695,7 @@ void main() {
             [[unroll]] for (uint r = 0u; r < 4u; ++r) {
                 const float gs = subgroupAdd(gate_acc[c][r]);
                 const float us = subgroupAdd(up_acc[c][r]);
-                if (lane == 0u) {
+                if (lane == 0u && row_valid && (first_row + r) < p.nrows) {
                     data_d[p.d_off + (col_base + c) * p.d_stride + first_row + r] = (gs / (1.0f + exp(-gs))) * us;
                 }
             }
@@ -657,7 +707,7 @@ void main() {
             [[unroll]] for (uint r = 0u; r < 4u; ++r) {
                 const float gs = subgroupAdd(gate_acc[c][r]);
                 const float us = subgroupAdd(up_acc[c][r]);
-                if (lane == 0u) {
+                if (lane == 0u && row_valid && (first_row + r) < p.nrows) {
                     data_d[p.d_off + c * p.d_stride + first_row + r] = (gs / (1.0f + exp(-gs))) * us;
                 }
             }

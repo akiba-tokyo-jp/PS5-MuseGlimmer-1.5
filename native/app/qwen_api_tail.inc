@@ -1906,10 +1906,16 @@
                                         tree18);
                                     const std::uint32_t na = (tree18[0] > 0 && tree18[0] <= 7) ? static_cast<std::uint32_t>(tree18[0]) : 0u;
                                     const std::uint32_t sb = (tree18[8] >= 0 && static_cast<std::uint32_t>(tree18[8]) < na) ? static_cast<std::uint32_t>(tree18[8]) : 0u;
-                                    const std::uint32_t nb = (na > 0u && !(eff_mv <= 4u && na >= 4u) && tree18[9] == 1 && tree18[10] >= 0 &&
-                                                              (!tail_vocab || !llama_vocab_is_eog(tail_vocab, tree18[10]))) ? 1u : 0u;
+                                    std::uint32_t nb = 0u;
+                                    if (na > 0u && na < eff_mv && tree18[9] > 0 && tree18[8] >= 0 && static_cast<std::uint32_t>(tree18[8]) < na) {
+                                        const std::uint32_t lim_nb = std::min<std::uint32_t>({ 2u, static_cast<std::uint32_t>(tree18[9]), eff_mv - na });
+                                        while (nb < lim_nb && tree18[10u + nb] >= 0 &&
+                                               (!tail_vocab || !llama_vocab_is_eog(tail_vocab, tree18[10u + nb]))) {
+                                            ++nb;
+                                        }
+                                    }
                                     for (std::uint32_t j = 0u; j < na; ++j) dtail.draft_ids[j] = tree18[1u + j];
-                                    if (nb == 1u) dtail.draft_ids[na] = tree18[10];
+                                    for (std::uint32_t jb = 0u; jb < nb; ++jb) dtail.draft_ids[na + jb] = tree18[10u + jb];
                                     dtail.n_draft = na | (sb << 8u) | (nb << 16u);
                                 } else if (qwen_glim_dflash2_draft_block) {
                                     dtail.n_draft = qwen_glim_dflash2_draft_block(
@@ -1979,8 +1985,8 @@
                             const std::uint32_t tree_sb_in = (meta.block_tokens >> 20u) & 0xFu;
                             const std::uint32_t tree_nb_in = (meta.block_tokens >> 24u) & 0xFu;
                             bool use_tail_tree = (req_tree_verify && can_tail_tree && qwen_kv_set_tree_prefix_end_pos != nullptr &&
-                                                  tree_nb_in == 1u && tree_na_in > 0u && tree_sb_in < tree_na_in &&
-                                                  n_cols == 1u + tree_na_in + 1u);
+                                                  tree_nb_in >= 1u && tree_nb_in <= 2u && tree_na_in > 0u && tree_sb_in < tree_na_in &&
+                                                  n_cols == 1u + tree_na_in + tree_nb_in);
                             const std::uint32_t m_a_tail = use_tail_tree ? tree_na_in : (n_cols - 1u);
 
                             drv_epoch.begin();
@@ -2052,14 +2058,14 @@
                                         throw std::runtime_error("Dual-PS5 Tail Tree-8 Branch A setup failed");
                                     }
                                 }
-                                {
+                                for (std::uint32_t jb = 0u; jb < tree_nb_in; ++jb) {
                                     const llama_embd embd_b{
-                                        x27_buf.data() + std::size_t(1u + m_a_tail) * glimmer15_dual::kDualEmbdDim,
+                                        x27_buf.data() + std::size_t(1u + m_a_tail + jb) * glimmer15_dual::kDualEmbdDim,
                                         1u,
                                         glimmer15_dual::kDualEmbdDim
                                     };
                                     const int32_t bidx_b = llama_batch_ext_add_embd(tail_batch, 1, embd_b);
-                                    const llama_pos bpos_b = static_cast<llama_pos>(cur_pos) + static_cast<llama_pos>(1u + tree_sb_in);
+                                    const llama_pos bpos_b = static_cast<llama_pos>(cur_pos) + static_cast<llama_pos>(1u + tree_sb_in + jb);
                                     if (bidx_b < 0 ||
                                         !llama_batch_ext_set_pos(tail_batch, bidx_b, &bpos_b) ||
                                         !llama_batch_ext_set_output_logits(tail_batch, bidx_b, true)) {
@@ -2143,6 +2149,12 @@
                                         committed_cols[1u + static_cast<std::uint32_t>(tail_n_acc)] = 1u + m_a_tail;
                                         ++tail_n_acc;
                                         bonus_tok = tgt_ids[1u + m_a_tail];
+                                        if (tree_nb_in >= 2u && bonus_tok == meta.draft_ids[m_a_tail + 1u] &&
+                                            (!tail_vocab || !llama_vocab_is_eog(tail_vocab, bonus_tok))) {
+                                            committed_cols[1u + static_cast<std::uint32_t>(tail_n_acc)] = 1u + m_a_tail + 1u;
+                                            ++tail_n_acc;
+                                            bonus_tok = tgt_ids[1u + m_a_tail + 1u];
+                                        }
                                         break;
                                     } else {
                                         bonus_tok = tgt_ids[k];
@@ -2181,9 +2193,10 @@
                                         (void)llama_memory_seq_rm(tail_mem, 0, static_cast<llama_pos>(committed_end), -1);
                                     }
                                 } else {
+                                    const std::uint32_t keep_b = (n_commit > 1u + tree_sb_in) ? (n_commit - (1u + tree_sb_in)) : 1u;
                                     const llama_pos fork_pos = static_cast<llama_pos>(cur_pos) + static_cast<llama_pos>(1u + tree_sb_in);
                                     (void)llama_memory_seq_rm(tail_mem, 0, fork_pos, -1);
-                                    llama_memory_seq_cp(tail_mem, 1, 0, fork_pos, fork_pos + 1);
+                                    llama_memory_seq_cp(tail_mem, 1, 0, fork_pos, fork_pos + static_cast<llama_pos>(keep_b));
                                 }
                                 if (use_tail_tree) {
                                     (void)llama_memory_seq_rm(tail_mem, 1, -1, -1);
@@ -2233,10 +2246,16 @@
                                                 bonus_tok, committed_end, eff_bt | (eff_mv << 8u), eff_pm, tree18);
                                             const std::uint32_t na = (tree18[0] > 0 && tree18[0] <= 7) ? static_cast<std::uint32_t>(tree18[0]) : 0u;
                                             const std::uint32_t sb = (tree18[8] >= 0 && static_cast<std::uint32_t>(tree18[8]) < na) ? static_cast<std::uint32_t>(tree18[8]) : 0u;
-                                            const std::uint32_t nb = (na > 0u && !(eff_mv <= 4u && na >= 4u) && tree18[9] == 1 && tree18[10] >= 0 &&
-                                                                      (!tail_vocab || !llama_vocab_is_eog(tail_vocab, tree18[10]))) ? 1u : 0u;
+                                            std::uint32_t nb = 0u;
+                                            if (na > 0u && na < eff_mv && tree18[9] > 0 && tree18[8] >= 0 && static_cast<std::uint32_t>(tree18[8]) < na) {
+                                                const std::uint32_t lim_nb = std::min<std::uint32_t>({ 2u, static_cast<std::uint32_t>(tree18[9]), eff_mv - na });
+                                                while (nb < lim_nb && tree18[10u + nb] >= 0 &&
+                                                       (!tail_vocab || !llama_vocab_is_eog(tail_vocab, tree18[10u + nb]))) {
+                                                    ++nb;
+                                                }
+                                            }
                                             for (std::uint32_t j = 0u; j < na; ++j) dtail.draft_ids[j] = tree18[1u + j];
-                                            if (nb == 1u) dtail.draft_ids[na] = tree18[10];
+                                            for (std::uint32_t jb = 0u; jb < nb; ++jb) dtail.draft_ids[na + jb] = tree18[10u + jb];
                                             dtail.n_draft = na | (sb << 8u) | (nb << 16u);
                                         } else if (qwen_glim_dflash2_draft_block) {
                                             dtail.n_draft = qwen_glim_dflash2_draft_block(

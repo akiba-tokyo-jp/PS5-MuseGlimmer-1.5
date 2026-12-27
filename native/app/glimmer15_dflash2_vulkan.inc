@@ -1663,6 +1663,14 @@ static uint32_t qwen_glim_dflash2_draft_block_impl(
     const int32_t eff_max_kv = std::min<int32_t>(df.kv_max_pos, anchor_pos - 1);
     const int32_t eff_min_kv = std::max<int32_t>(df.kv_min_pos, anchor_pos - 2047);
     const uint32_t req_tag   = (df.req_gen & 0xFFFu) << 20u;
+    const bool use_gpu_pairwise =
+        !exact_kv_lattice_mode &&
+        bool(df.cpu_blob_vk_buf) &&
+        (df.total_flexible_bytes == 0ull) &&
+        (K >= 1u && K <= 16u) &&
+        ((df.slots[79].rel_offset & 7ull) == 0ull) &&
+        ((df.slots[80].rel_offset & 7ull) == 0ull);
+    const uint32_t pw_out_f32_off = use_gpu_pairwise ? (kDf2WorkTop16OutF32 - K * 256u) : 0u;
 
     std::lock_guard<std::recursive_mutex> dev_lk(dev->mutex);
     const uint32_t saved_ds_idx = ctx->descriptor_set_idx;
@@ -1704,7 +1712,7 @@ static uint32_t qwen_glim_dflash2_draft_block_impl(
                 ctx, p, 1u);
         };
         _Z37ggml_pipeline_request_descriptor_setsP23ggml_backend_vk_contextRNSt3__110shared_ptrI18vk_pipeline_structEEj(
-            ctx, g_qwen_gdn_pipes.glim_dflash2_ops, 39u);
+            ctx, g_qwen_gdn_pipes.glim_dflash2_ops, 50u);
         _Z37ggml_pipeline_request_descriptor_setsP23ggml_backend_vk_contextRNSt3__110shared_ptrI18vk_pipeline_structEEj(
             ctx, g_qwen_gdn_pipes.glim_dflash2_attn, 5u);
 
@@ -2008,6 +2016,23 @@ static uint32_t qwen_glim_dflash2_draft_block_impl(
             ggml_vk_dispatch_pipeline(
                 ctx, subctx, g_qwen_gdn_pipes.glim_dflash2_ops,
                 { b_work, b_all_w, b_work, b_work }, pc_t2, { 1u, K, 1u });
+
+            if (use_gpu_pairwise) {
+                barrier_cs();
+                const vk_subbuffer b_cb{ df.cpu_blob_vk_buf, 0u, df.cpu_blob_vk_buf->size };
+                QwenGlimDflash2OpsPushConstants pc_pw{
+                    6u, K, df.n_vocab, 0u,
+                    kDf2WorkTop16OutF32,
+                    static_cast<uint32_t>(df.slots[79].rel_offset / sizeof(uint32_t)),
+                    kDf2WorkGateOutF32,
+                    pw_out_f32_off,
+                    static_cast<uint32_t>(df.slots[80].rel_offset / sizeof(uint32_t)),
+                    anchor_tok_id
+                };
+                ggml_vk_dispatch_pipeline(
+                    ctx, subctx, g_qwen_gdn_pipes.glim_dflash2_ops,
+                    { b_work, b_cb, b_work, b_work }, pc_pw, { K, 1u, 1u });
+            }
         }
 
         {
@@ -2041,21 +2066,38 @@ static uint32_t qwen_glim_dflash2_draft_block_impl(
     ctx->pipeline_descriptor_set_requirements = saved_ds_req;
     _mm_mfence();
 
-    // 2. Pairwise Candidate-Selector Lattice Walk -> Linear OR 3-Branch Tree-8 (out_tree18 != nullptr when allow_tree_mode)
+    // 2. Pairwise Candidate-Selector Lattice Walk -> Linear OR Dynamic CTree-5 / Tree-8
+    alignas(32) float    pw_and_top16_stage[16u * 256u + 16u * 32u];
     alignas(32) uint32_t top16_stage[16u * 32u];
     alignas(32) float    gate_stage[16u * 256u];
-    qwen_wc_stream_copy_span(
-        reinterpret_cast<uint8_t *>(top16_stage),
-        reinterpret_cast<const uint8_t *>(work_f32),
-        size_t(kDf2WorkTop16OutF32) * sizeof(float),
-        size_t(K) * 32ull * sizeof(uint32_t),
-        df.work_buf->size);
-    qwen_wc_stream_copy_span(
-        reinterpret_cast<uint8_t *>(gate_stage),
-        reinterpret_cast<const uint8_t *>(work_f32),
-        size_t(kDf2WorkGateOutF32) * sizeof(float),
-        size_t(K) * 256ull * sizeof(float),
-        df.work_buf->size);
+    bool gate_staged = false;
+    const float * gpu_pw_scores = nullptr;
+    if (use_gpu_pairwise) {
+        const size_t pw_floats  = size_t(K) * 256ull;
+        const size_t top_floats = size_t(K) * 32ull;
+        qwen_wc_stream_copy_span(
+            reinterpret_cast<uint8_t *>(pw_and_top16_stage),
+            reinterpret_cast<const uint8_t *>(work_f32),
+            size_t(pw_out_f32_off) * sizeof(float),
+            (pw_floats + top_floats) * sizeof(float),
+            df.work_buf->size);
+        gpu_pw_scores = pw_and_top16_stage;
+        std::memcpy(top16_stage, pw_and_top16_stage + pw_floats, top_floats * sizeof(uint32_t));
+    } else {
+        qwen_wc_stream_copy_span(
+            reinterpret_cast<uint8_t *>(top16_stage),
+            reinterpret_cast<const uint8_t *>(work_f32),
+            size_t(kDf2WorkTop16OutF32) * sizeof(float),
+            size_t(K) * 32ull * sizeof(uint32_t),
+            df.work_buf->size);
+        qwen_wc_stream_copy_span(
+            reinterpret_cast<uint8_t *>(gate_stage),
+            reinterpret_cast<const uint8_t *>(work_f32),
+            size_t(kDf2WorkGateOutF32) * sizeof(float),
+            size_t(K) * 256ull * sizeof(float),
+            df.work_buf->size);
+        gate_staged = true;
+    }
 
     const size_t cb_total_bytes = size_t(df.n_vocab) * 256ull * sizeof(uint16_t);
     alignas(32) uint16_t cb_row_stage[256];
@@ -2069,14 +2111,42 @@ static uint32_t qwen_glim_dflash2_draft_block_impl(
         p1 = 0.0f; p2 = 0.0f; p3 = 0.0f;
         if (step >= K || prev < 0 || uint32_t(prev) >= df.n_vocab) return false;
         const uint32_t * col_top = top16_stage + step * 32u;
-        const float *    gate    = gate_stage  + step * 256u;
-        qwen_wc_stream_copy_span(
-            reinterpret_cast<uint8_t *>(cb_row_stage),
-            reinterpret_cast<const uint8_t *>(df.pred_codebook_bf16),
-            size_t(prev) * 256ull * sizeof(uint16_t),
-            256ull * sizeof(uint16_t),
-            cb_total_bytes);
-        qwen_df2_build_cond256(cb_row_stage, gate, cond);
+
+        const float * precomp_row = nullptr;
+        if (gpu_pw_scores) {
+            if (step == 0u) {
+                if (prev == anchor_tok_id) {
+                    precomp_row = gpu_pw_scores;
+                }
+            } else {
+                const uint32_t * prev_top = top16_stage + (step - 1u) * 32u;
+                for (uint32_t ps = 0u; ps < 16u; ++ps) {
+                    if (prev_top[2u * ps + 1u] == uint32_t(prev)) {
+                        precomp_row = gpu_pw_scores + step * 256u + ps * 16u;
+                        break;
+                    }
+                }
+            }
+        }
+        if (!precomp_row) {
+            if (!gate_staged) {
+                qwen_wc_stream_copy_span(
+                    reinterpret_cast<uint8_t *>(gate_stage),
+                    reinterpret_cast<const uint8_t *>(work_f32),
+                    size_t(kDf2WorkGateOutF32) * sizeof(float),
+                    size_t(K) * 256ull * sizeof(float),
+                    df.work_buf->size);
+                gate_staged = true;
+            }
+            const float * gate = gate_stage + step * 256u;
+            qwen_wc_stream_copy_span(
+                reinterpret_cast<uint8_t *>(cb_row_stage),
+                reinterpret_cast<const uint8_t *>(df.pred_codebook_bf16),
+                size_t(prev) * 256ull * sizeof(uint16_t),
+                256ull * sizeof(uint16_t),
+                cb_total_bytes);
+            qwen_df2_build_cond256(cb_row_stage, gate, cond);
+        }
 
         float scores[16];
         int32_t cids[16];
@@ -2093,15 +2163,25 @@ static uint32_t qwen_glim_dflash2_draft_block_impl(
                 cids[k]   = -1;
                 continue;
             }
+            float sc = -1.0e30f;
+            if (precomp_row) {
+                sc = precomp_row[k];
+                if (!std::isfinite(sc)) {
+                    scores[k] = -1.0e30f;
+                    cids[k]   = -1;
+                    continue;
+                }
+            } else {
+                qwen_wc_stream_copy_span(
+                    reinterpret_cast<uint8_t *>(cb_row_stage),
+                    reinterpret_cast<const uint8_t *>(df.succ_codebook_bf16),
+                    size_t(cid) * 256ull * sizeof(uint16_t),
+                    256ull * sizeof(uint16_t),
+                    cb_total_bytes);
+                sc = unary + qwen_df2_dot256_bf16_f32(cb_row_stage, cond);
+            }
             valid_mask |= (1u << k);
             cids[k] = static_cast<int32_t>(cid);
-            qwen_wc_stream_copy_span(
-                reinterpret_cast<uint8_t *>(cb_row_stage),
-                reinterpret_cast<const uint8_t *>(df.succ_codebook_bf16),
-                size_t(cid) * 256ull * sizeof(uint16_t),
-                256ull * sizeof(uint16_t),
-                cb_total_bytes);
-            const float sc = unary + qwen_df2_dot256_bf16_f32(cb_row_stage, cond);
             scores[k] = sc;
             if (sc > s1) {
                 s3 = s2; b3 = b2;
@@ -2309,6 +2389,7 @@ static uint32_t qwen_glim_dflash2_draft_block_impl(
         uint32_t step;
         int32_t  tok;
         float    q;
+        float    raw_mass;
     };
     ForkCand forks[14]{};
     uint32_t n_forks = 0u;
@@ -2325,10 +2406,11 @@ static uint32_t qwen_glim_dflash2_draft_block_impl(
     int32_t prev_tok = anchor_tok_id;
     uint32_t n_a = 0u;
     int32_t a_buf[16]{};
+    float   a_mass[16]{};
     float reach_p = 1.0f;
     const uint32_t max_a = std::min<uint32_t>(K, max_tot_draft);
 
-    bool used_root_rescue = false;
+    bool used_split_frontier = false;
     float root_p2_saved = 0.0f;
     for (uint32_t step = 0u; step < max_a; ++step) {
         int32_t id1 = -1, id2 = -1, id3 = -1;
@@ -2336,19 +2418,25 @@ static uint32_t qwen_glim_dflash2_draft_block_impl(
         if (!eval_step_top3(step, prev_tok, id1, p1, id2, p2, id3, p3)) {
             break;
         }
-        // Primary console: exact 81%-acceptance thresholds (`p_min`, `0.94 * p_min`, `0.90 * p_min` + >=0.82 Root-Rescue).
-        // Secondary lookahead (`remote_la_mode`): balanced high-match gate (`p0 >= 0.61`, no weak p1=0.42 root-rescue)
-        // delivering 100+ zero-wait lookahead matches/request (~83% acceptance) without interrupting 4-token streaks!
+        // Dynamic CTree-5 probability-maximizing lattice walk:
+        // - Primary Path A thresholds (`p_min`, `0.94 * p_min`, `0.90 * p_min`).
+        // - Any-depth (`step in 0..2`) 2-way frontier split (`used_split_frontier`) when `p1 < step_p_min`
+        //   yet `(id1, id2)` both exceed the 12.6% marginal _c5 column break-even (`reach_p * p2 >= 0.14`, `p1 + p2 >= 0.56`).
+        // - Along accepted Path A steps (`step in 0..2`), runner-up `id2` with `reach_p * p2 >= 0.14` is recorded
+        //   into `forks[]` so unused _c5 draft slots automatically harvest the highest-mass alternative branch!
         const float eff_root_pmin = remote_la_mode ? std::max<float>(0.61f, p_min + 0.03f) : p_min;
         const float step_p_min = (step == 0u)
             ? eff_root_pmin
-            : (used_root_rescue
-                ? 1.01f
+            : (used_split_frontier
+                ? ((step == 1u) ? std::max<float>(0.56f, eff_root_pmin + 0.04f) : 1.01f)
                 : ((step == 1u) ? (eff_root_pmin * 0.94f) : (eff_root_pmin * 0.90f)));
-        const bool root_tree_rescue =
-            (!remote_la_mode && tree8_mode && step == 0u && p1 < step_p_min && max_tot_draft >= 2u && id2 >= 0 &&
-             p1 >= 0.42f && p2 >= 0.32f && (p1 + p2) >= std::max<float>(p_min + 0.18f, 0.82f));
-        if (step_p_min > 0.0f && p1 < step_p_min && !root_tree_rescue) {
+        const bool frontier_tree_split =
+            (!remote_la_mode && tree8_mode && !used_split_frontier && step <= 2u &&
+             p1 < step_p_min && (n_a + 2u <= max_tot_draft) && id2 >= 0 && id2 != id1 &&
+             p1 >= 0.28f && p2 >= 0.15f &&
+             (reach_p * p1) >= 0.22f && (reach_p * p2) >= 0.14f &&
+             (p1 + p2) >= 0.56f);
+        if (step_p_min > 0.0f && p1 < step_p_min && !frontier_tree_split) {
             if (out_cands9 && step == 0u && id1 >= 0 && n_divs < 8u) {
                 divs[n_divs++] = DivCand{ 0u, 0u, id1, p1 };
                 if (id2 >= 0 && id2 != id1 && n_divs < 8u) {
@@ -2357,17 +2445,33 @@ static uint32_t qwen_glim_dflash2_draft_block_impl(
             }
             break;
         }
-        if (root_tree_rescue) {
-            used_root_rescue = true;
-            root_p2_saved = p2;
-            forks[n_forks++] = ForkCand{ 0u, id2, p2 };
-        } else if (out_cands9 && step <= 1u && id2 >= 0 && id2 != id1 && n_divs < 8u) {
-            // Focus remote lookahead divergences on `acc <= 1` where the secondary console lacks at most 1-2 KV tokens!
-            divs[n_divs++] = DivCand{ 0u, step, id2, reach_p * p2 };
+        if (frontier_tree_split) {
+            used_split_frontier = true;
+            const float f_mass = reach_p * p2;
+            if (step == 0u) {
+                root_p2_saved = p2;
+            }
+            if (n_forks < 14u) {
+                forks[n_forks++] = ForkCand{ step, id2, f_mass + 1.0f, f_mass };
+            }
+        } else {
+            if (!remote_la_mode && tree8_mode && step <= 2u && id2 >= 0 && id2 != id1 &&
+                p2 >= 0.15f && (reach_p * p2) >= 0.14f && n_forks < 14u) {
+                const float f_mass = reach_p * p2;
+                forks[n_forks++] = ForkCand{ step, id2, f_mass, f_mass };
+            }
+            if (out_cands9 && step <= 1u && id2 >= 0 && id2 != id1 && n_divs < 8u) {
+                divs[n_divs++] = DivCand{ 0u, step, id2, reach_p * p2 };
+            }
         }
+        a_mass[n_a] = reach_p * p1;
         a_buf[n_a++] = id1;
         prev_tok = id1;
         reach_p *= p1;
+        // Reserve 1 draft slot for the frontier split's Branch B partner `id2`!
+        if (used_split_frontier && (n_a + 1u >= max_tot_draft)) {
+            break;
+        }
     }
 
     auto populate_next_cands = [&](int32_t rescue_b0_tok) noexcept {
@@ -2458,7 +2562,7 @@ static uint32_t qwen_glim_dflash2_draft_block_impl(
     uint32_t n_b = 0u, split_b = 0u;
     const uint32_t n_c = 0u;
     int32_t rescue_b0 = -1;
-    if (n_a > 0u && n_a < max_tot_draft && n_forks > 0u) {
+    if (n_a > 0u && n_forks > 0u) {
         for (uint32_t i = 0u; i < n_forks; ++i) {
             for (uint32_t j = i + 1u; j < n_forks; ++j) {
                 if (forks[j].q > forks[i].q) {
@@ -2468,12 +2572,36 @@ static uint32_t qwen_glim_dflash2_draft_block_impl(
                 }
             }
         }
-        split_b = forks[0].step;
-        out_draft_ids[8]  = static_cast<int32_t>(split_b);
-        out_draft_ids[10] = forks[0].tok;
-        n_b = 1u;
-        out_draft_ids[9]  = 1;
-        if (split_b == 0u) rescue_b0 = forks[0].tok;
+        // If Path A filled all `max_tot_draft` slots (`n_a == 4`), preempt the lowest-value tail token `a_buf[n_a - 1]`
+        // whenever an earlier root/mid fork `forks[0]` has strictly higher unconditional probability mass (`+0.04`).
+        if (n_a == max_tot_draft && n_a >= 2u && forks[0].step + 1u < n_a &&
+            forks[0].tok >= 0 && forks[0].tok != a_buf[forks[0].step] &&
+            forks[0].raw_mass > a_mass[n_a - 1u] + 0.04f) {
+            --n_a;
+            out_draft_ids[0] = static_cast<int32_t>(n_a);
+            if (n_a < 7u) out_draft_ids[1u + n_a] = 0;
+        }
+        if (n_a < max_tot_draft && forks[0].step < n_a && forks[0].tok >= 0 && forks[0].tok != a_buf[forks[0].step]) {
+            split_b = forks[0].step;
+            const int32_t b0_id = forks[0].tok;
+            out_draft_ids[8]  = static_cast<int32_t>(split_b);
+            out_draft_ids[10] = b0_id;
+            n_b = 1u;
+            if ((n_a + 2u <= max_tot_draft) && (split_b + 1u < K)) {
+                int32_t b1_1 = -1, b1_2 = -1, b1_3 = -1;
+                float   bp1_1 = 0.0f, bp1_2 = 0.0f, bp1_3 = 0.0f;
+                if (eval_step_top3(split_b + 1u, b0_id, b1_1, bp1_1, b1_2, bp1_2, b1_3, bp1_3) &&
+                    b1_1 >= 0 && bp1_1 >= 0.50f && (forks[0].raw_mass * bp1_1) >= 0.14f) {
+                    out_draft_ids[11] = b1_1;
+                    n_b = 2u;
+                }
+            }
+            out_draft_ids[9] = static_cast<int32_t>(n_b);
+            if (split_b == 0u) {
+                rescue_b0 = b0_id;
+                if (root_p2_saved <= 0.0f) root_p2_saved = forks[0].raw_mass;
+            }
+        }
     }
     populate_next_cands(rescue_b0);
 

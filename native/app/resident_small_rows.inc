@@ -26,7 +26,15 @@ bool upload_small_rows(const std::array<std::uintptr_t,8>&addresses,
         end[i]=begin[i]+rounded(offset[i]-begin[i]+bytes);order[i]=i;
         if(end[i]>files_[files[i]].bytes)return false;
 #ifdef QWEN_IMMUTABLE_ROW_CACHE
-        if(row_cache_selected_&&(bytes==256||bytes==320||bytes==4096||bytes==5120||bytes==7072||bytes==7168||bytes==13312))cached[i]=row_cache_.get(files[i],offset[i],bytes);
+        if(row_cache_selected_&&(bytes==256||bytes==320||bytes==4096||bytes==5120||bytes==7072||bytes==7168||bytes==13312)){
+#if defined(GLIMMER15_NATIVE_TITLE)
+            if((bytes==7072||bytes==7168)&&!row_cache_.direct_mirror_attempted()){
+                ProfileScope timing(stats_.handle_ns);
+                (void)row_cache_.try_preload_direct_file(files[i],files_[files[i]].bytes,handle(files[i]));
+            }
+#endif
+            cached[i]=row_cache_.get(files[i],offset[i],bytes);
+        }
 #endif
     }
     std::sort(order.begin(),order.begin()+count,[&](auto a,auto b){

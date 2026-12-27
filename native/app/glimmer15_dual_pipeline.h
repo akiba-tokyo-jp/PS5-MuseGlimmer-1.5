@@ -118,8 +118,8 @@ struct DualPipelineConfig {
     std::string   peer_host;
     int           peer_port            = 8089;
     bool          dflash2_enabled      = true;
-    std::uint32_t dflash2_block_tokens = 4u; // B in [2..16] (Packed FP16 _c5 sweet spot: B=4, mv=4, p_min=0.50)
-    float         dflash2_p_min        = 0.50f;
+    std::uint32_t dflash2_block_tokens = 4u; // B in [2..16] (Dynamic CTree-5 + LDS IQ4NL LUT sweet spot: B=4, mv=4, p_min=0.48)
+    float         dflash2_p_min        = 0.48f;
     std::string   dflash2_bundle_path;
     std::uint64_t kv_vault_max_bytes           = (5632ull << 20); // 5.5 GiB Gigabit RAM Prefix KV Vault ceiling
     std::uint64_t kv_vault_min_free_flex_bytes = (1280ull << 20); // >= 1,280 MiB live OS Flexible RAM safety floor
@@ -1144,7 +1144,7 @@ class DualPipelineClient {
     std::atomic<bool>  dtail_discard_{false};
     std::int32_t       dtail_expected_pos_ = -1;
 
-    // Staged next-step DFlash-2 Tree-8 / linear draft block returned by Tail
+    // Staged next-step DFlash-2 Dynamic CTree-5 / Tree-8 / linear draft block returned by Tail
     bool          staged_valid_      = false;
     std::int32_t  staged_anchor_tok_ = -1;
     std::int32_t  staged_anchor_pos_ = -1;
@@ -1152,6 +1152,7 @@ class DualPipelineClient {
     std::uint32_t staged_split_b_    = 0u;
     std::uint32_t staged_nb_         = 0u;
     std::int32_t  staged_b0_         = -1;
+    std::int32_t  staged_b1_         = -1;
     std::array<std::int32_t, kDualMaxVerifyCols> staged_ids_{};
 
     mutable std::mutex    status_mtx_;
@@ -1179,14 +1180,21 @@ class DualPipelineClient {
             for (std::uint32_t j = 0u; j < na; ++j) {
                 staged_ids_[j] = dtail.draft_ids[j];
             }
-            if (nb == 1u && split_b < na && na + 1u < kDualMaxVerifyCols && dtail.draft_ids[na] >= 0) {
+            if (nb >= 1u && nb <= 2u && split_b < na && (na + nb) < kDualMaxVerifyCols && dtail.draft_ids[na] >= 0) {
                 staged_split_b_ = split_b;
-                staged_nb_      = 1u;
                 staged_b0_      = dtail.draft_ids[na];
+                if (nb >= 2u && dtail.draft_ids[na + 1u] >= 0) {
+                    staged_nb_ = 2u;
+                    staged_b1_ = dtail.draft_ids[na + 1u];
+                } else {
+                    staged_nb_ = 1u;
+                    staged_b1_ = -1;
+                }
             } else {
                 staged_split_b_ = 0u;
                 staged_nb_      = 0u;
                 staged_b0_      = -1;
+                staged_b1_      = -1;
             }
         }
     }
@@ -1388,6 +1396,7 @@ public:
         staged_split_b_    = 0u;
         staged_nb_         = 0u;
         staged_b0_         = -1;
+        staged_b1_         = -1;
         staged_anchor_tok_ = -1;
         staged_anchor_pos_ = -1;
         dtail_discard_.store(true, std::memory_order_release);
@@ -1403,12 +1412,14 @@ public:
         std::uint32_t * out_split_b,
         std::int32_t * out_b0,
         std::uint32_t * out_nb,
-        bool allow_tree = true) noexcept
+        bool allow_tree = true,
+        std::int32_t * out_b1 = nullptr) noexcept
     {
 #if !defined(_WIN32)
         if (out_na)      *out_na = 0u;
         if (out_split_b) *out_split_b = 0u;
         if (out_b0)      *out_b0 = -1;
+        if (out_b1)      *out_b1 = -1;
         if (out_nb)      *out_nb = 0u;
         {
             std::lock_guard<std::mutex> lk(sock_mtx_);
@@ -1429,21 +1440,28 @@ public:
         std::uint32_t nb = 0u;
         std::uint32_t sb = 0u;
         std::int32_t  b0 = -1;
-        if (allow_tree && staged_nb_ == 1u && staged_split_b_ < na &&
+        std::int32_t  b1 = -1;
+        if (allow_tree && staged_nb_ >= 1u && staged_split_b_ < na &&
             na + 1u <= max_total_draft && staged_b0_ >= 0) {
-            nb = 1u;
             sb = staged_split_b_;
             b0 = staged_b0_;
+            if (out_b1 != nullptr && staged_nb_ >= 2u && na + 2u <= max_total_draft && staged_b1_ >= 0) {
+                nb = 2u;
+                b1 = staged_b1_;
+            } else {
+                nb = 1u;
+            }
         }
         clear_staged_draft();
         if (out_na)      *out_na = na;
         if (out_split_b) *out_split_b = sb;
         if (out_b0)      *out_b0 = b0;
+        if (out_b1)      *out_b1 = b1;
         if (out_nb)      *out_nb = nb;
         return na + nb;
 #else
         (void)expected_anchor_tok; (void)expected_anchor_pos; (void)max_total_draft;
-        (void)out_a; (void)out_na; (void)out_split_b; (void)out_b0; (void)out_nb; (void)allow_tree;
+        (void)out_a; (void)out_na; (void)out_split_b; (void)out_b0; (void)out_nb; (void)allow_tree; (void)out_b1;
         return 0u;
 #endif
     }
@@ -1817,7 +1835,8 @@ public:
         std::int32_t tree_b0 = -1,
         std::uint32_t block_and_cap_override = 0u,
         float p_min_override = -1.0f,
-        bool allow_next_tree = true)
+        bool allow_next_tree = true,
+        std::int32_t tree_b1 = -1)
     {
 #if !defined(_WIN32)
         if (!x27_f32 || n_cols == 0u || n_cols > kDualMaxVerifyCols || !out_row_stride) {
@@ -1840,9 +1859,11 @@ public:
             : ((eff_bt <= 4u) ? eff_bt : std::min<std::uint32_t>(7u, std::max<std::uint32_t>(3u, eff_bt - 1u)));
         const float eff_pmin = (p_min_override >= 0.0f && p_min_override <= 0.95f) ? p_min_override : cfg_.dflash2_p_min;
 
-        const bool is_tree = (tree_nb == 1u && tree_na > 0u && tree_split_b < tree_na &&
-                              n_cols == 1u + tree_na + 1u && tree_b0 >= 0);
+        const bool is_tree = (tree_nb >= 1u && tree_nb <= 2u && tree_na > 0u && tree_split_b < tree_na &&
+                              n_cols == 1u + tree_na + tree_nb && tree_b0 >= 0 &&
+                              (tree_nb < 2u || tree_b1 >= 0));
         const std::uint32_t eff_na = is_tree ? tree_na : (n_cols - 1u);
+        const std::uint32_t eff_nb = is_tree ? tree_nb : 0u;
 
         DualDecodeMetaPayload meta{};
         meta.block_tokens =
@@ -1851,13 +1872,16 @@ public:
             (allow_next_tree ? 0u : (1u << 15u)) |
             ((eff_na & 0xFu) << 16u) |
             (((is_tree ? tree_split_b : 0u) & 0xFu) << 20u) |
-            (((is_tree ? 1u : 0u) & 0xFu) << 24u);
+            ((eff_nb & 0xFu) << 24u);
         meta.p_min = eff_pmin;
         for (std::uint32_t j = 0u; j < eff_na; ++j) {
             meta.draft_ids[j] = draft_ids ? draft_ids[j] : -1;
         }
         if (is_tree) {
             meta.draft_ids[eff_na] = tree_b0;
+            if (eff_nb >= 2u) {
+                meta.draft_ids[eff_na + 1u] = tree_b1;
+            }
         }
 
         const std::size_t x27_bytes = std::size_t(n_cols) * kDualX27Q16Bytes;
@@ -1945,7 +1969,7 @@ public:
         (void)cur_pos; (void)n_cols; (void)draft_ids; (void)x27_f32; (void)tap1_f32; (void)tap13_f32; (void)tap25_f32;
         (void)need_full_logits; (void)want_dflash; (void)n_vocab; (void)out_row_stride;
         (void)want_compact_top2; (void)tree_na; (void)tree_split_b; (void)tree_nb; (void)tree_b0;
-        (void)block_and_cap_override; (void)p_min_override; (void)allow_next_tree;
+        (void)block_and_cap_override; (void)p_min_override; (void)allow_next_tree; (void)tree_b1;
         return nullptr;
 #endif
     }

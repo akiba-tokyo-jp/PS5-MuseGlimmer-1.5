@@ -11,6 +11,7 @@
 #define QWEN_ROW_CACHE_HAS_PS5_FLEX_MMAP 1
 #include <ps5platform/kernel.h>
 #include <sys/mman.h>
+#include <unistd.h>
 #else
 #define QWEN_ROW_CACHE_HAS_PS5_FLEX_MMAP 0
 #endif
@@ -170,6 +171,35 @@ class ImmutableRowCache {
     SetBank<16, 1, 1, 1, 1> ple_;
     SetBank<7168, 1024, 128, 4, 1024> embedding_;
     SetBank<13312, 256, 32, 4, 256> embedding_bf16_;
+#if QWEN_ROW_CACHE_HAS_PS5_FLEX_MMAP
+    struct DirectFileMirror {
+        unsigned char * ptr         = nullptr;
+        std::int64_t    phys        = -1;
+        std::size_t     alloc_bytes = 0;
+        std::uint64_t   valid_bytes = 0;
+        std::size_t     file        = SIZE_MAX;
+        bool            attempted   = false;
+
+        DirectFileMirror() = default;
+        ~DirectFileMirror() { release(); }
+        DirectFileMirror(const DirectFileMirror &) = delete;
+        DirectFileMirror & operator=(const DirectFileMirror &) = delete;
+
+        void release() noexcept {
+            if (ptr && alloc_bytes > 0) {
+                (void)sceKernelMunmap(ptr, alloc_bytes);
+            }
+            if (phys >= 0 && alloc_bytes > 0) {
+                (void)sceKernelReleaseDirectMemory(phys, alloc_bytes);
+            }
+            ptr         = nullptr;
+            phys        = -1;
+            alloc_bytes = 0;
+            valid_bytes = 0;
+            file        = SIZE_MAX;
+        }
+    } direct_mirror_;
+#endif
 #else
     SetBank<320, 16384, 1024, 4, 32768> ple_;
     SetBank<5120, 1024, 128, 4, 1024> embedding_;
@@ -214,8 +244,124 @@ public:
     static constexpr std::size_t embedding_capacity = 32ull;
     static constexpr std::size_t payload_bytes = 320 * 1024 + 5120 * 32;
 #endif
+    bool direct_mirror_attempted() const noexcept {
+#if defined(GLIMMER15_NATIVE_TITLE) && QWEN_ROW_CACHE_HAS_PS5_FLEX_MMAP
+        return direct_mirror_.attempted;
+#else
+        return true;
+#endif
+    }
+
+    bool try_preload_direct_file(std::size_t file, std::uint64_t file_bytes, int fd) noexcept {
+#if defined(GLIMMER15_NATIVE_TITLE) && QWEN_ROW_CACHE_HAS_PS5_FLEX_MMAP
+        if (direct_mirror_.attempted) return direct_mirror_.ptr != nullptr;
+        direct_mirror_.attempted = true;
+        if (fd < 0 || file_bytes < (64ull << 20) || file_bytes > (2048ull << 20)) return false;
+
+        const auto pool = sceKernelGetDirectMemorySize();
+        if (pool <= 0) return false;
+        std::int64_t largest_start = -1;
+        std::size_t  largest_avail = 0;
+        if (sceKernelAvailableDirectMemorySize(
+                0, pool, PS5_KERNEL_DIRECT_ALIGNMENT, &largest_start, &largest_avail) != 0 ||
+            largest_avail < (128ull << 20)) {
+            return false;
+        }
+        struct Span { std::int64_t lo, hi; };
+        Span stk[64];
+        int sp = 0;
+        stk[sp++] = { 0, pool };
+        std::uint64_t total_avail = 0;
+        int iters = 0;
+        while (sp > 0 && iters++ < 128) {
+            const Span cur = stk[--sp];
+            if (cur.hi - cur.lo < std::int64_t(PS5_KERNEL_DIRECT_ALIGNMENT)) continue;
+            std::int64_t st = -1;
+            std::size_t  av = 0;
+            if (sceKernelAvailableDirectMemorySize(
+                    cur.lo, cur.hi, PS5_KERNEL_DIRECT_ALIGNMENT, &st, &av) != 0 ||
+                av == 0 || st < cur.lo) {
+                continue;
+            }
+            total_avail += av;
+            const std::int64_t ed = st + static_cast<std::int64_t>(av);
+            if (st > cur.lo && sp < 64) stk[sp++] = { cur.lo, st };
+            if (ed < cur.hi && sp < 64) stk[sp++] = { ed, cur.hi };
+        }
+
+        // Preserve >= 1,344 MiB free Direct RAM (>= 1,024 MiB OS hard reserve + 320 MiB Prefix KV Cache headroom):
+        //   - Single-PS5 52L (~1,213 MiB free): allocates 0 B (100% untouched).
+        //   - Dual-PS5 28L Head (~3,632 MiB free): mirrors 100% of 1.33 GiB token_embd.weight -> 0 B runtime SSD I/O!
+        //   - Dual-PS5 24L Tail (~2,010 MiB free): mirrors ~666 MiB (~98.7K most frequent BPE rows) + Flexible SetBank fallback!
+        constexpr std::uint64_t kDirectReserveFloor = 1344ull << 20;
+        constexpr std::uint64_t kGran = 2ull << 20;
+        if (total_avail <= kDirectReserveFloor + (128ull << 20)) return false;
+
+        const std::uint64_t budget = total_avail - kDirectReserveFloor;
+        const std::uint64_t full_aligned = ((file_bytes + kGran - 1ull) / kGran) * kGran;
+        std::size_t alloc_b = 0;
+        std::uint64_t target_b = 0;
+        if (budget >= full_aligned && largest_avail >= full_aligned) {
+            alloc_b  = static_cast<std::size_t>(full_aligned);
+            target_b = file_bytes;
+        } else {
+            const std::uint64_t cap = std::min<std::uint64_t>(budget, largest_avail) & ~(kGran - 1ull);
+            if (cap < (128ull << 20)) return false;
+            alloc_b  = static_cast<std::size_t>(cap);
+            target_b = cap;
+        }
+
+        std::int64_t phys = -1;
+        if (sceKernelAllocateDirectMemory(
+                0, pool, alloc_b, PS5_KERNEL_DIRECT_ALIGNMENT,
+                PS5_KERNEL_DIRECT_TYPE_CPU, &phys) != 0 || phys < 0) {
+            return false;
+        }
+        void * addr = nullptr;
+        if (sceKernelMapDirectMemory(
+                &addr, alloc_b,
+                PS5_KERNEL_PROT_CPU_READ | PS5_KERNEL_PROT_CPU_WRITE,
+                0, phys, PS5_KERNEL_DIRECT_ALIGNMENT) != 0 || !addr) {
+            (void)sceKernelReleaseDirectMemory(phys, alloc_b);
+            return false;
+        }
+        auto * dst = static_cast<unsigned char *>(addr);
+        constexpr std::size_t kChunk = 4ull << 20;
+        std::uint64_t done = 0;
+        while (done < target_b) {
+            const std::uint64_t rem = target_b - done;
+            const std::size_t req_len = (rem >= kChunk)
+                ? kChunk
+                : static_cast<std::size_t>((rem + 16383ull) & ~16383ull);
+            const ssize_t got = ::pread(fd, dst + done, req_len, static_cast<off_t>(done));
+            const std::uint64_t min_need = std::min<std::uint64_t>(rem, file_bytes - done);
+            if (got <= 0 || static_cast<std::uint64_t>(got) < std::min<std::uint64_t>(req_len, min_need)) {
+                (void)sceKernelMunmap(addr, alloc_b);
+                (void)sceKernelReleaseDirectMemory(phys, alloc_b);
+                return false;
+            }
+            done += static_cast<std::uint64_t>(got);
+        }
+        direct_mirror_.ptr         = dst;
+        direct_mirror_.phys        = phys;
+        direct_mirror_.alloc_bytes = alloc_b;
+        direct_mirror_.valid_bytes = target_b;
+        direct_mirror_.file        = file;
+        return true;
+#else
+        (void)file; (void)file_bytes; (void)fd;
+        return false;
+#endif
+    }
+
     bool contains_readonly(std::size_t file, std::uint64_t offset, std::size_t bytes) const noexcept {
 #if defined(GLIMMER15_NATIVE_TITLE)
+#if QWEN_ROW_CACHE_HAS_PS5_FLEX_MMAP
+        if (is_emb_row(bytes) && direct_mirror_.ptr && direct_mirror_.file == file &&
+            offset <= direct_mirror_.valid_bytes && bytes <= direct_mirror_.valid_bytes - offset) {
+            return true;
+        }
+#endif
         return is_emb_row(bytes) ? embedding_.contains_readonly(file, offset)
              : is_emb_bf16_row(bytes) ? embedding_bf16_.contains_readonly(file, offset)
              : false;
@@ -230,6 +376,13 @@ public:
     }
     const void*get(std::size_t file,std::uint64_t offset,std::size_t bytes){
 #if defined(GLIMMER15_NATIVE_TITLE)
+#if QWEN_ROW_CACHE_HAS_PS5_FLEX_MMAP
+        if(is_emb_row(bytes)&&direct_mirror_.ptr&&direct_mirror_.file==file&&
+           offset<=direct_mirror_.valid_bytes&&bytes<=direct_mirror_.valid_bytes-offset){
+            ++hits_;
+            return direct_mirror_.ptr+offset;
+        }
+#endif
         const void*p=is_emb_row(bytes)?embedding_.get(file,offset,++tick_):is_emb_bf16_row(bytes)?embedding_bf16_.get(file,offset,++tick_):nullptr;
 #else
         const void*p=is_ple_row(bytes)?ple_.get(file,offset,++tick_):is_emb_row(bytes)?embedding_.get(file,offset,++tick_):nullptr;
@@ -245,6 +398,12 @@ public:
             Row_copy(ple_,file,offset,bytes,data,++tick_);
 #endif
         }else if(is_emb_row(bytes)){
+#if defined(GLIMMER15_NATIVE_TITLE) && QWEN_ROW_CACHE_HAS_PS5_FLEX_MMAP
+            if(direct_mirror_.ptr&&direct_mirror_.file==file&&
+               offset<=direct_mirror_.valid_bytes&&bytes<=direct_mirror_.valid_bytes-offset){
+                return;
+            }
+#endif
 #if defined(QWEN4_NATIVE_TITLE) || defined(GLIMMER15_NATIVE_TITLE)
             embedding_.put(file,offset,bytes,data,++tick_);
 #else
