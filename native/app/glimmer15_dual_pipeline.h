@@ -43,6 +43,26 @@
 #include <unistd.h>
 #endif
 
+#if defined(__ELF__)
+extern "C" bool qwen_glim_vault_drafter_init(const char * runtime_dir) noexcept __attribute__((weak));
+extern "C" void qwen_glim_vault_drafter_reset(std::int32_t trim_len) noexcept __attribute__((weak));
+extern "C" std::uint32_t qwen_glim_vault_drafter_lookahead(
+    std::uint32_t flags,
+    std::int32_t  commit_pos_base,
+    std::uint32_t n_commit,
+    const std::int32_t * commit_toks,
+    const float * commit_taps_3x6656,
+    std::int32_t  cur_pos,
+    std::int32_t  pending_tok,
+    std::uint32_t cur_na,
+    const std::int32_t * cur_a,
+    std::uint32_t cur_split_b,
+    std::uint32_t cur_nb,
+    const std::int32_t * cur_b,
+    std::int32_t * out_entries4x12) noexcept __attribute__((weak));
+extern "C" void qwen_glim_vault_drafter_stats(std::uint64_t * out4) noexcept __attribute__((weak));
+#endif
+
 namespace glimmer15_dual {
 
 enum class PipelineRole : std::uint8_t {
@@ -74,7 +94,7 @@ struct DualPipelineConfig {
     std::string   peer_host;
     int           peer_port            = 8089;
     bool          dflash2_enabled      = true;
-    std::uint32_t dflash2_block_tokens = 4u; // B in [2..16] (1 anchor + B-1 draft tokens; B=4, p_min=0.60 hardware optimum)
+    std::uint32_t dflash2_block_tokens = 4u; // B in [2..16] (Tree-4 + Packed FP16 _c4 default B=4, p_min=0.60)
     float         dflash2_p_min        = 0.60f;
     std::string   dflash2_bundle_path;
     std::uint64_t kv_vault_max_bytes           = (5632ull << 20); // 5.5 GiB Gigabit RAM Prefix KV Vault ceiling
@@ -98,10 +118,12 @@ static constexpr std::uint16_t kDualCmdPingStatus   = 1u;
 static constexpr std::uint16_t kDualCmdKvOp         = 2u;
 static constexpr std::uint16_t kDualCmdPrefillChunk = 3u;
 static constexpr std::uint16_t kDualCmdDecodeVerify = 4u;
-static constexpr std::uint16_t kDualCmdVaultPing    = 10u;
-static constexpr std::uint16_t kDualCmdVaultPut     = 11u;
-static constexpr std::uint16_t kDualCmdVaultGet     = 12u;
-static constexpr std::uint16_t kDualCmdVaultDelete  = 13u;
+static constexpr std::uint16_t kDualCmdVaultPing       = 10u;
+static constexpr std::uint16_t kDualCmdVaultPut        = 11u;
+static constexpr std::uint16_t kDualCmdVaultGet        = 12u;
+static constexpr std::uint16_t kDualCmdVaultDelete     = 13u;
+static constexpr std::uint16_t kDualCmdLookaheadDraft  = 14u;
+static constexpr std::uint16_t kDualCmdLookaheadReset  = 15u;
 
 static constexpr std::uint32_t kDualKvVaultMaxSlots = 32u;
 static constexpr std::size_t   kDualKvVaultMaxBlobBytes = (384ull << 20);
@@ -206,6 +228,21 @@ struct DualKvVaultStatusPayload {
     std::uint32_t max_slots;
 };
 static_assert(sizeof(DualKvVaultStatusPayload) == 80, "DualKvVaultStatusPayload must be 80 bytes");
+
+struct DualLookaheadReqPayloadHdr {
+    std::uint32_t flags;           // bit 0: reset KV ring before commit
+    std::int32_t  commit_pos_base;
+    std::uint32_t n_commit;        // 1..8
+    std::int32_t  commit_toks[8];
+    std::int32_t  cur_pos;
+    std::int32_t  pending_tok;
+    std::uint32_t cur_na;          // 0..7
+    std::int32_t  cur_a[7];
+    std::uint32_t cur_split_b;
+    std::uint32_t cur_nb;          // 0..4
+    std::int32_t  cur_b[4];
+};
+static_assert(sizeof(DualLookaheadReqPayloadHdr) == 108, "DualLookaheadReqPayloadHdr must be 108 bytes");
 #pragma pack(pop)
 
 // =============================================================================
@@ -1715,6 +1752,68 @@ inline bool serve_vault_rpc_one_request(int cfd, RemoteKvVaultStore * store) noe
         store->add_wire_tx(sizeof(resp));
         return true;
     }
+    if (req.cmd == kDualCmdLookaheadReset) {
+        if (req.payload_bytes != 0u) return false;
+#if defined(__ELF__)
+        if (qwen_glim_vault_drafter_reset) {
+            qwen_glim_vault_drafter_reset(req.arg0);
+        }
+#endif
+        DualRpcRespHeader resp{ kDualRespMagic, req.cmd, kDualStatusOk, req.seq_no, 0u, 0, 0, 0u, 0u };
+        if (!send_all_exact(cfd, &resp, sizeof(resp))) return false;
+        store->add_wire_tx(sizeof(resp));
+        return true;
+    }
+    if (req.cmd == kDualCmdLookaheadDraft) {
+        if (req.payload_bytes < sizeof(DualLookaheadReqPayloadHdr) ||
+            req.payload_bytes > sizeof(DualLookaheadReqPayloadHdr) + 8u * kDualTapQ8Bytes) {
+            return false;
+        }
+        DualLookaheadReqPayloadHdr lhdr{};
+        if (!recv_all_exact(cfd, &lhdr, sizeof(lhdr))) return false;
+        const std::size_t rem_q8 = req.payload_bytes - sizeof(lhdr);
+        if (lhdr.n_commit > 8u || rem_q8 != std::size_t(lhdr.n_commit) * kDualTapQ8Bytes) {
+            return false;
+        }
+        static thread_local std::vector<std::uint8_t> rx_q8(8u * kDualTapQ8Bytes);
+        static thread_local std::vector<float>        f32_taps(8u * kDualTapFloats);
+        if (rem_q8 > 0u && !recv_all_exact(cfd, rx_q8.data(), rem_q8)) {
+            return false;
+        }
+        store->add_wire_rx(req.payload_bytes);
+        if (lhdr.n_commit > 0u) {
+            dequantize_taps_3x6656_q8_0(rx_q8.data(), lhdr.n_commit, f32_taps.data());
+        }
+        std::int32_t entries[48]{};
+        std::uint32_t n_ent = 0u;
+#if defined(__ELF__)
+        if (qwen_glim_vault_drafter_lookahead) {
+            n_ent = qwen_glim_vault_drafter_lookahead(
+                lhdr.flags,
+                lhdr.commit_pos_base,
+                lhdr.n_commit,
+                lhdr.commit_toks,
+                f32_taps.data(),
+                lhdr.cur_pos,
+                lhdr.pending_tok,
+                lhdr.cur_na,
+                lhdr.cur_a,
+                lhdr.cur_split_b,
+                lhdr.cur_nb,
+                lhdr.cur_b,
+                entries);
+        }
+#endif
+        const std::uint32_t pay_b = (n_ent > 0u) ? static_cast<std::uint32_t>(sizeof(entries)) : 0u;
+        DualRpcRespHeader resp{
+            kDualRespMagic, req.cmd, (n_ent > 0u) ? kDualStatusOk : kDualStatusMiss,
+            req.seq_no, pay_b, static_cast<std::int32_t>(n_ent), 0, 0u, 0u
+        };
+        if (!send_all_exact(cfd, &resp, sizeof(resp))) return false;
+        if (pay_b > 0u && !send_all_exact(cfd, entries, pay_b)) return false;
+        store->add_wire_tx(sizeof(resp) + pay_b);
+        return true;
+    }
     return false;
 }
 
@@ -1729,8 +1828,14 @@ inline void serve_vault_http_once(
     const ssize_t got = ::recv(cfd, req_buf, sizeof(req_buf) - 1u, 0);
     if (got > 0) {
         const DualKvVaultStatusPayload st = store->snapshot_status();
+        std::uint64_t vd_st[4]{0ull, 0ull, 0ull, 0ull};
+#if defined(__ELF__)
+        if (qwen_glim_vault_drafter_stats) {
+            qwen_glim_vault_drafter_stats(vd_st);
+        }
+#endif
         const double up_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_boot).count();
-        char body[1536];
+        char body[1792];
         const int body_len = std::snprintf(
             body, sizeof(body),
             "{\"status\":\"ok\",\"state\":\"READY\",\"ready\":true,\"busy\":false,"
@@ -1739,8 +1844,9 @@ inline void serve_vault_http_once(
             "\"kv_vault\":{\"max_bytes\":%llu,\"used_bytes\":%llu,\"available_flexible_bytes\":%llu,"
             "\"active_slots\":%u,\"max_slots\":%u,\"put_calls\":%llu,\"get_hits\":%llu,"
             "\"get_misses\":%llu,\"evictions\":%llu,\"bytes_rx\":%llu,\"bytes_tx\":%llu},"
+            "\"vault_gpu_drafter\":{\"ready\":%s,\"lookahead_calls\":%llu,\"lookahead_entries\":%llu,\"lookahead_us\":%llu},"
             "\"extra\":{\"title_id\":\"PPSA99195\",\"n_ctx\":131072,\"pipeline_role\":\"kv_vault\","
-            "\"profile\":\"profile_remote_kv_vault\",\"gpu_wired_bytes\":0}}\n",
+            "\"profile\":\"profile_remote_kv_vault\"}}\n",
             rpc_port,
             up_s,
             static_cast<unsigned long long>(st.max_bytes),
@@ -1753,7 +1859,11 @@ inline void serve_vault_http_once(
             static_cast<unsigned long long>(st.get_misses),
             static_cast<unsigned long long>(st.evictions),
             static_cast<unsigned long long>(st.bytes_rx),
-            static_cast<unsigned long long>(st.bytes_tx));
+            static_cast<unsigned long long>(st.bytes_tx),
+            vd_st[0] ? "true" : "false",
+            static_cast<unsigned long long>(vd_st[1]),
+            static_cast<unsigned long long>(vd_st[2]),
+            static_cast<unsigned long long>(vd_st[3]));
         const int safe_blen = (body_len > 0 && body_len < static_cast<int>(sizeof(body))) ? body_len : 0;
         char hdr[384];
         const int hdr_len = std::snprintf(
@@ -2240,6 +2350,311 @@ public:
         return false;
 #else
         (void)slot_idx;
+        return false;
+#endif
+    }
+};
+
+// Dedicated Non-Blocking Background Lookahead RPC Coordinator (.70 -> .74:8089):
+// Runs `.74`'s Full-202,048-Vocab Eagle1L GPU Lookahead CONCURRENTLY during `.70`'s ~50 ms 52-layer verification pass!
+class AsyncLookaheadClient {
+#if !defined(_WIN32)
+    std::string             peer_host_;
+    int                     peer_port_ = 8089;
+    std::mutex              mtx_;
+    std::condition_variable cv_work_;
+    std::condition_variable cv_done_;
+    std::thread             worker_;
+    int                     fd_        = -1;
+    std::uint32_t           seq_no_    = 0u;
+    bool                    running_   = false;
+    bool                    stop_      = false;
+    bool                    remote_gpu_unavailable_ = false;
+
+    std::uint64_t              queued_job_id_ = 0ull;
+    std::uint64_t              done_job_id_   = 0ull;
+    DualLookaheadReqPayloadHdr pending_hdr_{};
+    std::vector<float>         pending_h1_;
+    std::vector<float>         pending_h25_;
+    std::vector<float>         pending_h51_;
+
+    std::uint32_t              ready_n_entries_ = 0u;
+    std::array<std::int32_t, 48> ready_entries_{};
+
+    void close_fd() noexcept {
+        if (fd_ >= 0) {
+            ::close(fd_);
+            fd_ = -1;
+        }
+    }
+
+    bool ensure_fd() noexcept {
+        if (fd_ >= 0) return true;
+        if (peer_host_.empty() || peer_port_ <= 0) return false;
+        fd_ = connect_tcp_nodelay(peer_host_, peer_port_);
+        if (fd_ >= 0) {
+            configure_vault_client_timeouts(fd_, 400);
+            return true;
+        }
+        return false;
+    }
+
+    void worker_loop() noexcept {
+        DualLookaheadReqPayloadHdr loc_hdr{};
+        std::vector<float>         loc_h1(8u * kDualEmbdDim);
+        std::vector<float>         loc_h25(8u * kDualEmbdDim);
+        std::vector<float>         loc_h51(8u * kDualEmbdDim);
+        std::vector<std::uint8_t>  loc_q8(8u * kDualTapQ8Bytes);
+        for (;;) {
+            std::uint64_t jid = 0ull;
+            std::size_t   q8_len = 0u;
+            {
+                std::unique_lock<std::mutex> lk(mtx_);
+                cv_work_.wait(lk, [&]() { return stop_ || (queued_job_id_ > done_job_id_); });
+                if (stop_) break;
+                jid = queued_job_id_;
+                loc_hdr = pending_hdr_;
+                const std::size_t f_bytes = std::size_t(loc_hdr.n_commit) * kDualEmbdDim * sizeof(float);
+                if (f_bytes > 0u && pending_h1_.size() * sizeof(float) >= f_bytes) {
+                    std::memcpy(loc_h1.data(),  pending_h1_.data(),  f_bytes);
+                    std::memcpy(loc_h25.data(), pending_h25_.data(), f_bytes);
+                    std::memcpy(loc_h51.data(), pending_h51_.data(), f_bytes);
+                }
+            }
+            if (loc_hdr.n_commit > 0u) {
+                quantize_taps_3x6656_q8_0(loc_h1.data(), loc_h25.data(), loc_h51.data(), 0u, loc_hdr.n_commit, loc_q8.data());
+                q8_len = std::size_t(loc_hdr.n_commit) * kDualTapQ8Bytes;
+            }
+
+            std::uint32_t got_entries = 0u;
+            std::array<std::int32_t, 48> loc_ent{};
+            if (!remote_gpu_unavailable_ && ensure_fd()) {
+                DualRpcReqHeader req{};
+                req.magic         = kDualReqMagic;
+                req.cmd           = kDualCmdLookaheadDraft;
+                req.seq_no        = ++seq_no_;
+                req.payload_bytes = static_cast<std::uint32_t>(sizeof(loc_hdr) + q8_len);
+
+                bool ok = send_all_exact(fd_, &req, sizeof(req)) &&
+                          send_all_exact(fd_, &loc_hdr, sizeof(loc_hdr)) &&
+                          (q8_len == 0u || send_all_exact(fd_, loc_q8.data(), q8_len));
+                DualRpcRespHeader resp{};
+                if (ok &&
+                    recv_all_exact(fd_, &resp, sizeof(resp)) &&
+                    resp.magic == kDualRespMagic &&
+                    resp.cmd == kDualCmdLookaheadDraft &&
+                    resp.seq_no == req.seq_no) {
+                    if (resp.status == kDualStatusOk && resp.payload_bytes == sizeof(loc_ent) &&
+                        resp.res0 > 0 && resp.res0 <= 4) {
+                        if (recv_all_exact(fd_, loc_ent.data(), sizeof(loc_ent))) {
+                            got_entries = static_cast<std::uint32_t>(resp.res0);
+                        } else {
+                            close_fd();
+                        }
+                    } else if (resp.payload_bytes > 0u) {
+                        close_fd();
+                    }
+                } else {
+                    close_fd();
+                }
+            }
+
+            {
+                std::lock_guard<std::mutex> lk(mtx_);
+                if (jid >= done_job_id_) {
+                    done_job_id_ = jid;
+                    ready_n_entries_ = got_entries;
+                    ready_entries_   = loc_ent;
+                }
+            }
+            cv_done_.notify_all();
+        }
+        close_fd();
+    }
+#endif
+
+public:
+    std::atomic<std::uint64_t> sent_jobs{0};
+    std::atomic<std::uint64_t> ready_hits{0};
+    std::atomic<std::uint64_t> table_matches{0};
+    std::atomic<std::uint64_t> drafted_tokens{0};
+
+    AsyncLookaheadClient() = default;
+    ~AsyncLookaheadClient() { shutdown(); }
+    AsyncLookaheadClient(const AsyncLookaheadClient &) = delete;
+    AsyncLookaheadClient & operator=(const AsyncLookaheadClient &) = delete;
+
+    bool init(const std::string & host, int port) noexcept {
+#if !defined(_WIN32)
+        shutdown();
+        if (host.empty() || port <= 0 || port > 65535) return false;
+        // Probe /api/status or ping once lazily in worker; start background overlap thread immediately
+        {
+            std::lock_guard<std::mutex> lk(mtx_);
+            peer_host_ = host;
+            peer_port_ = port;
+            pending_h1_.resize(8u * kDualEmbdDim);
+            pending_h25_.resize(8u * kDualEmbdDim);
+            pending_h51_.resize(8u * kDualEmbdDim);
+            stop_ = false;
+            running_ = true;
+            remote_gpu_unavailable_ = false;
+            queued_job_id_ = 0ull;
+            done_job_id_   = 0ull;
+            ready_n_entries_ = 0u;
+        }
+        try {
+            worker_ = std::thread(&AsyncLookaheadClient::worker_loop, this);
+            return true;
+        } catch (...) {
+            running_ = false;
+            return false;
+        }
+#else
+        (void)host; (void)port;
+        return false;
+#endif
+    }
+
+    void shutdown() noexcept {
+#if !defined(_WIN32)
+        {
+            std::lock_guard<std::mutex> lk(mtx_);
+            if (!running_) return;
+            stop_ = true;
+        }
+        cv_work_.notify_all();
+        if (worker_.joinable()) worker_.join();
+        std::lock_guard<std::mutex> lk(mtx_);
+        close_fd();
+        running_ = false;
+#endif
+    }
+
+    bool is_running() const noexcept {
+#if !defined(_WIN32)
+        return running_ && !remote_gpu_unavailable_;
+#else
+        return false;
+#endif
+    }
+
+    std::uint64_t kickoff_async(
+        std::uint32_t flags,
+        std::int32_t  commit_pos_base,
+        std::uint32_t n_commit,
+        const std::int32_t * commit_toks,
+        const float * h1_f32,
+        const float * h25_f32,
+        const float * h51_f32,
+        std::int32_t  cur_pos,
+        std::int32_t  pending_tok,
+        std::uint32_t cur_na,
+        const std::int32_t * cur_a,
+        std::uint32_t cur_split_b,
+        std::uint32_t cur_nb,
+        const std::int32_t * cur_b) noexcept
+    {
+#if !defined(_WIN32)
+        if (!running_ || remote_gpu_unavailable_ || n_commit == 0u || n_commit > 8u ||
+            !commit_toks || !h1_f32 || !h25_f32 || !h51_f32) {
+            return 0ull;
+        }
+        DualLookaheadReqPayloadHdr hdr{};
+        hdr.flags           = flags;
+        hdr.commit_pos_base = commit_pos_base;
+        hdr.n_commit        = n_commit;
+        for (std::uint32_t i = 0u; i < n_commit; ++i) hdr.commit_toks[i] = commit_toks[i];
+        hdr.cur_pos         = cur_pos;
+        hdr.pending_tok     = pending_tok;
+        hdr.cur_na          = std::min<std::uint32_t>(cur_na, 7u);
+        if (cur_a) {
+            for (std::uint32_t i = 0u; i < hdr.cur_na; ++i) hdr.cur_a[i] = cur_a[i];
+        }
+        hdr.cur_split_b     = cur_split_b;
+        hdr.cur_nb          = std::min<std::uint32_t>(cur_nb, 4u);
+        if (cur_b) {
+            for (std::uint32_t i = 0u; i < hdr.cur_nb; ++i) hdr.cur_b[i] = cur_b[i];
+        }
+
+        std::uint64_t jid = 0ull;
+        {
+            std::lock_guard<std::mutex> lk(mtx_);
+            const std::size_t f_cnt = std::size_t(n_commit) * kDualEmbdDim;
+            if (pending_h1_.size() < f_cnt) return 0ull;
+            std::memcpy(pending_h1_.data(),  h1_f32,  f_cnt * sizeof(float));
+            std::memcpy(pending_h25_.data(), h25_f32, f_cnt * sizeof(float));
+            std::memcpy(pending_h51_.data(), h51_f32, f_cnt * sizeof(float));
+            pending_hdr_ = hdr;
+            jid = ++queued_job_id_;
+        }
+        sent_jobs.fetch_add(1u, std::memory_order_relaxed);
+        cv_work_.notify_one();
+        return jid;
+#else
+        (void)flags; (void)commit_pos_base; (void)n_commit; (void)commit_toks;
+        (void)h1_f32; (void)h25_f32; (void)h51_f32; (void)cur_pos; (void)pending_tok;
+        (void)cur_na; (void)cur_a; (void)cur_split_b; (void)cur_nb; (void)cur_b;
+        return 0ull;
+#endif
+    }
+
+    bool try_consume_tree18(
+        std::uint64_t expected_job_id,
+        std::uint32_t actual_path,
+        std::uint32_t actual_acc,
+        std::int32_t  actual_next_pending,
+        std::int32_t * out_tree18,
+        std::uint32_t max_wait_us = 1500u,
+        std::uint32_t min_tier = 1u,
+        bool          count_ready_hit = true) noexcept
+    {
+#if !defined(_WIN32)
+        if (!running_ || expected_job_id == 0ull || !out_tree18) return false;
+        std::unique_lock<std::mutex> lk(mtx_);
+        if (done_job_id_ < expected_job_id && max_wait_us > 0u) {
+            cv_done_.wait_for(lk, std::chrono::microseconds(max_wait_us), [&]() {
+                return stop_ || done_job_id_ >= expected_job_id;
+            });
+        }
+        if (done_job_id_ != expected_job_id || ready_n_entries_ == 0u) {
+            return false;
+        }
+        if (count_ready_hit) {
+            ready_hits.fetch_add(1u, std::memory_order_relaxed);
+        }
+        for (std::uint32_t e = 0u; e < ready_n_entries_ && e < 4u; ++e) {
+            const std::int32_t * ent = ready_entries_.data() + e * 12u;
+            const std::uint32_t ent_tier = (ent[7] <= 0) ? 2u : static_cast<std::uint32_t>(ent[7]);
+            if (static_cast<std::uint32_t>(ent[0]) == actual_path &&
+                static_cast<std::uint32_t>(ent[1]) == actual_acc &&
+                ent[2] == actual_next_pending &&
+                ent[3] >= 1 && ent[3] <= 7 &&
+                ent_tier >= min_tier) {
+                std::memset(out_tree18, 0, 18u * sizeof(std::int32_t));
+                const std::uint32_t na = static_cast<std::uint32_t>(ent[3]);
+                out_tree18[0] = static_cast<std::int32_t>(na);
+                for (std::uint32_t i = 0u; i < na && i < 3u; ++i) {
+                    out_tree18[1u + i] = ent[4u + i];
+                }
+                const std::uint32_t nb = (ent[9] >= 1 && ent[9] <= 2) ? static_cast<std::uint32_t>(ent[9]) : 0u;
+                if (nb > 0u && static_cast<std::uint32_t>(ent[8]) < na) {
+                    out_tree18[8] = ent[8];
+                    out_tree18[9] = static_cast<std::int32_t>(nb);
+                    for (std::uint32_t i = 0u; i < nb; ++i) {
+                        out_tree18[10u + i] = ent[10u + i];
+                    }
+                }
+                table_matches.fetch_add(1u, std::memory_order_relaxed);
+                drafted_tokens.fetch_add(na + nb, std::memory_order_relaxed);
+                return true;
+            }
+        }
+        return false;
+#else
+        (void)expected_job_id; (void)actual_path; (void)actual_acc;
+        (void)actual_next_pending; (void)out_tree18; (void)max_wait_us;
+        (void)min_tier; (void)count_ready_hit;
         return false;
 #endif
     }

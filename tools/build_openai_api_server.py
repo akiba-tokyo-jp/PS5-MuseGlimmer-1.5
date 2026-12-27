@@ -909,6 +909,71 @@ def transform_glimmer15_candidate_entry(
         "                const std::string v_rt_dir = (v_slash != std::string::npos && v_slash > 0)\n"
         "                    ? startup.admission_report.substr(0, v_slash)\n"
         '                    : std::string("/app0/glimmer15-runtime");\n'
+        "                bool v_gpu_drafter_ok = false;\n"
+        "                bool v_driver_active  = false;\n"
+        "                if (::access((v_rt_dir + \"/glimmer15-eagle1l.bin\").c_str(), R_OK) == 0 &&\n"
+        "                    ::access((v_rt_dir + \"/glimmer15-lmhead-iq3xxs.bin\").c_str(), R_OK) == 0 &&\n"
+        "                    qwen_glim_vault_drafter_init != nullptr) {\n"
+        "                    try {\n"
+        "                        qwen_app::monitor_clock().initialize(startup.clock_calibration);\n"
+        '                        qwen_native_set_fault_report((startup.admission_report + ".fatal").c_str());\n'
+        "                        qwen_app_configure_resident_cache_reuse(true);\n"
+        "                        qwen_app_select_resident_CPU_metadata_scope(true);\n"
+        "                        qwen_app::map_resident_driver_tables_to_Direct();\n"
+        "                        const auto v_restored = qwen_app::restore_resident_tables_incrementally();\n"
+        "                        qwen_app_select_resident_CPU_metadata_scope(false);\n"
+        "                        if (!v_restored.completed) {\n"
+        '                            throw std::runtime_error("Incremental original driver tables failed restoration in KvVault");\n'
+        "                        }\n"
+        '                        (void)setenv("GGML_VK_SUBALLOCATION_BLOCK_SIZE", "2147483648", 1);\n'
+        '                        if (policy.contains("native_shader_storage")) {\n'
+        '                            const auto & v_stg = policy.at("native_shader_storage");\n'
+        '                            if (qwen_app::native_shader_file_registered() && v_stg.contains("external_file")) {\n'
+        '                                const auto & v_ef = v_stg.at("external_file");\n'
+        "                                qwen_app::initialize_native_shader_file(\n"
+        '                                    v_ef.at("path").get<std::string>(),\n'
+        '                                    v_ef.at("bytes").get<std::uint64_t>(),\n'
+        '                                    v_ef.at("sha256").get<std::string>());\n'
+        "                            }\n"
+        "                            qwen_app::initialize_native_shader_assets();\n"
+        "                        }\n"
+        '                        const std::string v_sc_dir = v_rt_dir + "/radv-shader-cache";\n'
+        "                        if (qwen_d2_shader_cache_enabled && !qwen_d2_profile_cache_id.empty()) {\n"
+        '                            (void)setenv("RADV_PS5_PROFILE_CACHE_ID", qwen_d2_profile_cache_id.c_str(), 1);\n'
+        '                            (void)setenv("MESA_SHADER_CACHE_DIR", v_sc_dir.c_str(), 1);\n'
+        '                            (void)setenv("MESA_DISK_CACHE_DATABASE", "1", 1);\n'
+        '                            (void)setenv("MESA_DISK_CACHE_DATABASE_EXCLUSIVE", "1", 1);\n'
+        "                        }\n"
+        '                        (void)setenv("MESA_SHADER_CACHE_DISABLE", qwen_d2_shader_cache_enabled ? "false" : "true", 1);\n'
+        '                        (void)setenv("LLAMA_APP_NO_MMAP_PREFETCH", "1", 1);\n'
+        '                        (void)setenv("GGML_VK_BOUNDED_STAGING", "1", 1);\n'
+        '                        (void)setenv("LLAMA_APP_EXPERT_POLICY", "maya-aged-lfu", 1);\n'
+        '                        (void)setenv("GGML_VK_DISABLE_ASYNC", "1", 1);\n'
+        '                        (void)setenv("GGML_VK_SERIALIZE_SUBMISSIONS", "1", 1);\n'
+        '                        (void)setenv("GGML_VK_MAX_NODES_PER_SUBMIT", "1", 1);\n'
+        "                        qwen_app::admit_cpu_runtime(qwen_native_stage);\n"
+        "                        qwen_app::inspect_vulkan_globals();\n"
+        "                        if (qwen_native_gpu_frontend_linked()) {\n"
+        '                            const std::string v_drv_log = v_rt_dir + "/kv-vault.driver.log";\n'
+        "                            (void)unlink(v_drv_log.c_str());\n"
+        "                            qwen_native_gpu_initialize(v_drv_log.c_str());\n"
+        "                            qwen_native_driver_begin();\n"
+        "                            v_driver_active = true;\n"
+        "                            llama_backend_init();\n"
+        "                            v_gpu_drafter_ok = qwen_glim_vault_drafter_init(v_rt_dir.c_str());\n"
+        "                            qwen_native_driver_complete();\n"
+        "                            v_driver_active = false;\n"
+        "                        }\n"
+        "                    } catch (const std::exception & v_ex) {\n"
+        '                        std::fprintf(stderr, "[KV_VAULT_GPU] init exception: %s\\n", v_ex.what());\n'
+        "                        std::fflush(stderr);\n"
+        "                        if (v_driver_active) { qwen_native_driver_retain(); v_driver_active = false; }\n"
+        "                        v_gpu_drafter_ok = false;\n"
+        "                    } catch (...) {\n"
+        "                        if (v_driver_active) { qwen_native_driver_retain(); v_driver_active = false; }\n"
+        "                        v_gpu_drafter_ok = false;\n"
+        "                    }\n"
+        "                }\n"
         "                try {\n"
         "                    write_fresh_report(v_rt_dir + \"/openai-api-ready.json\", {\n"
         '                        {"ready", true},\n'
@@ -916,9 +981,13 @@ def transform_glimmer15_candidate_entry(
         '                        {"pipeline_role", "kv_vault"},\n'
         '                        {"http_port", early_http_port},\n'
         '                        {"rpc_port", early_rpc_port},\n'
-        '                        {"kv_vault_max_bytes", early_vault_max_bytes}\n'
+        '                        {"kv_vault_max_bytes", early_vault_max_bytes},\n'
+        '                        {"vault_gpu_drafter_ready", v_gpu_drafter_ok}\n'
         "                    });\n"
         "                } catch (...) {}\n"
+        "                if (v_gpu_drafter_ok) {\n"
+        "                    qwen_native_driver_begin();\n"
+        "                }\n"
         '                qwen_native_stage("openai_api_kv_vault_ready");\n'
         "                return glimmer15_dual::run_remote_kv_vault_daemon(\n"
         "                    early_http_port,\n"

@@ -10,6 +10,11 @@
 #extension GL_EXT_shader_explicit_arithmetic_types_int32 : require
 #extension GL_KHR_shader_subgroup_basic : require
 #extension GL_KHR_shader_subgroup_arithmetic : require
+#if defined(MAX_COLS) && (MAX_COLS >= 8)
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#define GLIM_PK_FP16 1
+#define N_CP ((MAX_COLS + 1) / 2)
+#endif
 
 #if defined(DATA_A_IQ2_XS)
 #define GLIM_IQ2_XS 1
@@ -65,6 +70,14 @@ layout(binding = 3) readonly  buffer LutBuf4  { uvec4 lut4[];     };
 float iq4nl_val(const uint idx) {
     const uvec4 lut = uvec4(0xBFAD9881u, 0xF6EADDCFu, 0x26190D01u, 0x71594535u);
     return float(bitfieldExtract(int(lut[idx >> 2u]), int((idx & 3u) << 3u), 8));
+}
+#endif
+
+#if defined(GLIM_PK_FP16)
+void pk_fp16_pow2_scale(const float m, out float sc, out float inv_sc) {
+    const uint eb = clamp((floatBitsToUint(m) >> 23u) & 0xFFu, 96u, 150u);
+    sc     = uintBitsToFloat((259u - eb) << 23u);
+    inv_sc = uintBitsToFloat((eb - 5u) << 23u);
 }
 #endif
 
@@ -231,10 +244,45 @@ void main() {
         }
 #endif
 
-#if MAX_COLS >= 8
-        vec4 w0_arr[4];
-        vec4 w1_arr[4];
-        [[unroll]] for (uint r = 0u; r < 4u; ++r) {
+#if defined(GLIM_PK_FP16)
+        f16vec2 hb_lo[N_CP][4];
+        f16vec2 hb_hi[N_CP][4];
+        float   inv_cp[N_CP];
+        for (uint cp = 0u; cp < uint(N_CP); ++cp) {
+            const uint c0 = 2u * cp;
+            const uint c1 = c0 + 1u;
+            vec4 b0_0 = vec4(0.0f), b1_0 = vec4(0.0f);
+            vec4 b0_1 = vec4(0.0f), b1_1 = vec4(0.0f);
+            if (c0 < active_cols) {
+                const uint base0 = p.x_v4_off + c0 * p.x_v4_stride + b_v4_idx;
+                b0_0 = data_b_v4[base0];
+                b1_0 = data_b_v4[base0 + b1_off];
+#if defined(HAS_GATE)
+                const uint gbase0 = p.g_v4_off + c0 * p.g_v4_stride + b_v4_idx;
+                b0_0 *= eval_sigmoid4(data_g_v4[gbase0]);
+                b1_0 *= eval_sigmoid4(data_g_v4[gbase0 + b1_off]);
+#endif
+            }
+            if (c1 < active_cols) {
+                const uint base1 = p.x_v4_off + c1 * p.x_v4_stride + b_v4_idx;
+                b0_1 = data_b_v4[base1];
+                b1_1 = data_b_v4[base1 + b1_off];
+#if defined(HAS_GATE)
+                const uint gbase1 = p.g_v4_off + c1 * p.g_v4_stride + b_v4_idx;
+                b0_1 *= eval_sigmoid4(data_g_v4[gbase1]);
+                b1_1 *= eval_sigmoid4(data_g_v4[gbase1 + b1_off]);
+#endif
+            }
+            const vec4 am = max(max(abs(b0_0), abs(b1_0)), max(abs(b0_1), abs(b1_1)));
+            const float m_cp = max(max(am.x, am.y), max(am.z, am.w));
+            float sc = 1.0f;
+            pk_fp16_pow2_scale(m_cp, sc, inv_cp[cp]);
+            [[unroll]] for (uint k = 0u; k < 4u; ++k) {
+                hb_lo[cp][k] = f16vec2(float16_t(b0_0[k] * sc), float16_t(b0_1[k] * sc));
+                hb_hi[cp][k] = f16vec2(float16_t(b1_0[k] * sc), float16_t(b1_1[k] * sc));
+            }
+        }
+        for (uint r = 0u; r < 4u; ++r) {
 #if defined(GLIM_IQ2_XS)
             const uint qs = q_arr[r];
             const uint sign = qs >> 9u;
@@ -259,21 +307,27 @@ void main() {
             const vec4 g0 = vec4(iq4nl_val(uint(q0.x)), iq4nl_val(uint(q0.y)), iq4nl_val(uint(q0.z)), iq4nl_val(uint(q0.w)));
             const vec4 g1 = vec4(iq4nl_val(uint(q1.x)), iq4nl_val(uint(q1.y)), iq4nl_val(uint(q1.z)), iq4nl_val(uint(q1.w)));
 #endif
-            w0_arr[r] = g0 * db_arr[r];
-            w1_arr[r] = g1 * db_arr[r];
-        }
-        [[unroll]] for (uint c = 0u; c < uint(MAX_COLS); ++c) {
-            if (c < active_cols) {
-                const uint base = p.x_v4_off + c * p.x_v4_stride + b_v4_idx;
-                vec4 b0_c = data_b_v4[base];
-                vec4 b1_c = data_b_v4[base + b1_off];
-#if defined(HAS_GATE)
-                const uint gbase = p.g_v4_off + c * p.g_v4_stride + b_v4_idx;
-                b0_c *= eval_sigmoid4(data_g_v4[gbase]);
-                b1_c *= eval_sigmoid4(data_g_v4[gbase + b1_off]);
-#endif
-                [[unroll]] for (uint r = 0u; r < 4u; ++r) {
-                    acc[c][r] += dot(b0_c, w0_arr[r]) + dot(b1_c, w1_arr[r]);
+            const vec4 w0 = g0 * db_arr[r];
+            const vec4 w1 = g1 * db_arr[r];
+            f16vec2 hw0[4];
+            f16vec2 hw1[4];
+            [[unroll]] for (uint k = 0u; k < 4u; ++k) {
+                hw0[k] = f16vec2(float16_t(w0[k]));
+                hw1[k] = f16vec2(float16_t(w1[k]));
+            }
+            [[unroll]] for (uint cp = 0u; cp < uint(N_CP); ++cp) {
+                f16vec2 s16 = hw0[0] * hb_lo[cp][0];
+                s16 = fma(hw0[1], hb_lo[cp][1], s16);
+                s16 = fma(hw0[2], hb_lo[cp][2], s16);
+                s16 = fma(hw0[3], hb_lo[cp][3], s16);
+                s16 = fma(hw1[0], hb_hi[cp][0], s16);
+                s16 = fma(hw1[1], hb_hi[cp][1], s16);
+                s16 = fma(hw1[2], hb_hi[cp][2], s16);
+                s16 = fma(hw1[3], hb_hi[cp][3], s16);
+                const vec2 dp = vec2(s16) * inv_cp[cp];
+                acc[2u * cp][r] += dp.x;
+                if (2u * cp + 1u < uint(MAX_COLS)) {
+                    acc[2u * cp + 1u][r] += dp.y;
                 }
             }
         }

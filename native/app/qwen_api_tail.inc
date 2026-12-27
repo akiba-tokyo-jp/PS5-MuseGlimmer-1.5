@@ -200,6 +200,7 @@
         }
         glimmer15_dual::DualPipelineClient glimmer15_dual_client;
         glimmer15_dual::RemoteKvVaultClient glimmer15_kv_vault_client;
+        glimmer15_dual::AsyncLookaheadClient glimmer15_lookahead_client;
         std::atomic<std::uint64_t> tail_rpc_prefill_chunks{0};
         std::atomic<std::uint64_t> tail_rpc_decode_steps{0};
         std::atomic<std::uint64_t> tail_rpc_bytes_rx{0};
@@ -376,6 +377,7 @@
                 if (glimmer15_kv_vault_client.init(glimmer15_dual_cfg.peer_host, glimmer15_dual_cfg.peer_port)) {
                     prefix_cache.bind_kv_vault(&glimmer15_kv_vault_client);
                 }
+                (void)glimmer15_lookahead_client.init(glimmer15_dual_cfg.peer_host, glimmer15_dual_cfg.peer_port);
             }
 #endif
         }
@@ -690,7 +692,9 @@
                                  : ((glimmer15_dual_cfg.role == glimmer15_dual::PipelineRole::Standalone &&
                                      glimmer15_dual_cfg.dflash2_enabled &&
                                      qwen_glim_dflash2_is_ready && qwen_glim_dflash2_is_ready())
-                                        ? std::string("standalone_52l_dflash2_5l_full202k_suffix_hybrid")
+                                        ? (glimmer15_lookahead_client.is_running()
+                                               ? std::string("standalone_52l_dflash2_tree8_pkf16_plus_remote_gpu_lookahead")
+                                               : std::string("standalone_52l_dflash2_tree8_pkf16_full202k_suffix_hybrid"))
                                         :
 #endif
                              ((qwen_glim_eagle1l_is_ready && qwen_glim_eagle1l_is_ready())
@@ -706,6 +710,8 @@
                     {"eagle_accepted", mtp_decoder.stats_.eagle_accepted},
                     {"dflash2_drafts", mtp_decoder.stats_.dflash2_drafts},
                     {"dflash2_accepted", mtp_decoder.stats_.dflash2_accepted},
+                    {"lookahead_drafts", mtp_decoder.stats_.lookahead_drafts},
+                    {"lookahead_accepted", mtp_decoder.stats_.lookahead_accepted},
                     {"loop_escapes", mtp_decoder.stats_.loop_escapes},
                     {"thought_loop_closures", mtp_decoder.stats_.thought_loop_closures},
                     {"cross_turn_escapes", mtp_decoder.stats_.cross_turn_escapes},
@@ -820,6 +826,16 @@
                         vj["remote_evictions"] = vst.evictions;
                     }
                     ex["remote_kv_vault"] = std::move(vj);
+                }
+                if (glimmer15_lookahead_client.is_running() || glimmer15_lookahead_client.sent_jobs.load(std::memory_order_relaxed) > 0ull) {
+                    ex["remote_gpu_lookahead"] = {
+                        {"running", glimmer15_lookahead_client.is_running()},
+                        {"peer_port", glimmer15_dual_cfg.peer_port},
+                        {"sent_jobs", glimmer15_lookahead_client.sent_jobs.load(std::memory_order_relaxed)},
+                        {"ready_hits", glimmer15_lookahead_client.ready_hits.load(std::memory_order_relaxed)},
+                        {"table_matches", glimmer15_lookahead_client.table_matches.load(std::memory_order_relaxed)},
+                        {"drafted_tokens", glimmer15_lookahead_client.drafted_tokens.load(std::memory_order_relaxed)}
+                    };
                 }
                 if (glimmer15_dual_cfg.role != glimmer15_dual::PipelineRole::Standalone) {
                     const std::uint64_t dec_steps = glimmer15_dual_client.decode_steps.load(std::memory_order_relaxed);
@@ -1101,6 +1117,10 @@
 #if defined(GLIMMER15_NATIVE_TITLE) && QWEN_HAS_GLIMMER15_DUAL_PIPELINE
                         , (glimmer15_dual_cfg.role == glimmer15_dual::PipelineRole::Head)
                               ? &glimmer15_dual_client
+                              : nullptr
+                        , (glimmer15_dual_cfg.role == glimmer15_dual::PipelineRole::Standalone &&
+                           glimmer15_lookahead_client.is_running())
+                              ? &glimmer15_lookahead_client
                               : nullptr
 #endif
                         , (job->req.ps5_dflash2_block_tokens & 0xFFu) | ((job->req.ps5_dflash2_max_verify & 0xFFu) << 8u)

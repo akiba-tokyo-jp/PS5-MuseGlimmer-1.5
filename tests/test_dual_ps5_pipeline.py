@@ -30,6 +30,56 @@ class TestDualPs5Pipeline(unittest.TestCase):
 
 using namespace glimmer15_dual;
 
+static std::atomic<uint64_t> g_mock_la_calls{0};
+extern "C" uint32_t qwen_glim_vault_drafter_lookahead(
+    uint32_t flags,
+    int32_t  commit_pos_base,
+    uint32_t n_commit,
+    const int32_t * commit_toks,
+    const float *   commit_taps_3x6656,
+    int32_t  cur_pos,
+    int32_t  pending_tok,
+    uint32_t cur_na,
+    const int32_t * cur_a,
+    uint32_t cur_split_b,
+    uint32_t cur_nb,
+    const int32_t * cur_b,
+    int32_t * out_entries4x12) noexcept
+{
+    (void)flags; (void)cur_split_b; (void)cur_nb; (void)cur_b;
+    assert(commit_pos_base >= 1 && n_commit >= 1u && n_commit <= 8u);
+    assert(commit_toks != nullptr && commit_taps_3x6656 != nullptr);
+    assert(cur_pos == commit_pos_base + int32_t(n_commit) - 1);
+    assert(pending_tok == commit_toks[n_commit - 1u]);
+    g_mock_la_calls.fetch_add(1u, std::memory_order_relaxed);
+    std::memset(out_entries4x12, 0, 48u * sizeof(int32_t));
+    // Entry 0: full Branch A acceptance (path=0, acc=cur_na, next_pending=4242) -> Tree-8 [a0=9001, a1=9002] + fork b0=9003 at split_b=0
+    out_entries4x12[0]  = 0;
+    out_entries4x12[1]  = int32_t(cur_na);
+    out_entries4x12[2]  = 4242;
+    out_entries4x12[3]  = 2;
+    out_entries4x12[4]  = 9001;
+    out_entries4x12[5]  = 9002;
+    out_entries4x12[8]  = 0;
+    out_entries4x12[9]  = 1;
+    out_entries4x12[10] = 9003;
+    // Entry 1: root-rejection fallback (path=0, acc=0, next_pending=7777) -> linear [a0=8100]
+    int32_t * e1 = out_entries4x12 + 12u;
+    e1[0] = 0;
+    e1[1] = 0;
+    e1[2] = 7777;
+    e1[3] = 1;
+    e1[4] = (cur_na > 0 && cur_a) ? (cur_a[0] + 100) : 8100;
+    return 2u;
+}
+
+extern "C" void qwen_glim_vault_drafter_stats(uint64_t * out4) noexcept {
+    out4[0] = 1ull;
+    out4[1] = g_mock_la_calls.load(std::memory_order_relaxed);
+    out4[2] = g_mock_la_calls.load(std::memory_order_relaxed) * 2ull;
+    out4[3] = 1234ull;
+}
+
 int main() {
     // 1. Test AVX2/F16C Q8_0 3x6656 tap codec round-trip SNR (> 45 dB)
     std::mt19937 rng(42);
@@ -352,6 +402,45 @@ int main() {
     assert(big_client.get_slot_segments(7u, bdptrs, bdlens, 2u));
     assert(std::memcmp(big_rx_a.data(), big_blob.data(), 4096u) == 0);
     assert(std::memcmp(big_rx_b.data(), big_blob.data() + 4096u, big_blob.size() - 4096u) == 0);
+
+    // 8. Concurrent AsyncLookaheadClient + RemoteKvVaultStore co-residency over shared :8089 RPC daemon
+    AsyncLookaheadClient la_client;
+    assert(la_client.init("127.0.0.1", big_rpc_port));
+    const int32_t c_toks[3] = { 111, 222, 333 };
+    const int32_t cur_a[3]  = { 401, 402, 403 };
+    const int32_t cur_b[1]  = { 501 };
+    const uint64_t jid1 = la_client.kickoff_async(
+        1u, 20, 3u, c_toks,
+        s0.data(), s1.data(), s2.data(),
+        22, 333,
+        3u, cur_a, 0u, 1u, cur_b);
+    assert(jid1 == 1ull);
+    int32_t t18[18]{};
+    assert(la_client.try_consume_tree18(jid1, /*actual_path=*/0u, /*actual_acc=*/3u, /*actual_next_pending=*/4242, t18, 200000u));
+    assert(t18[0] == 2 && t18[1] == 9001 && t18[2] == 9002);
+    assert(t18[8] == 0 && t18[9] == 1 && t18[10] == 9003);
+
+    const uint64_t jid2 = la_client.kickoff_async(
+        0u, 23, 2u, c_toks + 1,
+        s0.data(), s1.data(), s2.data(),
+        24, 333,
+        2u, cur_a, 0u, 0u, nullptr);
+    assert(jid2 == 2ull);
+    assert(!la_client.try_consume_tree18(jid2, 0u, 1u, 9999, t18, 200000u)); // non-matching continuation -> clean miss
+    la_client.shutdown();
+
+    const int hcfd2 = connect_tcp_nodelay("127.0.0.1", big_http_port);
+    assert(hcfd2 >= 0);
+    assert(send_all_exact(hcfd2, hreq, sizeof(hreq) - 1u));
+    std::string hresp2;
+    for (;;) {
+        const ssize_t r = ::recv(hcfd2, hbuf, sizeof(hbuf), 0);
+        if (r <= 0) break;
+        hresp2.append(hbuf, static_cast<size_t>(r));
+    }
+    ::close(hcfd2);
+    assert(hresp2.find("\"vault_gpu_drafter\":{\"ready\":true,\"lookahead_calls\":2") != std::string::npos);
+
     big_client.shutdown();
     big_stop.store(true, std::memory_order_release);
     big_thr.join();

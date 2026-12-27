@@ -84,6 +84,7 @@ extern "C" std::size_t qwen_context_swa_seq_get_size(llama_context *, llama_seq_
 extern "C" std::size_t qwen_context_swa_seq_get_data(llama_context *, std::uint8_t *, std::size_t, llama_seq_id) noexcept __attribute__((weak));
 extern "C" bool qwen_context_swa_seq_restore_and_trim(llama_context *, const std::uint8_t *, std::size_t, llama_seq_id, llama_pos) noexcept __attribute__((weak));
 extern "C" bool qwen_context_iswa_prune_swa_before(llama_context *, llama_seq_id, llama_pos) noexcept __attribute__((weak));
+extern "C" void qwen_kv_set_tree_prefix_end_pos(llama_pos) noexcept __attribute__((weak));
 extern "C" bool qwen_glim_eagle1l_is_ready() noexcept __attribute__((weak));
 extern "C" void qwen_glim_eagle1l_reset_kv() noexcept __attribute__((weak));
 extern "C" void qwen_glim_eagle1l_observe_tokens(const std::int32_t *, std::uint32_t) noexcept __attribute__((weak));
@@ -109,7 +110,10 @@ extern "C" bool qwen_glim_dflash2_is_ready() noexcept __attribute__((weak));
 extern "C" void qwen_glim_dflash2_reset_kv() noexcept __attribute__((weak));
 extern "C" void qwen_glim_dflash2_trim_kv(std::int32_t) noexcept __attribute__((weak));
 extern "C" bool qwen_glim_dflash2_inject_kv(std::int32_t, std::uint32_t, const float *, std::uint32_t) noexcept __attribute__((weak));
+extern "C" bool qwen_glim_dflash2_inject_kv_cols(std::int32_t, std::uint32_t, const std::uint32_t *) noexcept __attribute__((weak));
+extern "C" bool qwen_glim_dflash2_read_committed_eagle_taps_f32(const std::uint32_t *, std::uint32_t, float *, float *, float *) noexcept __attribute__((weak));
 extern "C" std::uint32_t qwen_glim_dflash2_draft_block(std::int32_t, std::int32_t, std::uint32_t, float, std::int32_t *) noexcept __attribute__((weak));
+extern "C" std::uint32_t qwen_glim_dflash2_draft_tree8(std::int32_t, std::int32_t, std::uint32_t, float, std::int32_t *) noexcept __attribute__((weak));
 extern "C" void qwen_glim_dflash2_observe_tokens(const std::int32_t *, std::uint32_t) noexcept __attribute__((weak));
 extern "C" void qwen_glim_dflash2_stats(std::uint64_t *) noexcept __attribute__((weak));
 #endif
@@ -120,8 +124,8 @@ namespace qwen_api_opt {
 inline std::atomic<bool> in_prefill{false};
 inline std::atomic<bool> in_prefill_need_last_logit{true};
 inline std::atomic<bool>          g_glim_local_dflash2_enabled{true};
-inline std::atomic<std::uint32_t> g_glim_local_dflash2_block_tokens{4u};
-inline std::atomic<std::uint32_t> g_glim_local_dflash2_max_verify{3u};
+inline std::atomic<std::uint32_t> g_glim_local_dflash2_block_tokens{5u};
+inline std::atomic<std::uint32_t> g_glim_local_dflash2_max_verify{4u};
 inline std::atomic<float>         g_glim_local_dflash2_p_min{0.60f};
 
 inline void enable_single_submit_decode_tail() noexcept {
@@ -1503,6 +1507,8 @@ struct MtpSpeculativeStats {
     std::uint64_t eagle_accepted = 0;
     std::uint64_t dflash2_drafts = 0;
     std::uint64_t dflash2_accepted = 0;
+    std::uint64_t lookahead_drafts = 0;
+    std::uint64_t lookahead_accepted = 0;
     std::uint64_t loop_escapes = 0;
     std::uint64_t thought_loop_closures = 0;
     std::uint64_t cross_turn_escapes = 0;
@@ -4958,6 +4964,7 @@ struct PrefixCacheHelper {
         const std::string & lazy_tool_gbnf_grammar = ""
 #if QWEN_HAS_GLIMMER15_DUAL_PIPELINE
         , glimmer15_dual::DualPipelineClient * dual_head = nullptr
+        , glimmer15_dual::AsyncLookaheadClient * lookahead_client = nullptr
 #endif
         , std::uint32_t dflash2_block_override = 0u
         , float dflash2_p_min_override = -1.0f
@@ -5672,26 +5679,113 @@ struct PrefixCacheHelper {
                 }
 #endif
 
+                struct GlimmerBatchExtHeaderView {
+                    std::size_t  n_tokens_max;
+                    std::size_t  n_embd_inp;
+                    std::size_t  n_embd_inp_enc;
+                    std::size_t  n_embd_state;
+                    llama_seq_id n_seq_max;
+                    void *       mem;
+                    llama_token  n_vocab_hdr;
+                    std::size_t  n_pos_per_embd;
+                };
+                static_assert(offsetof(GlimmerBatchExtHeaderView, n_seq_max) == 32, "llama_batch_ext n_seq_max offset");
+                static_assert(offsetof(GlimmerBatchExtHeaderView, mem) == 40, "llama_batch_ext mem offset");
+
+                struct UnifiedKvBatchSeqScope {
+                    GlimmerBatchExtHeaderView * hdr = nullptr;
+                    llama_seq_id saved = 1;
+                    llama_memory_t mem = nullptr;
+                    UnifiedKvBatchSeqScope(GlimmerBatchExtHeaderView * h, llama_memory_t m, bool enable) noexcept {
+                        if (enable && h && m) {
+                            mem = m;
+                            (void)llama_memory_seq_rm(mem, 1, -1, -1);
+                            (void)llama_memory_seq_rm(mem, 2, -1, -1);
+                            if (h->n_seq_max < 3) {
+                                hdr = h;
+                                saved = h->n_seq_max;
+                                h->n_seq_max = 3;
+                            }
+                        }
+                    }
+                    ~UnifiedKvBatchSeqScope() {
+                        if (mem) {
+                            (void)llama_memory_seq_rm(mem, 1, -1, -1);
+                            (void)llama_memory_seq_rm(mem, 2, -1, -1);
+                        }
+                        if (hdr) {
+                            hdr->n_seq_max = saved;
+                        }
+                    }
+                };
+
+                struct Seq1StepCleanupGuard {
+                    llama_memory_t mem = nullptr;
+                    bool active1 = false;
+                    bool active2 = false;
+                    ~Seq1StepCleanupGuard() {
+                        if (mem) {
+                            if (active1) (void)llama_memory_seq_rm(mem, 1, -1, -1);
+                            if (active2) (void)llama_memory_seq_rm(mem, 2, -1, -1);
+                        }
+                    }
+                };
+
 #if defined(__ELF__)
                 if (dflash2_local_ready && spec_mode >= 2u) {
                     llama_memory_t kv_mem_df = llama_get_memory(engine.context_);
-                    const std::uint32_t ov_bt  = dflash2_block_override & 0xFFu;
-                    const std::uint32_t ov_cap = (dflash2_block_override >> 8u) & 0xFFu;
+                    auto * batch_hdr_df = reinterpret_cast<GlimmerBatchExtHeaderView *>(engine.batch_);
+                    const bool can_use_tree_df =
+                        (batch_hdr_df != nullptr) &&
+                        (kv_mem_df != nullptr) &&
+                        (batch_hdr_df->n_tokens_max == llama_n_batch(engine.context_)) &&
+                        (batch_hdr_df->n_embd_inp == 6656u) &&
+                        (batch_hdr_df->n_embd_state == 0u) &&
+                        (batch_hdr_df->n_seq_max >= 1 && batch_hdr_df->n_seq_max <= 64) &&
+                        (batch_hdr_df->mem == static_cast<void *>(kv_mem_df)) &&
+                        (batch_hdr_df->n_vocab_hdr == n_vocab);
+                    UnifiedKvBatchSeqScope df_tree_seq_scope(batch_hdr_df, kv_mem_df, can_use_tree_df);
+
+                    const std::uint32_t ov_bt      = dflash2_block_override & 0xFFu;
+                    const std::uint32_t raw_ov_cap = (dflash2_block_override >> 8u) & 0xFFu;
+                    const bool force_linear_df     = ((raw_ov_cap & 0x80u) != 0u);
+                    const std::uint32_t ov_cap     = raw_ov_cap & 0x7Fu;
                     const std::uint32_t cfg_bt_raw =
                         (ov_bt >= 2u && ov_bt <= 16u)
                             ? ov_bt
                             : qwen_api_opt::g_glim_local_dflash2_block_tokens.load(std::memory_order_relaxed);
                     const std::uint32_t cfg_bt = std::min<std::uint32_t>(16u, std::max<std::uint32_t>(2u, cfg_bt_raw));
                     const std::uint32_t srv_mv = qwen_api_opt::g_glim_local_dflash2_max_verify.load(std::memory_order_relaxed);
+                    const std::uint32_t auto_mv = std::min<std::uint32_t>(7u, std::max<std::uint32_t>(3u, cfg_bt - 1u));
                     const std::uint32_t cfg_mv = (ov_cap >= 1u && ov_cap <= 15u)
                         ? ov_cap
-                        : ((ov_bt >= 2u) ? (cfg_bt - 1u) : ((srv_mv >= 1u && srv_mv < cfg_bt) ? srv_mv : (cfg_bt - 1u)));
+                        : ((ov_bt >= 2u) ? auto_mv : ((srv_mv >= 1u && srv_mv <= 7u) ? srv_mv : auto_mv));
                     const float cfg_pmin = (dflash2_p_min_override >= 0.0f && dflash2_p_min_override <= 0.95f)
                         ? dflash2_p_min_override
                         : qwen_api_opt::g_glim_local_dflash2_p_min.load(std::memory_order_relaxed);
                     std::uint32_t df_consec_zero = 0u;
                     std::uint32_t df_cooldown    = 0u;
                     float         df_acc_ema     = 0.62f;
+
+#if QWEN_HAS_GLIMMER15_DUAL_PIPELINE
+                    const bool use_la =
+                        (lookahead_client != nullptr) &&
+                        lookahead_client->is_running() &&
+                        (qwen_glim_dflash2_read_committed_eagle_taps_f32 != nullptr);
+                    std::uint64_t la_inflight_jid = 0ull;
+                    bool          la_first_kick   = true;
+                    std::uint32_t la_prev_path    = 0u;
+                    std::uint32_t la_prev_acc     = 0u;
+                    std::uint32_t la_consec_zero  = 0u;
+                    std::uint32_t la_cooldown     = 0u;
+                    float         la_acc_ema      = 0.62f;
+                    std::uint32_t la_stg_n        = 0u;
+                    std::int32_t  la_stg_pos_base = 0;
+                    std::int32_t  la_stg_toks[8]{};
+                    std::vector<float> la_stg_h1(use_la ? (8u * 6656u) : 0u);
+                    std::vector<float> la_stg_h25(use_la ? (8u * 6656u) : 0u);
+                    std::vector<float> la_stg_h51(use_la ? (8u * 6656u) : 0u);
+#endif
 
                     while (generated < max_out && std::uint64_t(cur_pos) + 1u <= n_ctx_live) {
                         abort_spec_batch = false;
@@ -5702,49 +5796,163 @@ struct PrefixCacheHelper {
                         const std::uint32_t max_rem_draft = (spec_allowed_now && rem_out > 1u && rem_ctx > 1u)
                             ? std::min<std::uint32_t>({15u, rem_out - 1u, rem_ctx - 1u})
                             : 0u;
-                        const std::uint32_t max_draft_df = std::min<std::uint32_t>({max_rem_draft, cfg_bt - 1u, cfg_mv});
+                        const bool allow_tree_df =
+                            !force_linear_df &&
+                            can_use_tree_df &&
+                            (cur_pos <= 1536) &&
+                            (qwen_glim_dflash2_draft_tree8 != nullptr) &&
+                            (qwen_glim_dflash2_inject_kv_cols != nullptr) &&
+                            (gram_guard.chain == nullptr) &&
+                            sampling.is_pure_greedy() &&
+                            !cur_full_logits_mode &&
+                            spec_allowed_now;
+                        // Adaptive B=5 <-> B=4 block sizing: during confident code/prose spans (df_acc_ema >= 0.68),
+                        // use B=5 (_c5 verify, 28.15-28.66 tok/s); during high-entropy <|thought|> spans (df_acc_ema < 0.68),
+                        // step down to B=4 (14.4 ms DFlash-2 + _c4 verify) to save 1.85 ms/call!
+                        const std::uint32_t dyn_bt =
+                            (cfg_bt == 5u && ov_cap == 0u && df_acc_ema < 0.68f) ? 4u : cfg_bt;
+                        const std::uint32_t dyn_mv =
+                            (dyn_bt < cfg_bt) ? std::min<std::uint32_t>(3u, cfg_mv) : cfg_mv;
+                        const std::uint32_t max_tot_df = allow_tree_df
+                            ? std::min<std::uint32_t>({7u, max_rem_draft, dyn_mv})
+                            : std::min<std::uint32_t>({max_rem_draft, dyn_bt - 1u, dyn_mv});
 
-                        std::int32_t draft_buf[16]{};
+                        std::int32_t a_buf[16]{};
+                        std::int32_t b_buf[4]{};
+                        std::int32_t c_buf[2]{};
                         std::uint32_t m_a = 0u;
-                        bool drafted_by_dflash2 = false;
-                        bool invoked_dflash2    = false;
+                        std::uint32_t split_b = 0u, m_b = 0u;
+                        std::uint32_t split_c = 0u, m_c = 0u;
+                        // draft_origin: 0 = none, 1 = suffix automaton, 2 = remote .74 GPU lookahead, 3 = local 5L DFlash-2
+                        std::uint32_t draft_origin = 0u;
 
-                        // 1. Run 0.002 ms multi-order Session Suffix Automaton (4-gram / 3-gram / kConvSeedPhrases) FIRST!
-                        //    On any high-consensus suffix hit (82-97% acceptance), we skip the ~14 ms DFlash-2 pass completely.
+                        auto unpack_validated_tree18 = [&](const std::int32_t * t18, std::uint32_t cap_tot) noexcept {
+                            const std::uint32_t raw_na = (t18[0] > 0) ? std::min<std::uint32_t>(7u, static_cast<std::uint32_t>(t18[0])) : 0u;
+                            while (m_a < raw_na && m_a < cap_tot &&
+                                   t18[1u + m_a] >= 0 && t18[1u + m_a] < n_vocab &&
+                                   !llama_vocab_is_eog(engine.vocabulary_, static_cast<llama_token>(t18[1u + m_a]))) {
+                                a_buf[m_a] = t18[1u + m_a];
+                                ++m_a;
+                            }
+                            if (allow_tree_df && m_a > 0u && m_a < cap_tot && t18[9] > 0 && t18[8] >= 0) {
+                                const std::uint32_t sb = static_cast<std::uint32_t>(t18[8]);
+                                const std::uint32_t raw_nb = std::min<std::uint32_t>(4u, static_cast<std::uint32_t>(t18[9]));
+                                if (sb < m_a && t18[10] != a_buf[sb] &&
+                                    (std::uint32_t(cur_pos) + 1u + sb + 1u <= n_ctx_live)) {
+                                    const std::uint32_t lim_b = std::min<std::uint32_t>({
+                                        raw_nb,
+                                        cap_tot - m_a,
+                                        static_cast<std::uint32_t>(n_ctx_live - (std::uint32_t(cur_pos) + 1u + sb))});
+                                    while (m_b < lim_b &&
+                                           t18[10u + m_b] >= 0 && t18[10u + m_b] < n_vocab &&
+                                           !llama_vocab_is_eog(engine.vocabulary_, static_cast<llama_token>(t18[10u + m_b]))) {
+                                        b_buf[m_b] = t18[10u + m_b];
+                                        ++m_b;
+                                    }
+                                    if (m_b > 0u) split_b = sb;
+                                }
+                            }
+                            if (allow_tree_df && m_a > 0u && (m_a + m_b) < cap_tot && t18[15] > 0 && t18[14] >= 0) {
+                                const std::uint32_t sc = static_cast<std::uint32_t>(t18[14]);
+                                const std::uint32_t raw_nc = std::min<std::uint32_t>(2u, static_cast<std::uint32_t>(t18[15]));
+                                const bool distinct_from_b = (m_b == 0u || sc != split_b || t18[16] != b_buf[0]);
+                                if (sc < m_a && t18[16] != a_buf[sc] && distinct_from_b &&
+                                    (std::uint32_t(cur_pos) + 1u + sc + 1u <= n_ctx_live)) {
+                                    const std::uint32_t lim_c = std::min<std::uint32_t>({
+                                        raw_nc,
+                                        cap_tot - (m_a + m_b),
+                                        static_cast<std::uint32_t>(n_ctx_live - (std::uint32_t(cur_pos) + 1u + sc))});
+                                    while (m_c < lim_c &&
+                                           t18[16u + m_c] >= 0 && t18[16u + m_c] < n_vocab &&
+                                           !llama_vocab_is_eog(engine.vocabulary_, static_cast<llama_token>(t18[16u + m_c]))) {
+                                        c_buf[m_c] = t18[16u + m_c];
+                                        ++m_c;
+                                    }
+                                    if (m_c > 0u) split_c = sc;
+                                }
+                            }
+                        };
+
+                        // 1. Run 0.002 ms multi-order Session Suffix Automaton (single-sequence linear _c2.._c5 on 128K!) FIRST!
                         if (max_rem_draft >= 1u && allow_suffix_cfg &&
                             (!gram_guard.chain || pending_tok != kGlimmerEomTokenId)) {
-                            const auto td_lin = pld.draft_tree_width5(std::min<std::uint32_t>(4u, max_rem_draft), false);
-                            while (m_a < td_lin.n_a && td_lin.a[m_a] >= 0 && td_lin.a[m_a] < n_vocab &&
-                                   !llama_vocab_is_eog(engine.vocabulary_, td_lin.a[m_a]) &&
-                                   (!gram_guard.chain || td_lin.a[m_a] != kGlimmerEomTokenId)) {
-                                draft_buf[m_a] = static_cast<std::int32_t>(td_lin.a[m_a]);
+                            const std::uint32_t suf_max = std::min<std::uint32_t>(4u, max_rem_draft);
+                            const auto td_suf = pld.draft_tree_width5(suf_max, /*allow_tree=*/false);
+                            while (m_a < td_suf.n_a && td_suf.a[m_a] >= 0 && td_suf.a[m_a] < n_vocab &&
+                                   !llama_vocab_is_eog(engine.vocabulary_, td_suf.a[m_a]) &&
+                                   (!gram_guard.chain || td_suf.a[m_a] != kGlimmerEomTokenId)) {
+                                a_buf[m_a] = static_cast<std::int32_t>(td_suf.a[m_a]);
                                 ++m_a;
+                            }
+                            if (m_a > 0u) {
+                                draft_origin = 1u;
                             }
                         }
 
-                        // 2. When Suffix Automaton has no match, run Official 5-Layer DFlash-2 gated by adaptive rejection cooldown.
-                        if (m_a == 0u && max_draft_df >= 1u && sampling.is_pure_greedy() &&
+#if QWEN_HAS_GLIMMER15_DUAL_PIPELINE
+                        // 2. Zero-Wait Tier-2 High-Confidence .74 GPU Shortlist Lookahead (~4.8 ms RPC << 55 ms verify -> 0.000 ms wait!)
+                        if (use_la && la_inflight_jid != 0ull) {
+                            if (m_a == 0u && max_tot_df >= 1u && sampling.is_pure_greedy() &&
+                                gram_guard.chain == nullptr && !cur_full_logits_mode) {
+                                if (la_cooldown > 0u) {
+                                    --la_cooldown;
+                                } else {
+                                    std::int32_t la_t18[18]{};
+                                    if (lookahead_client->try_consume_tree18(
+                                            la_inflight_jid,
+                                            la_prev_path,
+                                            la_prev_acc,
+                                            static_cast<std::int32_t>(pending_tok),
+                                            la_t18,
+                                            /*max_wait_us=*/0u,
+                                            /*min_tier=*/2u,
+                                            /*count_ready_hit=*/true)) {
+                                        unpack_validated_tree18(la_t18, max_tot_df);
+                                        if (m_a > 0u) {
+                                            draft_origin = 2u;
+                                        }
+                                    }
+                                }
+                            }
+                            la_inflight_jid = 0ull;
+                        }
+#endif
+
+                        // 3. When neither Suffix Automaton nor Tier-2 .74 Lookahead matched, run Local 5-Layer DFlash-2 + Root-Rescue Tree!
+                        if (m_a == 0u && max_tot_df >= 1u && sampling.is_pure_greedy() &&
                             gram_guard.chain == nullptr && !cur_full_logits_mode) {
                             if (df_cooldown > 0u) {
                                 --df_cooldown;
                             } else {
-                                invoked_dflash2 = true;
-                                std::int32_t raw_df[16]{};
-                                const std::uint32_t eff_df_b = std::min<std::uint32_t>(cfg_bt, 1u + max_rem_draft);
-                                const std::uint32_t got_df = qwen_glim_dflash2_draft_block(
-                                    static_cast<std::int32_t>(pending_tok),
-                                    static_cast<std::int32_t>(cur_pos),
-                                    eff_df_b | (max_draft_df << 8u),
-                                    cfg_pmin,
-                                    raw_df);
-                                while (m_a < got_df && m_a < max_draft_df &&
-                                       raw_df[m_a] >= 0 && raw_df[m_a] < n_vocab &&
-                                       !llama_vocab_is_eog(engine.vocabulary_, static_cast<llama_token>(raw_df[m_a]))) {
-                                    draft_buf[m_a] = raw_df[m_a];
-                                    ++m_a;
+                                const std::uint32_t eff_df_b = std::min<std::uint32_t>(dyn_bt, 1u + max_rem_draft);
+                                if (allow_tree_df) {
+                                    std::int32_t df_t18[18]{};
+                                    const std::uint32_t got_df = qwen_glim_dflash2_draft_tree8(
+                                        static_cast<std::int32_t>(pending_tok),
+                                        static_cast<std::int32_t>(cur_pos),
+                                        eff_df_b | (max_tot_df << 8u),
+                                        cfg_pmin,
+                                        df_t18);
+                                    if (got_df > 0u) {
+                                        unpack_validated_tree18(df_t18, max_tot_df);
+                                    }
+                                } else {
+                                    std::int32_t raw_df[16]{};
+                                    const std::uint32_t got_df = qwen_glim_dflash2_draft_block(
+                                        static_cast<std::int32_t>(pending_tok),
+                                        static_cast<std::int32_t>(cur_pos),
+                                        eff_df_b | (max_tot_df << 8u),
+                                        cfg_pmin,
+                                        raw_df);
+                                    while (m_a < got_df && m_a < max_tot_df &&
+                                           raw_df[m_a] >= 0 && raw_df[m_a] < n_vocab &&
+                                           !llama_vocab_is_eog(engine.vocabulary_, static_cast<llama_token>(raw_df[m_a]))) {
+                                        a_buf[m_a] = raw_df[m_a];
+                                        ++m_a;
+                                    }
                                 }
                                 if (m_a > 0u) {
-                                    drafted_by_dflash2 = true;
+                                    draft_origin = 3u;
                                 } else if (++df_consec_zero >= 2u) {
                                     df_cooldown = 2u;
                                     df_consec_zero = 0u;
@@ -5752,133 +5960,404 @@ struct PrefixCacheHelper {
                             }
                         }
 
+                        // Prune already-masked SWA cells BEFORE seq_cp so seq 1 / seq 2 never retain stale SWA cells!
                         if (cur_pos >= 2304 && qwen_context_iswa_prune_swa_before != nullptr) {
                             (void)qwen_context_iswa_prune_swa_before(engine.context_, 0, cur_pos - 2304);
                         }
 
                         const llama_pos step_base_pos = cur_pos;
-                        const std::uint32_t n_cols = 1u + m_a;
+                        bool use_tree_verify = (m_b > 0u);
+                        const std::uint32_t n_cols = 1u + m_a + m_b + m_c;
                         const bool want_df_now =
                             sampling.is_pure_greedy() &&
                             (gram_guard.chain == nullptr) &&
                             !cur_full_logits_mode &&
                             spec_allowed_now;
 
+#if QWEN_HAS_GLIMMER15_DUAL_PIPELINE
+                        // Kick off .74's ~3.8 ms GPU Shortlist Lookahead BEFORE `.70`'s ~50 ms 52-layer verification pass!
+                        if (use_la && want_df_now && cur_pos < 2048 && la_stg_n > 0u) {
+                            la_inflight_jid = lookahead_client->kickoff_async(
+                                la_first_kick ? 1u : 0u,
+                                la_stg_pos_base,
+                                la_stg_n,
+                                la_stg_toks,
+                                la_stg_h1.data(),
+                                la_stg_h25.data(),
+                                la_stg_h51.data(),
+                                static_cast<std::int32_t>(step_base_pos),
+                                static_cast<std::int32_t>(pending_tok),
+                                m_a,
+                                a_buf,
+                                split_b,
+                                m_b,
+                                b_buf);
+                            la_first_kick = false;
+                            la_stg_n = 0u;
+                        } else {
+                            la_stg_n = 0u;
+                        }
+#endif
+
+                        const bool fast_tree_prefix_inherit = (use_tree_verify && qwen_kv_set_tree_prefix_end_pos != nullptr);
+                        if (use_tree_verify && !fast_tree_prefix_inherit) {
+                            llama_memory_seq_cp(kv_mem_df, 0, 1, -1, -1);
+                            if (m_c > 0u) {
+                                llama_memory_seq_cp(kv_mem_df, 0, 2, -1, -1);
+                            }
+                        }
+                        struct TreePrefixInheritGuard {
+                            bool active;
+                            explicit TreePrefixInheritGuard(bool en, llama_pos pos) noexcept : active(en) {
+                                if (active && qwen_kv_set_tree_prefix_end_pos) qwen_kv_set_tree_prefix_end_pos(pos);
+                            }
+                            void release() noexcept {
+                                if (active && qwen_kv_set_tree_prefix_end_pos) {
+                                    qwen_kv_set_tree_prefix_end_pos(-1);
+                                    active = false;
+                                }
+                            }
+                            ~TreePrefixInheritGuard() { release(); }
+                        } df_tree_pref_guard(fast_tree_prefix_inherit, step_base_pos);
+                        Seq1StepCleanupGuard df_seq_guard{ kv_mem_df, use_tree_verify, (use_tree_verify && m_c > 0u) };
+
                         if (qwen_glim_tail_tap_arm) {
                             qwen_glim_tail_tap_arm(want_df_now);
                         }
                         reset_flops_cap();
                         llama_batch_ext_clear(engine.batch_);
-                        for (std::uint32_t j = 0u; j < n_cols; ++j) {
-                            const llama_token vtok = (j == 0u)
-                                ? pending_tok
-                                : static_cast<llama_token>(draft_buf[j - 1u]);
-                            const int32_t bidx = llama_batch_ext_add_token(engine.batch_, 0, vtok);
-                            const llama_pos bpos = step_base_pos + static_cast<llama_pos>(j);
+                        {
+                            const int32_t bidx0 = llama_batch_ext_add_token(engine.batch_, 0, pending_tok);
+                            if (bidx0 < 0 ||
+                                (use_tree_verify && !llama_batch_ext_add_seq(engine.batch_, bidx0, 1)) ||
+                                (use_tree_verify && m_c > 0u && !llama_batch_ext_add_seq(engine.batch_, bidx0, 2)) ||
+                                !llama_batch_ext_set_pos(engine.batch_, bidx0, &step_base_pos) ||
+                                !llama_batch_ext_set_output_logits(engine.batch_, bidx0, true)) {
+                                if (qwen_glim_tail_tap_arm) qwen_glim_tail_tap_arm(false);
+                                throw std::runtime_error("Failed to build 52L Tree-8 root token");
+                            }
+                        }
+                        for (std::uint32_t j = 0u; j < m_a; ++j) {
+                            const int32_t bidx = llama_batch_ext_add_token(
+                                engine.batch_, 0, static_cast<llama_token>(a_buf[j]));
+                            const llama_pos bpos = step_base_pos + static_cast<llama_pos>(1u + j);
                             if (bidx < 0 ||
+                                (use_tree_verify && j < split_b && !llama_batch_ext_add_seq(engine.batch_, bidx, 1)) ||
+                                (use_tree_verify && m_c > 0u && j < split_c && !llama_batch_ext_add_seq(engine.batch_, bidx, 2)) ||
                                 !llama_batch_ext_set_pos(engine.batch_, bidx, &bpos) ||
                                 !llama_batch_ext_set_output_logits(engine.batch_, bidx, true)) {
                                 if (qwen_glim_tail_tap_arm) qwen_glim_tail_tap_arm(false);
-                                throw std::runtime_error("Failed to build 52L DFlash-2 verification batch");
+                                throw std::runtime_error("Failed to build 52L Tree-8 Branch A");
                             }
                         }
-                        if (llama_process(engine.context_, LLAMA_PROCESS_TYPE_DECODE, engine.batch_) != 0) {
+                        if (use_tree_verify) {
+                            for (std::uint32_t j = 0u; j < m_b; ++j) {
+                                const int32_t bidx = llama_batch_ext_add_token(
+                                    engine.batch_, 1, static_cast<llama_token>(b_buf[j]));
+                                const llama_pos bpos = step_base_pos + static_cast<llama_pos>(1u + split_b + j);
+                                if (bidx < 0 ||
+                                    !llama_batch_ext_set_pos(engine.batch_, bidx, &bpos) ||
+                                    !llama_batch_ext_set_output_logits(engine.batch_, bidx, true)) {
+                                    if (qwen_glim_tail_tap_arm) qwen_glim_tail_tap_arm(false);
+                                    throw std::runtime_error("Failed to build 52L Tree-8 Branch B");
+                                }
+                            }
+                            for (std::uint32_t j = 0u; j < m_c; ++j) {
+                                const int32_t bidx = llama_batch_ext_add_token(
+                                    engine.batch_, 2, static_cast<llama_token>(c_buf[j]));
+                                const llama_pos bpos = step_base_pos + static_cast<llama_pos>(1u + split_c + j);
+                                if (bidx < 0 ||
+                                    !llama_batch_ext_set_pos(engine.batch_, bidx, &bpos) ||
+                                    !llama_batch_ext_set_output_logits(engine.batch_, bidx, true)) {
+                                    if (qwen_glim_tail_tap_arm) qwen_glim_tail_tap_arm(false);
+                                    throw std::runtime_error("Failed to build 52L Tree-8 Branch C");
+                                }
+                            }
+                        }
+                        int dec_rc = llama_process(engine.context_, LLAMA_PROCESS_TYPE_DECODE, engine.batch_);
+                        df_tree_pref_guard.release();
+                        if (dec_rc != 0 && use_tree_verify) {
+                            // Defensive graceful fallback to linear Branch-A verification (zero HTTP 500 risk!)
+                            if (df_seq_guard.active1) {
+                                (void)llama_memory_seq_rm(kv_mem_df, 1, -1, -1);
+                                df_seq_guard.active1 = false;
+                            }
+                            if (df_seq_guard.active2) {
+                                (void)llama_memory_seq_rm(kv_mem_df, 2, -1, -1);
+                                df_seq_guard.active2 = false;
+                            }
+                            (void)llama_memory_seq_rm(kv_mem_df, 0, step_base_pos, -1);
+                            use_tree_verify = false;
+                            m_b = 0u;
+                            m_c = 0u;
+                            llama_batch_ext_clear(engine.batch_);
+                            {
+                                const int32_t bidx0 = llama_batch_ext_add_token(engine.batch_, 0, pending_tok);
+                                if (bidx0 < 0 ||
+                                    !llama_batch_ext_set_pos(engine.batch_, bidx0, &step_base_pos) ||
+                                    !llama_batch_ext_set_output_logits(engine.batch_, bidx0, true)) {
+                                    if (qwen_glim_tail_tap_arm) qwen_glim_tail_tap_arm(false);
+                                    throw std::runtime_error("Failed to build 52L linear fallback root");
+                                }
+                            }
+                            for (std::uint32_t j = 0u; j < m_a; ++j) {
+                                const int32_t bidx = llama_batch_ext_add_token(
+                                    engine.batch_, 0, static_cast<llama_token>(a_buf[j]));
+                                const llama_pos bpos = step_base_pos + static_cast<llama_pos>(1u + j);
+                                if (bidx < 0 ||
+                                    !llama_batch_ext_set_pos(engine.batch_, bidx, &bpos) ||
+                                    !llama_batch_ext_set_output_logits(engine.batch_, bidx, true)) {
+                                    if (qwen_glim_tail_tap_arm) qwen_glim_tail_tap_arm(false);
+                                    throw std::runtime_error("Failed to build 52L linear fallback branch");
+                                }
+                            }
+                            dec_rc = llama_process(engine.context_, LLAMA_PROCESS_TYPE_DECODE, engine.batch_);
+                        }
+                        if (dec_rc != 0) {
                             if (qwen_glim_tail_tap_arm) qwen_glim_tail_tap_arm(false);
-                            throw std::runtime_error("52L DFlash-2 verification decode failed");
+                            throw std::runtime_error("52L Tree-8 verification decode failed");
                         }
                         llama_synchronize(engine.context_);
                         qwen_app_protection_commit();
                         if (qwen_glim_tail_tap_arm) {
                             qwen_glim_tail_tap_arm(false);
                         }
+                        if (use_tree_verify && pld_stats) {
+                            ++pld_stats->tree_branch_steps;
+                        }
+
+                        auto add_draft_stat = [&]() noexcept {
+                            if (!pld_stats) return;
+                            ++pld_stats->drafts;
+                            if (draft_origin == 3u)      ++pld_stats->dflash2_drafts;
+                            else if (draft_origin == 2u) ++pld_stats->lookahead_drafts;
+                            else                         ++pld_stats->ngram_drafts;
+                        };
+                        auto add_accept_stat = [&]() noexcept {
+                            if (!pld_stats) return;
+                            ++pld_stats->accepted;
+                            if (draft_origin == 3u)      ++pld_stats->dflash2_accepted;
+                            else if (draft_origin == 2u) ++pld_stats->lookahead_accepted;
+                            else                         ++pld_stats->ngram_accepted;
+                        };
 
                         std::uint32_t n_acc = 0u;
                         std::uint32_t n_committed_kv = 0u;
+                        std::uint32_t win_path = 0u; // 0 = root-miss / Branch A, 1 = rescued Branch B, 2 = rescued Branch C
+                        llama_seq_id  win_seq  = 0;
+                        std::uint32_t win_split = 0u;
+                        std::uint32_t committed_cols[16]{};
+                        std::int32_t  committed_out_toks[16]{};
+                        committed_cols[0] = 0u;
                         bool done_loop = false;
                         llama_token next_pending = LLAMA_TOKEN_NULL;
-                        const std::uint8_t lin_cols = static_cast<std::uint8_t>(n_cols);
-                        const std::uint8_t lin_src_tag = drafted_by_dflash2 ? 4u : (m_a > 0u ? 1u : 0u);
+                        const std::uint8_t batch_cols_tag = static_cast<std::uint8_t>(1u + m_a + m_b + m_c);
+                        const std::uint8_t draft_src_tag =
+                            (draft_origin == 3u) ? 4u : ((draft_origin == 2u) ? 5u : ((m_a > 0u) ? 1u : 0u));
 
                         for (std::uint32_t k = 0u; k <= m_a; ++k) {
                             const float * lg_k = llama_get_logits_ith(engine.context_, static_cast<int32_t>(k));
                             if (!lg_k) {
-                                throw std::runtime_error("52L DFlash-2 verification missing logits row");
+                                throw std::runtime_error("52L Tree-8 verification missing Branch A logits row");
                             }
                             float mg_k = 0.0f;
                             const llama_token tgt_k = sample_and_accept_exact(lg_k, on_trace ? &mg_k : nullptr);
-                            if (k < m_a && pld_stats) {
-                                ++pld_stats->drafts;
-                                if (drafted_by_dflash2) ++pld_stats->dflash2_drafts;
-                                else ++pld_stats->ngram_drafts;
+                            if (k < m_a) {
+                                add_draft_stat();
                             }
-                            if (k < m_a && tgt_k == static_cast<llama_token>(draft_buf[k])) {
+                            if (k < m_a && tgt_k == static_cast<llama_token>(a_buf[k])) {
+                                committed_out_toks[n_acc] = static_cast<std::int32_t>(tgt_k);
+                                committed_cols[1u + n_acc] = 1u + k;
                                 ++n_acc;
-                                if (pld_stats) {
-                                    ++pld_stats->accepted;
-                                    if (drafted_by_dflash2) ++pld_stats->dflash2_accepted;
-                                    else ++pld_stats->ngram_accepted;
-                                }
-                                if (!emit_checked(tgt_k, mg_k, lin_cols, lin_src_tag)) {
-                                    if (1u + n_acc < n_cols) {
-                                        (void)llama_memory_seq_rm(
-                                            kv_mem_df, 0,
-                                            step_base_pos + static_cast<llama_pos>(1u + n_acc), -1);
-                                    }
+                                add_accept_stat();
+                                if (!emit_checked(tgt_k, mg_k, batch_cols_tag, draft_src_tag)) {
                                     n_committed_kv = 1u + n_acc;
-                                    cur_pos = step_base_pos + static_cast<llama_pos>(n_committed_kv);
-                                    engine.position_ = cur_pos;
                                     done_loop = true;
                                     break;
                                 }
                                 if (abort_spec_batch) {
-                                    (void)llama_memory_seq_rm(
-                                        kv_mem_df, 0,
-                                        step_base_pos + static_cast<llama_pos>(n_acc), -1);
                                     n_committed_kv = n_acc;
-                                    cur_pos = step_base_pos + static_cast<llama_pos>(n_committed_kv);
-                                    engine.position_ = cur_pos;
                                     next_pending = tgt_k;
                                     break;
                                 }
                             } else {
+                                // Check whether alternate Branch B or Branch C rescues step `k`!
+                                const bool rescue_b = (use_tree_verify && k < m_a && m_b > 0u && k == split_b &&
+                                                       tgt_k == static_cast<llama_token>(b_buf[0]));
+                                const bool rescue_c = (!rescue_b && use_tree_verify && k < m_a && m_c > 0u && k == split_c &&
+                                                       tgt_k == static_cast<llama_token>(c_buf[0]));
+                                if (rescue_b || rescue_c) {
+                                    win_path  = rescue_b ? 1u : 2u;
+                                    win_seq   = rescue_b ? 1 : 2;
+                                    win_split = k;
+                                    const std::int32_t * alt_buf = rescue_b ? b_buf : c_buf;
+                                    const std::uint32_t  alt_len = rescue_b ? m_b : m_c;
+                                    const std::uint32_t  alt_col_base = rescue_b ? (1u + m_a) : (1u + m_a + m_b);
+                                    if (pld_stats) {
+                                        ++pld_stats->tree_branch_rescues;
+                                    }
+                                    committed_out_toks[n_acc] = static_cast<std::int32_t>(tgt_k);
+                                    committed_cols[1u + n_acc] = alt_col_base;
+                                    ++n_acc;
+                                    add_accept_stat();
+                                    if (!emit_checked(tgt_k, mg_k, batch_cols_tag, draft_src_tag)) {
+                                        n_committed_kv = 1u + n_acc;
+                                        done_loop = true;
+                                        break;
+                                    }
+                                    if (abort_spec_batch) {
+                                        n_committed_kv = n_acc;
+                                        next_pending = tgt_k;
+                                        break;
+                                    }
+                                    for (std::uint32_t ja = 0u; ja < alt_len; ++ja) {
+                                        const std::uint32_t col_ja = alt_col_base + ja;
+                                        const float * lg_alt = llama_get_logits_ith(
+                                            engine.context_, static_cast<int32_t>(col_ja));
+                                        if (!lg_alt) {
+                                            throw std::runtime_error("52L Tree-8 verification missing alternate branch logits");
+                                        }
+                                        float mg_alt = 0.0f;
+                                        const llama_token tgt_alt = sample_and_accept_exact(lg_alt, on_trace ? &mg_alt : nullptr);
+                                        if (ja + 1u < alt_len) {
+                                            add_draft_stat();
+                                        }
+                                        if (ja + 1u < alt_len && tgt_alt == static_cast<llama_token>(alt_buf[ja + 1u])) {
+                                            committed_out_toks[n_acc] = static_cast<std::int32_t>(tgt_alt);
+                                            committed_cols[1u + n_acc] = col_ja + 1u;
+                                            ++n_acc;
+                                            add_accept_stat();
+                                            if (!emit_checked(tgt_alt, mg_alt, batch_cols_tag, draft_src_tag)) {
+                                                n_committed_kv = 1u + n_acc;
+                                                done_loop = true;
+                                                break;
+                                            }
+                                            if (abort_spec_batch) {
+                                                n_committed_kv = n_acc;
+                                                next_pending = tgt_alt;
+                                                break;
+                                            }
+                                        } else {
+                                            if (ja + 1u < alt_len && pld_stats) {
+                                                ++pld_stats->rejected;
+                                            }
+                                            committed_out_toks[n_acc] = static_cast<std::int32_t>(tgt_alt);
+                                            n_committed_kv = 1u + n_acc;
+                                            next_pending = tgt_alt;
+                                            if (!emit_checked(next_pending, mg_alt, batch_cols_tag, 3u)) {
+                                                done_loop = true;
+                                            }
+                                            break;
+                                        }
+                                    }
+                                    break;
+                                }
+
                                 if (k < m_a && pld_stats) {
                                     ++pld_stats->rejected;
                                 }
-                                if (k < m_a) {
-                                    (void)llama_memory_seq_rm(
-                                        kv_mem_df, 0,
-                                        step_base_pos + static_cast<llama_pos>(1u + n_acc), -1);
-                                }
+                                committed_out_toks[n_acc] = static_cast<std::int32_t>(tgt_k);
                                 n_committed_kv = 1u + n_acc;
-                                cur_pos = step_base_pos + static_cast<llama_pos>(n_committed_kv);
-                                engine.position_ = cur_pos;
                                 next_pending = tgt_k;
-                                if (!emit_checked(next_pending, mg_k, lin_cols, (m_a > 0u) ? 3u : 0u)) {
+                                if (!emit_checked(next_pending, mg_k, batch_cols_tag, (m_a > 0u) ? 3u : 0u)) {
                                     done_loop = true;
                                 }
                                 break;
                             }
                         }
 
-                        if (want_df_now && n_committed_kv > 0u) {
-                            (void)qwen_glim_dflash2_inject_kv(
-                                static_cast<std::int32_t>(step_base_pos),
-                                n_committed_kv,
-                                nullptr,
-                                0u);
+                        // Commit exact winning KV cells into seq 0 and clean up seq 1 / seq 2
+                        if (win_path == 0u) {
+                            if (n_committed_kv < 1u + m_a) {
+                                (void)llama_memory_seq_rm(
+                                    kv_mem_df, 0,
+                                    step_base_pos + static_cast<llama_pos>(n_committed_kv), -1);
+                            }
+                        } else {
+                            if (n_committed_kv <= 1u + win_split) {
+                                (void)llama_memory_seq_rm(
+                                    kv_mem_df, 0,
+                                    step_base_pos + static_cast<llama_pos>(n_committed_kv), -1);
+                            } else {
+                                const std::uint32_t keep_alt = n_committed_kv - (1u + win_split);
+                                const llama_pos fork_pos = step_base_pos + static_cast<llama_pos>(1u + win_split);
+                                (void)llama_memory_seq_rm(kv_mem_df, 0, fork_pos, -1);
+                                llama_memory_seq_cp(
+                                    kv_mem_df, win_seq, 0,
+                                    fork_pos, fork_pos + static_cast<llama_pos>(keep_alt));
+                            }
                         }
-                        if (drafted_by_dflash2 && m_a > 0u) {
-                            const float step_rate = static_cast<float>(n_acc) / static_cast<float>(m_a);
+                        if (df_seq_guard.active1) {
+                            (void)llama_memory_seq_rm(kv_mem_df, 1, -1, -1);
+                            df_seq_guard.active1 = false;
+                        }
+                        if (df_seq_guard.active2) {
+                            (void)llama_memory_seq_rm(kv_mem_df, 2, -1, -1);
+                            df_seq_guard.active2 = false;
+                        }
+                        cur_pos = step_base_pos + static_cast<llama_pos>(n_committed_kv);
+                        engine.position_ = cur_pos;
+
+                        if (want_df_now && n_committed_kv > 0u) {
+                            if (qwen_glim_dflash2_inject_kv_cols) {
+                                (void)qwen_glim_dflash2_inject_kv_cols(
+                                    static_cast<std::int32_t>(step_base_pos),
+                                    n_committed_kv,
+                                    committed_cols);
+                            } else {
+                                (void)qwen_glim_dflash2_inject_kv(
+                                    static_cast<std::int32_t>(step_base_pos),
+                                    n_committed_kv,
+                                    nullptr,
+                                    0u);
+                            }
+#if QWEN_HAS_GLIMMER15_DUAL_PIPELINE
+                            if (use_la && cur_pos < 2048 && !done_loop && !abort_spec_batch && n_committed_kv <= 8u &&
+                                !(draft_origin == 1u && n_acc >= 3u) &&
+                                qwen_glim_dflash2_read_committed_eagle_taps_f32(
+                                    committed_cols,
+                                    n_committed_kv,
+                                    la_stg_h1.data(),
+                                    la_stg_h25.data(),
+                                    la_stg_h51.data())) {
+                                la_stg_n        = n_committed_kv;
+                                la_stg_pos_base = static_cast<std::int32_t>(step_base_pos) + 1;
+                                for (std::uint32_t i = 0u; i < n_committed_kv; ++i) {
+                                    la_stg_toks[i] = committed_out_toks[i];
+                                }
+                                la_prev_path = win_path;
+                                la_prev_acc  = n_acc;
+                            } else {
+                                la_stg_n = 0u;
+                            }
+#endif
+                        }
+
+                        if (draft_origin == 3u && m_a > 0u) {
+                            const float step_rate = std::min<float>(1.0f, static_cast<float>(n_acc) / static_cast<float>(m_a));
                             df_acc_ema = 0.80f * df_acc_ema + 0.20f * step_rate;
                             if (n_acc == 0u) {
                                 if (++df_consec_zero >= 2u && df_acc_ema < 0.48f) {
-                                    df_cooldown = 2u;
+                                    df_cooldown = 1u;
                                     df_consec_zero = 0u;
                                 }
                             } else {
                                 df_consec_zero = 0u;
                             }
-                        } else if (!invoked_dflash2 && m_a > 0u) {
+#if QWEN_HAS_GLIMMER15_DUAL_PIPELINE
+                        } else if (draft_origin == 2u && m_a > 0u) {
+                            const float step_rate = std::min<float>(1.0f, static_cast<float>(n_acc) / static_cast<float>(m_a));
+                            la_acc_ema = 0.78f * la_acc_ema + 0.22f * step_rate;
+                            if (n_acc == 0u) {
+                                if (++la_consec_zero >= 2u && la_acc_ema < 0.45f) {
+                                    la_cooldown = 2u;
+                                    la_consec_zero = 0u;
+                                }
+                            } else {
+                                la_consec_zero = 0u;
+                            }
+#endif
+                        } else if (draft_origin == 1u && m_a > 0u) {
                             pld.on_verify_result(m_a, n_acc);
                             if (n_acc >= 2u) {
                                 df_consec_zero = 0u;
@@ -5905,18 +6384,6 @@ struct PrefixCacheHelper {
                 std::uint32_t eagle_cooldown = 0u;
                 float         eagle_acc_ema = 0.68f;
 
-                struct GlimmerBatchExtHeaderView {
-                    std::size_t  n_tokens_max;
-                    std::size_t  n_embd_inp;
-                    std::size_t  n_embd_inp_enc;
-                    std::size_t  n_embd_state;
-                    llama_seq_id n_seq_max;
-                    void *       mem;
-                    llama_token  n_vocab_hdr;
-                    std::size_t  n_pos_per_embd;
-                };
-                static_assert(offsetof(GlimmerBatchExtHeaderView, n_seq_max) == 32, "llama_batch_ext n_seq_max offset");
-                static_assert(offsetof(GlimmerBatchExtHeaderView, mem) == 40, "llama_batch_ext mem offset");
                 llama_memory_t kv_mem = llama_get_memory(engine.context_);
                 auto * batch_hdr = reinterpret_cast<GlimmerBatchExtHeaderView *>(engine.batch_);
                 const bool can_use_tree_seq1 =
@@ -5929,45 +6396,7 @@ struct PrefixCacheHelper {
                     (batch_hdr->n_seq_max >= 1 && batch_hdr->n_seq_max <= 64) &&
                     (batch_hdr->mem == static_cast<void *>(kv_mem)) &&
                     (batch_hdr->n_vocab_hdr == n_vocab);
-
-                struct UnifiedKvBatchSeqScope {
-                    GlimmerBatchExtHeaderView * hdr = nullptr;
-                    llama_seq_id saved = 1;
-                    llama_memory_t mem = nullptr;
-                    UnifiedKvBatchSeqScope(GlimmerBatchExtHeaderView * h, llama_memory_t m, bool enable) noexcept {
-                        if (enable && h && m) {
-                            mem = m;
-                            (void)llama_memory_seq_rm(mem, 1, -1, -1);
-                            (void)llama_memory_seq_rm(mem, 2, -1, -1);
-                            if (h->n_seq_max < 3) {
-                                hdr = h;
-                                saved = h->n_seq_max;
-                                hdr->n_seq_max = 3;
-                            }
-                        }
-                    }
-                    ~UnifiedKvBatchSeqScope() {
-                        if (mem) {
-                            (void)llama_memory_seq_rm(mem, 1, -1, -1);
-                            (void)llama_memory_seq_rm(mem, 2, -1, -1);
-                        }
-                        if (hdr) {
-                            hdr->n_seq_max = saved;
-                        }
-                    }
-                } tree_seq_scope(batch_hdr, kv_mem, can_use_tree_seq1);
-
-                struct Seq1StepCleanupGuard {
-                    llama_memory_t mem = nullptr;
-                    bool active1 = false;
-                    bool active2 = false;
-                    ~Seq1StepCleanupGuard() {
-                        if (mem) {
-                            if (active1) (void)llama_memory_seq_rm(mem, 1, -1, -1);
-                            if (active2) (void)llama_memory_seq_rm(mem, 2, -1, -1);
-                        }
-                    }
-                };
+                UnifiedKvBatchSeqScope tree_seq_scope(batch_hdr, kv_mem, can_use_tree_seq1);
 
                 while (generated < max_out && std::uint64_t(cur_pos) + 1u <= n_ctx_live) {
                     abort_spec_batch = false;

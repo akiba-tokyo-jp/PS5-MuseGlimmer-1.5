@@ -1047,6 +1047,161 @@ def build_glimmer15_selfs(
     # Plan C: Patch src/llama-kv-cache.cpp to stage KQ mask rows in L1/L2-cached CPU RAM before sequential AVX2 WC copy,
     # eliminating 100% of uncached Vulkan_Host Write-Combined reads during 16K-64K prefill and multi-column verification.
     kv_src_raw = (llama_src / "src/llama-kv-cache.cpp").read_text(encoding="utf-8")
+    kv_src_raw = base._require_replace(
+        kv_src_raw,
+        "#include <algorithm>\n",
+        "#include <algorithm>\n#include <atomic>\n"
+        "static std::atomic<llama_pos> g_qwen_tree_prefix_end_pos{-1};\n"
+        'extern "C" __attribute__((visibility("default"))) void qwen_kv_set_tree_prefix_end_pos(llama_pos pos) noexcept {\n'
+        "    g_qwen_tree_prefix_end_pos.store(pos, std::memory_order_relaxed);\n"
+        "}\n",
+        "glimmer15_kv_cache_tree_prefix_global",
+    )
+    kv_src_raw = base._require_replace(
+        kv_src_raw,
+        """    if (seq_id >= 0) {
+        auto & cells = v_cells[seq_to_stream[seq_id]];
+        auto & head  = v_heads[seq_to_stream[seq_id]];
+
+        uint32_t new_head = cells.size();
+
+        for (uint32_t i = 0; i < cells.size(); ++i) {
+            if (!cells.pos_in(i, p0, p1)) {
+                continue;
+            }
+
+            if (cells.seq_has(i, seq_id) && cells.seq_rm(i, seq_id)) {
+                if (new_head == cells.size()) {
+                    new_head = i;
+                }
+            }
+        }
+
+        // If we freed up a slot, set head to it so searching can start there.
+        if (new_head != cells.size() && new_head < head) {
+            head = new_head;
+        }
+    }""",
+        """    if (seq_id >= 0) {
+        auto & cells = v_cells[seq_to_stream[seq_id]];
+        auto & head  = v_heads[seq_to_stream[seq_id]];
+        uint32_t new_head = cells.size();
+        const auto & sp = cells.seq_pos_get(seq_id);
+        static thread_local std::vector<uint32_t> tl_rm_idxs;
+        tl_rm_idxs.clear();
+        for (auto it = sp.lower_bound({ p0, 0u }); it != sp.end() && it->first < p1; ++it) {
+            tl_rm_idxs.push_back(it->second);
+        }
+        for (const uint32_t i : tl_rm_idxs) {
+            if (cells.seq_has(i, seq_id) && cells.seq_rm(i, seq_id)) {
+                if (i < new_head) {
+                    new_head = i;
+                }
+            }
+        }
+        if (new_head != cells.size() && new_head < head) {
+            head = new_head;
+        }
+    }""",
+        "glimmer15_kv_cache_fast_seq_rm",
+    )
+    kv_src_raw = base._require_replace(
+        kv_src_raw,
+        """        for (uint32_t i = 0; i < cells.size(); ++i) {
+            if (!cells.pos_in(i, p0, p1)) {
+                continue;
+            }
+
+            if (cells.seq_has(i, seq_id_src)) {
+                cells.seq_add(i, seq_id_dst);
+            }
+        }""",
+        """        const auto & sp = cells.seq_pos_get(seq_id_src);
+        for (auto it = sp.lower_bound({ p0, 0u }); it != sp.end() && it->first < p1; ++it) {
+            const uint32_t i = it->second;
+            if (!cells.seq_has(i, seq_id_dst)) {
+                cells.seq_add(i, seq_id_dst);
+            }
+        }""",
+        "glimmer15_kv_cache_fast_seq_cp",
+    )
+    kv_src_raw = base._require_replace(
+        kv_src_raw,
+        """llama_pos llama_kv_cache::seq_pos_min(llama_seq_id seq_id) const {
+    // TODO: refactor [TAG_KV_CACHE_SHARE_CELLS]
+    if (other) {
+        return other->seq_pos_min(seq_id);
+    }
+
+    GGML_ASSERT(seq_id >= 0 && (size_t) seq_id < seq_to_stream.size());
+
+    const auto & cells = v_cells[seq_to_stream[seq_id]];
+
+    return cells.seq_pos_min(seq_id);
+}
+
+llama_pos llama_kv_cache::seq_pos_max(llama_seq_id seq_id) const {
+    // TODO: refactor [TAG_KV_CACHE_SHARE_CELLS]
+    if (other) {
+        return other->seq_pos_max(seq_id);
+    }
+
+    GGML_ASSERT(seq_id >= 0 && (size_t) seq_id < seq_to_stream.size());
+
+    const auto & cells = v_cells[seq_to_stream[seq_id]];
+
+    return cells.seq_pos_max(seq_id);
+}""",
+        """llama_pos llama_kv_cache::seq_pos_min(llama_seq_id seq_id) const {
+    if (other) {
+        return other->seq_pos_min(seq_id);
+    }
+    GGML_ASSERT(seq_id >= 0 && (size_t) seq_id < seq_to_stream.size());
+    const auto & cells = v_cells[seq_to_stream[seq_id]];
+    const llama_pos tree_pref_end = g_qwen_tree_prefix_end_pos.load(std::memory_order_relaxed);
+    if (tree_pref_end > 0 && (seq_id == 1 || seq_id == 2)) {
+        const llama_pos p0 = cells.seq_pos_min(0);
+        const llama_pos ps = cells.seq_pos_min(seq_id);
+        if (p0 >= 0 && p0 < tree_pref_end) {
+            return (ps >= 0 && ps < p0) ? ps : p0;
+        }
+    }
+    return cells.seq_pos_min(seq_id);
+}
+
+llama_pos llama_kv_cache::seq_pos_max(llama_seq_id seq_id) const {
+    if (other) {
+        return other->seq_pos_max(seq_id);
+    }
+    GGML_ASSERT(seq_id >= 0 && (size_t) seq_id < seq_to_stream.size());
+    const auto & cells = v_cells[seq_to_stream[seq_id]];
+    const llama_pos tree_pref_end = g_qwen_tree_prefix_end_pos.load(std::memory_order_relaxed);
+    if (tree_pref_end > 0 && (seq_id == 1 || seq_id == 2)) {
+        const llama_pos ps = cells.seq_pos_max(seq_id);
+        const llama_pos p0 = cells.seq_pos_max(0);
+        if (p0 >= 0) {
+            const llama_pos p0_cap = std::min<llama_pos>(p0, tree_pref_end - 1);
+            return std::max<llama_pos>(ps, p0_cap);
+        }
+    }
+    return cells.seq_pos_max(seq_id);
+}""",
+        "glimmer15_kv_cache_tree_seq_pos_bounds",
+    )
+    kv_src_raw = base._require_replace(
+        kv_src_raw,
+        """                        // SWA mask
+                        if (llama_hparams::is_masked_swa(n_swa, swa_type, pos_cell, cells.seq_pos_max(seq_id_cell) + 1)) {
+                            can_use = true;
+                        }""",
+        """                        // SWA mask (preserve shared prefix cells during zero-seq_cp speculative tree steps)
+                        const llama_pos tree_pref_end_fs = g_qwen_tree_prefix_end_pos.load(std::memory_order_relaxed);
+                        if ((tree_pref_end_fs < 0 || pos_cell < tree_pref_end_fs - (int32_t) n_swa - 8) &&
+                            llama_hparams::is_masked_swa(n_swa, swa_type, pos_cell, cells.seq_pos_max(seq_id_cell) + 1)) {
+                            can_use = true;
+                        }""",
+        "glimmer15_kv_cache_tree_find_slot_swa_guard",
+    )
     kv_old_block = """    for (uint32_t s = 0; s < n_stream; ++s) {
         // bookkeeping of the KQ mask cells that could change for other tokens of the same sequence
         std::unordered_map<llama_seq_id, uint32_t>              seq_srct;
@@ -1245,8 +1400,14 @@ skip:
                     goto skip;
                 }
 
-                if (!cells.seq_has(j, seq_id)) {
-                    goto skip;
+                {
+                    const llama_pos tree_pref_end = g_qwen_tree_prefix_end_pos.load(std::memory_order_relaxed);
+                    const bool seq_vis = cells.seq_has(j, seq_id) ||
+                        (tree_pref_end >= 0 && (seq_id == 1 || seq_id == 2) &&
+                         cells.seq_has(j, 0) && cells.pos_get(j) < tree_pref_end);
+                    if (!seq_vis) {
+                        goto skip;
+                    }
                 }
 
                 p0 = cells.pos_get(j);

@@ -111,8 +111,9 @@ static constexpr size_t kHeadTapColBytes = 6656ull * sizeof(float);
 static constexpr size_t kHeadTapSlotBytes = kHeadTapMaxCols * kHeadTapColBytes; // 13,631,488 B (13.00 MiB)
 static constexpr size_t kHeadTapBufBytes  = 4ull * kHeadTapSlotBytes;           // 54,525,952 B (52.00 MiB)
 
-// Dual-PS5 Tail Tap Capture Buffer (2 slots for 24L Tail: pnpf_9 (global 37), pnpf_21 (global 49); or 5 slots for 52L):
-static constexpr size_t kTailTapSlotBytes = kHeadTapMaxCols * kHeadTapColBytes;
+// Dual-PS5 Tail Tap Capture Buffer (2 slots for 24L Tail: pnpf_9 (global 37), pnpf_21 (global 49); or 5 slots for 52L + 16-col decode h51):
+static constexpr size_t kTailTapSlotBytes  = kHeadTapMaxCols * kHeadTapColBytes;
+static constexpr size_t kTailH51DecodeCols = 16ull;
 
 struct GlimmerHeadTapState {
     std::mutex mtx;
@@ -163,7 +164,7 @@ struct GlimmerDFlash2VkState {
     std::array<GlimmerDFlash2SlotDesc, kDf2TotalSlotCount> slots{};
 
     std::atomic<bool> want_tail_taps{false};
-    std::array<uint32_t, 5> tail_captured_cols{0u, 0u, 0u, 0u, 0u};
+    std::array<uint32_t, 6> tail_captured_cols{0u, 0u, 0u, 0u, 0u, 0u};
     uint32_t tail_captured_mask = 0u;
 
     uint32_t req_gen = 1u;
@@ -285,9 +286,11 @@ static inline void qwen_glim_maybe_capture_dual_or_dflash_tap(
         else if (global_il == 25) tslot = 2;
         else if (global_il == 37) tslot = 3;
         else if (global_il == 49) tslot = 4;
+        else if (global_il == 51 && n_cols <= kTailH51DecodeCols) tslot = 5;
         if (tslot >= 0) {
             const size_t copy_sz = size_t(n_cols) * kHeadTapColBytes;
-            qwen_emit_tap_copy_cmd(subctx, b_dst, d_mis, g_glim_dflash2.tail_tap_buf, size_t(tslot) * kTailTapSlotBytes, copy_sz);
+            const size_t dst_off = (tslot == 5) ? (5ull * kTailTapSlotBytes) : (size_t(tslot) * kTailTapSlotBytes);
+            qwen_emit_tap_copy_cmd(subctx, b_dst, d_mis, g_glim_dflash2.tail_tap_buf, dst_off, copy_sz);
             g_glim_dflash2.tail_captured_mask |= (1u << uint32_t(tslot));
             g_glim_dflash2.tail_captured_cols[size_t(tslot)] = n_cols;
         }
@@ -506,7 +509,7 @@ extern "C" __attribute__((visibility("default"))) const float * qwen_glim_head_t
 extern "C" __attribute__((visibility("default"))) void qwen_glim_tail_tap_arm(bool want_taps) noexcept {
     if (want_taps) {
         g_glim_dflash2.tail_captured_mask = 0u;
-        g_glim_dflash2.tail_captured_cols = {0u, 0u, 0u, 0u, 0u};
+        g_glim_dflash2.tail_captured_cols = {0u, 0u, 0u, 0u, 0u, 0u};
     }
     g_glim_dflash2.want_tail_taps.store(want_taps, std::memory_order_release);
 }
@@ -606,7 +609,7 @@ extern "C" __attribute__((visibility("default"))) bool qwen_glim_dflash2_init(
         total_wbuf_bytes += wbuf_bytes[b];
     }
 
-    const size_t tail_tap_bytes = 5ull * kTailTapSlotBytes;
+    const size_t tail_tap_bytes = 5ull * kTailTapSlotBytes + kTailH51DecodeCols * kHeadTapColBytes;
     const uint64_t total_direct_needed =
         total_wbuf_bytes + kDf2KvBufBytes + kDf2WorkBufBytes + tail_tap_bytes;
     if (available_direct_bytes < total_direct_needed + (48ull << 20)) {
@@ -979,17 +982,27 @@ extern "C" __attribute__((visibility("default"))) void qwen_glim_dflash2_trim_kv
 // - On Dual-PS5 Tail (target_n_layer == 24): `head_taps_3x6656` holds [x_1, x_13, x_25] ([3*6656, n_tok] F32),
 //   while [x_37, x_49] are read directly from `tail_tap_buf` at column offset `tail_col_offset`!
 // - On Standalone (target_n_layer == 52): `head_taps_3x6656` may be nullptr and all 5 taps come from `tail_tap_buf`.
-extern "C" __attribute__((visibility("default"))) bool qwen_glim_dflash2_inject_kv(
+static bool qwen_glim_dflash2_inject_kv_impl(
     int32_t pos_base,
     uint32_t n_tok,
     const float * head_taps_3x6656,
-    uint32_t tail_col_offset) noexcept
+    uint32_t tail_col_offset,
+    const uint32_t * col_indices) noexcept
 {
     std::lock_guard<std::mutex> lk(g_glim_dflash2.mtx);
     auto & df = g_glim_dflash2;
-    if (!df.loaded || !df.vk_ctx || !df.vk_ctx->device || pos_base < 0 || n_tok == 0u ||
-        tail_col_offset + n_tok > kHeadTapMaxCols) {
+    if (!df.loaded || !df.vk_ctx || !df.vk_ctx->device || pos_base < 0 || n_tok == 0u) {
         return false;
+    }
+    uint32_t max_req_col = 0u;
+    if (col_indices) {
+        for (uint32_t i = 0u; i < n_tok; ++i) {
+            if (col_indices[i] >= kHeadTapMaxCols) return false;
+            max_req_col = std::max<uint32_t>(max_req_col, col_indices[i] + 1u);
+        }
+    } else {
+        if (tail_col_offset + n_tok > kHeadTapMaxCols) return false;
+        max_req_col = tail_col_offset + n_tok;
     }
     static constexpr int kGlobalTaps[5] = {1, 13, 25, 37, 49};
     const int global_base = (df.target_n_layer < 52u) ? (52 - int(df.target_n_layer)) : 0;
@@ -997,7 +1010,7 @@ extern "C" __attribute__((visibility("default"))) bool qwen_glim_dflash2_inject_
     for (uint32_t s = 0u; s < 5u; ++s) {
         if (kGlobalTaps[s] >= global_base) {
             req_tail_mask |= (1u << s);
-            if (df.tail_captured_cols[s] < tail_col_offset + n_tok) return false;
+            if (df.tail_captured_cols[s] < max_req_col) return false;
         }
     }
     if ((df.tail_captured_mask & req_tail_mask) != req_tail_mask) {
@@ -1036,6 +1049,7 @@ extern "C" __attribute__((visibility("default"))) bool qwen_glim_dflash2_inject_
             alignas(32) float tap_wc_stage[6656];
             const size_t tail_buf_cap = df.tail_tap_buf->size;
             for (uint32_t c = 0u; c < m; ++c) {
+                const uint32_t src_col = col_indices ? col_indices[off + c] : (tail_col_offset + off + c);
                 float * col_dst = cat_dst + size_t(c) * 33280ull;
                 for (uint32_t s = 0u; s < 5u; ++s) {
                     if (kGlobalTaps[s] < global_base) {
@@ -1043,7 +1057,7 @@ extern "C" __attribute__((visibility("default"))) bool qwen_glim_dflash2_inject_
                         std::memcpy(col_dst + size_t(s) * 6656ull, src_s, 6656ull * sizeof(float));
                     } else {
                         const size_t byte_off =
-                            (size_t(s) * kHeadTapMaxCols + size_t(tail_col_offset + off + c)) * kHeadTapColBytes;
+                            (size_t(s) * kHeadTapMaxCols + size_t(src_col)) * kHeadTapColBytes;
                         qwen_wc_stream_copy_span(
                             reinterpret_cast<uint8_t *>(tap_wc_stage),
                             reinterpret_cast<const uint8_t *>(tail_f32),
@@ -1081,10 +1095,11 @@ extern "C" __attribute__((visibility("default"))) bool qwen_glim_dflash2_inject_
                 uint32_t n_reg = 0u;
                 const size_t dst_cat_base = size_t(kDf2WorkTapCatF32) * sizeof(float);
                 for (uint32_t c = 0u; c < m; ++c) {
+                    const uint32_t src_col = col_indices ? col_indices[off + c] : (tail_col_offset + off + c);
                     const size_t dst_col_off = dst_cat_base + size_t(c) * 33280ull * sizeof(float);
                     for (uint32_t s = 0u; s < 5u; ++s) {
                         const size_t src_off =
-                            size_t(s) * kTailTapSlotBytes + size_t(tail_col_offset + off + c) * kHeadTapColBytes;
+                            size_t(s) * kTailTapSlotBytes + size_t(src_col) * kHeadTapColBytes;
                         copy_regs[n_reg++] = vk::BufferCopy(
                             src_off,
                             dst_col_off + size_t(s) * kHeadTapColBytes,
@@ -1206,6 +1221,70 @@ extern "C" __attribute__((visibility("default"))) bool qwen_glim_dflash2_inject_
     df.inject_calls.fetch_add(1u, std::memory_order_relaxed);
     df.inject_tokens.fetch_add(n_tok, std::memory_order_relaxed);
     df.inject_us.fetch_add(us, std::memory_order_relaxed);
+    return true;
+}
+
+extern "C" __attribute__((visibility("default"))) bool qwen_glim_dflash2_inject_kv(
+    int32_t pos_base,
+    uint32_t n_tok,
+    const float * head_taps_3x6656,
+    uint32_t tail_col_offset) noexcept
+{
+    return qwen_glim_dflash2_inject_kv_impl(pos_base, n_tok, head_taps_3x6656, tail_col_offset, nullptr);
+}
+
+extern "C" __attribute__((visibility("default"))) bool qwen_glim_dflash2_inject_kv_cols(
+    int32_t pos_base,
+    uint32_t n_tok,
+    const uint32_t * col_indices) noexcept
+{
+    return qwen_glim_dflash2_inject_kv_impl(pos_base, n_tok, nullptr, 0u, col_indices);
+}
+
+extern "C" __attribute__((visibility("default"))) bool qwen_glim_dflash2_read_committed_eagle_taps_f32(
+    const uint32_t * col_indices,
+    uint32_t n_tok,
+    float * dst_h1,
+    float * dst_h25,
+    float * dst_h51) noexcept
+{
+    std::lock_guard<std::mutex> lk(g_glim_dflash2.mtx);
+    auto & df = g_glim_dflash2;
+    if (!df.loaded || !df.tail_tap_buf || !df.tail_tap_buf->ptr || !col_indices || n_tok == 0u ||
+        n_tok > kTailH51DecodeCols || !dst_h1 || !dst_h25 || !dst_h51) {
+        return false;
+    }
+    constexpr uint32_t kNeedMask = (1u << 0u) | (1u << 2u) | (1u << 5u);
+    if ((df.tail_captured_mask & kNeedMask) != kNeedMask) {
+        return false;
+    }
+    const uint8_t * base = static_cast<const uint8_t *>(df.tail_tap_buf->ptr);
+    const size_t cap = df.tail_tap_buf->size;
+    _mm_mfence();
+    for (uint32_t i = 0u; i < n_tok; ++i) {
+        const uint32_t c = col_indices[i];
+        if (c >= df.tail_captured_cols[0] || c >= df.tail_captured_cols[2] || c >= df.tail_captured_cols[5]) {
+            return false;
+        }
+        qwen_wc_stream_copy_span(
+            reinterpret_cast<uint8_t *>(dst_h1 + size_t(i) * 6656ull),
+            base,
+            0ull * kTailTapSlotBytes + size_t(c) * kHeadTapColBytes,
+            kHeadTapColBytes,
+            cap);
+        qwen_wc_stream_copy_span(
+            reinterpret_cast<uint8_t *>(dst_h25 + size_t(i) * 6656ull),
+            base,
+            2ull * kTailTapSlotBytes + size_t(c) * kHeadTapColBytes,
+            kHeadTapColBytes,
+            cap);
+        qwen_wc_stream_copy_span(
+            reinterpret_cast<uint8_t *>(dst_h51 + size_t(i) * 6656ull),
+            base,
+            5ull * kTailTapSlotBytes + size_t(c) * kHeadTapColBytes,
+            kHeadTapColBytes,
+            cap);
+    }
     return true;
 }
 
@@ -1647,7 +1726,7 @@ extern "C" __attribute__((visibility("default"))) uint32_t qwen_glim_dflash2_dra
     ctx->pipeline_descriptor_set_requirements = saved_ds_req;
     _mm_mfence();
 
-    // 2. Greedy Candidate-Selector Pairwise Lattice Walk (VMOVNTDQA burst-staged to L1 stack!)
+    // 2. Pairwise Candidate-Selector Lattice Walk -> Linear OR 3-Branch Tree-8 (out_tree18 != nullptr when allow_tree_mode)
     alignas(32) uint32_t top16_stage[16u * 32u];
     alignas(32) float    gate_stage[16u * 256u];
     qwen_wc_stream_copy_span(
@@ -1666,24 +1745,29 @@ extern "C" __attribute__((visibility("default"))) uint32_t qwen_glim_dflash2_dra
     const size_t cb_total_bytes = size_t(df.n_vocab) * 256ull * sizeof(uint16_t);
     alignas(32) uint16_t cb_row_stage[256];
     alignas(32) float cond[256];
-    int32_t prev_tok = anchor_tok_id;
-    uint32_t n_drafted = 0u;
 
-    for (uint32_t step = 0u; step < K; ++step) {
+    auto eval_step_top3 = [&](uint32_t step, int32_t prev,
+                              int32_t & id1, float & p1,
+                              int32_t & id2, float & p2,
+                              int32_t & id3, float & p3) noexcept -> bool {
+        id1 = -1; id2 = -1; id3 = -1;
+        p1 = 0.0f; p2 = 0.0f; p3 = 0.0f;
+        if (step >= K || prev < 0 || uint32_t(prev) >= df.n_vocab) return false;
         const uint32_t * col_top = top16_stage + step * 32u;
         const float *    gate    = gate_stage  + step * 256u;
         qwen_wc_stream_copy_span(
             reinterpret_cast<uint8_t *>(cb_row_stage),
             reinterpret_cast<const uint8_t *>(df.pred_codebook_bf16),
-            size_t(prev_tok) * 256ull * sizeof(uint16_t),
+            size_t(prev) * 256ull * sizeof(uint16_t),
             256ull * sizeof(uint16_t),
             cb_total_bytes);
         qwen_df2_build_cond256(cb_row_stage, gate, cond);
 
         float scores[16];
-        uint32_t best_k = 0u;
-        float best_score = -1.0e30f;
+        int32_t cids[16];
         uint32_t valid_mask = 0u;
+        int b1 = -1, b2 = -1, b3 = -1;
+        float s1 = -1.0e30f, s2 = -1.0e30f, s3 = -1.0e30f;
 
         for (uint32_t k = 0u; k < 16u; ++k) {
             float unary = 0.0f;
@@ -1691,48 +1775,155 @@ extern "C" __attribute__((visibility("default"))) uint32_t qwen_glim_dflash2_dra
             const uint32_t cid = col_top[2u * k + 1u];
             if (cid >= df.n_vocab || !std::isfinite(unary)) {
                 scores[k] = -1.0e30f;
+                cids[k]   = -1;
                 continue;
             }
             valid_mask |= (1u << k);
+            cids[k] = static_cast<int32_t>(cid);
             qwen_wc_stream_copy_span(
                 reinterpret_cast<uint8_t *>(cb_row_stage),
                 reinterpret_cast<const uint8_t *>(df.succ_codebook_bf16),
                 size_t(cid) * 256ull * sizeof(uint16_t),
                 256ull * sizeof(uint16_t),
                 cb_total_bytes);
-            const float corr = qwen_df2_dot256_bf16_f32(cb_row_stage, cond);
-            const float sc   = unary + corr;
+            const float sc = unary + qwen_df2_dot256_bf16_f32(cb_row_stage, cond);
             scores[k] = sc;
-            if (sc > best_score) {
-                best_score = sc;
-                best_k = k;
+            if (sc > s1) {
+                s3 = s2; b3 = b2;
+                s2 = s1; b2 = b1;
+                s1 = sc; b1 = int(k);
+            } else if (sc > s2 && int32_t(cid) != (b1 >= 0 ? cids[b1] : -1)) {
+                s3 = s2; b3 = b2;
+                s2 = sc; b2 = int(k);
+            } else if (sc > s3 && int32_t(cid) != (b1 >= 0 ? cids[b1] : -1) && int32_t(cid) != (b2 >= 0 ? cids[b2] : -1)) {
+                s3 = sc; b3 = int(k);
             }
         }
-        if ((valid_mask & (1u << best_k)) == 0u) {
+        if (b1 < 0 || (valid_mask & (1u << uint32_t(b1))) == 0u) return false;
+        float sum_exp = 0.0f;
+        for (uint32_t k = 0u; k < 16u; ++k) {
+            if ((valid_mask & (1u << k)) != 0u) {
+                sum_exp += std::exp(scores[k] - s1);
+            }
+        }
+        if (!(sum_exp > 0.0f)) return false;
+        const float inv_z = 1.0f / sum_exp;
+        id1 = cids[b1]; p1 = inv_z;
+        if (b2 >= 0) { id2 = cids[b2]; p2 = std::exp(s2 - s1) * inv_z; }
+        if (b3 >= 0) { id3 = cids[b3]; p3 = std::exp(s3 - s1) * inv_z; }
+        return true;
+    };
+
+    const bool tree8_mode = ((block_len & (1u << 16u)) != 0u);
+    const uint32_t max_tot_draft = tree8_mode
+        ? std::min<uint32_t>(7u, (cap_draft >= 1u) ? cap_draft : K)
+        : K;
+
+    struct ForkCand {
+        uint32_t step;
+        int32_t  tok;
+        float    q;
+    };
+    ForkCand forks[14]{};
+    uint32_t n_forks = 0u;
+
+    int32_t prev_tok = anchor_tok_id;
+    uint32_t n_a = 0u;
+    int32_t a_buf[16]{};
+    float reach_p = 1.0f;
+    const uint32_t max_a = tree8_mode ? std::min<uint32_t>(K, max_tot_draft) : K;
+
+    bool used_root_rescue = false;
+    for (uint32_t step = 0u; step < max_a; ++step) {
+        int32_t id1 = -1, id2 = -1, id3 = -1;
+        float p1 = 0.0f, p2 = 0.0f, p3 = 0.0f;
+        if (!eval_step_top3(step, prev_tok, id1, p1, id2, p2, id3, p3)) {
             break;
         }
-        if (p_min > 0.0f) {
-            float sum_exp = 0.0f;
-            for (uint32_t k = 0u; k < 16u; ++k) {
-                if ((valid_mask & (1u << k)) != 0u) {
-                    sum_exp += std::exp(scores[k] - best_score);
-                }
-            }
-            if (!(sum_exp > 0.0f) || (1.0f / sum_exp) < p_min) {
-                break;
-            }
+        // Confident root (`p1 >= p_min`): walk pure single-sequence linear `[a0, a1, a2, a3]` (0 multi-seq kq_mask penalty!)
+        // with gentle parallel-diffusion continuation thresholds (`0.96 * p_min`, `0.93 * p_min`).
+        // Ambiguous root (`step == 0 && p1 < p_min`): activate Zero-seq_cp 2-Branch Root-Rescue Tree-3 `[root, a0, b0]` ONLY on
+        // genuine 2-way near-ties concentrating >= 82% mass (`p1 + p2 >= 0.82`), rescuing 0-draft M=1 stalls inside fast _c3!
+        const float step_p_min = (step == 0u)
+            ? p_min
+            : (used_root_rescue ? 1.01f
+                                : ((step == 1u) ? (p_min * 0.94f) : (p_min * 0.90f)));
+        const bool root_tree_rescue =
+            (tree8_mode && step == 0u && p1 < step_p_min && max_tot_draft >= 2u && id2 >= 0 &&
+             p1 >= 0.42f && p2 >= 0.32f && (p1 + p2) >= std::max<float>(p_min + 0.18f, 0.82f));
+        if (step_p_min > 0.0f && p1 < step_p_min && !root_tree_rescue) {
+            break;
         }
-        const int32_t chosen = static_cast<int32_t>(col_top[2u * best_k + 1u]);
-        out_draft_ids[n_drafted++] = chosen;
-        prev_tok = chosen;
+        if (root_tree_rescue) {
+            used_root_rescue = true;
+            forks[n_forks++] = ForkCand{ 0u, id2, p2 };
+        }
+        a_buf[n_a++] = id1;
+        prev_tok = id1;
+        reach_p *= p1;
     }
 
+    if (!tree8_mode) {
+        for (uint32_t i = 0u; i < n_a; ++i) out_draft_ids[i] = a_buf[i];
+        const uint64_t us = static_cast<uint64_t>(
+            std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - t0).count());
+        df.draft_calls.fetch_add(1u, std::memory_order_relaxed);
+        df.drafted_tokens.fetch_add(n_a, std::memory_order_relaxed);
+        df.draft_us.fetch_add(us, std::memory_order_relaxed);
+        return n_a;
+    }
+
+    // Populate 18-int32 Tree-8 packet:
+    // [0]=n_a, [1..7]=a[0..6], [8]=split_b, [9]=n_b, [10..13]=b[0..3], [14]=split_c, [15]=n_c, [16..17]=c[0..1]
+    std::memset(out_draft_ids, 0, 18u * sizeof(int32_t));
+    out_draft_ids[0] = static_cast<int32_t>(n_a);
+    for (uint32_t i = 0u; i < n_a && i < 7u; ++i) {
+        out_draft_ids[1u + i] = a_buf[i];
+    }
+
+    uint32_t n_b = 0u, split_b = 0u;
+    const uint32_t n_c = 0u;
+    if (n_a > 0u && n_a < max_tot_draft && n_forks > 0u) {
+        // Sort forks descending by unconditional reach probability q
+        for (uint32_t i = 0u; i < n_forks; ++i) {
+            for (uint32_t j = i + 1u; j < n_forks; ++j) {
+                if (forks[j].q > forks[i].q) {
+                    const ForkCand tmp = forks[i];
+                    forks[i] = forks[j];
+                    forks[j] = tmp;
+                }
+            }
+        }
+        // Branch B: best root-rescue fork inside fast _c3 (single sibling token b0)
+        split_b = forks[0].step;
+        out_draft_ids[8]  = static_cast<int32_t>(split_b);
+        out_draft_ids[10] = forks[0].tok;
+        n_b = 1u;
+        out_draft_ids[9]  = 1;
+    }
+
+    const uint32_t n_drafted = n_a + n_b + n_c;
     const uint64_t us = static_cast<uint64_t>(
         std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - t0).count());
     df.draft_calls.fetch_add(1u, std::memory_order_relaxed);
     df.drafted_tokens.fetch_add(n_drafted, std::memory_order_relaxed);
     df.draft_us.fetch_add(us, std::memory_order_relaxed);
     return n_drafted;
+}
+
+extern "C" __attribute__((visibility("default"))) uint32_t qwen_glim_dflash2_draft_tree8(
+    int32_t anchor_tok_id,
+    int32_t anchor_pos,
+    uint32_t block_len_and_cap,
+    float p_min,
+    int32_t * out_tree18) noexcept
+{
+    return qwen_glim_dflash2_draft_block(
+        anchor_tok_id,
+        anchor_pos,
+        block_len_and_cap | (1u << 16u),
+        p_min,
+        out_tree18);
 }
 
 extern "C" __attribute__((visibility("default"))) void qwen_glim_dflash2_stats(uint64_t * out9) noexcept {
