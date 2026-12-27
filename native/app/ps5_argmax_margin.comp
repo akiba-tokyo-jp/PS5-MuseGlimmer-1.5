@@ -30,26 +30,40 @@ void main() {
     const uint wg  = gl_WorkGroupID.x;       // 0..255
     const uint tok = gl_WorkGroupID.y;       // 0..n_out-1
 
-    const uint row_base = p.src_off + tok * p.nb_src1_f32;
+    const bool pre_red    = ((p.n_vocab & 0x80000000u) != 0u);
+    const uint real_vocab = p.n_vocab & 0x7FFFFFFFu;
+    const uint row_base   = p.src_off + tok * p.nb_src1_f32;
 
     float b1  = uintBitsToFloat(0xFF800000u); // -inf
     float b2  = uintBitsToFloat(0xFF800000u); // -inf
     int   i1  = 2147483647;
     uint  bad = 0u;
 
-    for (uint idx = wg * 256u + tid; idx < p.n_vocab; idx += 65536u) {
-        const float v  = src[row_base + idx];
-        const uint  vu = floatBitsToUint(v);
-        if ((vu & 0x7F800000u) == 0x7F800000u) {
-            bad = 1u;
-        } else {
-            const int j = int(idx);
-            if (v > b1 || (v == b1 && j < i1)) {
-                b2 = b1;
-                b1 = v;
-                i1 = j;
-            } else if (v > b2) {
-                b2 = v;
+    if (pre_red) {
+        const uint n_groups = (real_vocab + 15u) >> 4u;
+        const uint gtid     = wg * 256u + tid;
+        if (gtid < n_groups) {
+            const uint p_off = row_base + gtid * 4u;
+            b1  = src[p_off + 0u];
+            b2  = src[p_off + 1u];
+            i1  = int(floatBitsToUint(src[p_off + 2u]));
+            bad = floatBitsToUint(src[p_off + 3u]);
+        }
+    } else {
+        for (uint idx = wg * 256u + tid; idx < real_vocab; idx += 65536u) {
+            const float v  = src[row_base + idx];
+            const uint  vu = floatBitsToUint(v);
+            if ((vu & 0x7F800000u) == 0x7F800000u) {
+                bad = 1u;
+            } else {
+                const int j = int(idx);
+                if (v > b1 || (v == b1 && j < i1)) {
+                    b2 = b1;
+                    b1 = v;
+                    i1 = j;
+                } else if (v > b2) {
+                    b2 = v;
+                }
             }
         }
     }
@@ -92,7 +106,7 @@ void main() {
         if (wg == 0u) {
             dst_u[out_row + 0u] = 0x5134414Du;
             dst_u[out_row + 1u] = 0x34514D41u;
-            dst_u[out_row + 2u] = p.n_vocab;
+            dst_u[out_row + 2u] = real_vocab;
             dst_u[out_row + 3u] = 0xA55AA55Au;
         }
         const uint pkt = out_row + 4u + wg * 4u;

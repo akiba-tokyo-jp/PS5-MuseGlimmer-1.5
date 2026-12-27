@@ -50,7 +50,7 @@ class Glimmer15Phase5FusionAndSpeculativeTest(unittest.TestCase):
             self.assertTrue(hdr.is_file())
             hdr_txt = hdr.read_text(encoding="utf-8")
             spv_files = sorted((out_dir / "ps5_gdn_shaders").glob("qwen_ps5_glim_*.spv"))
-            self.assertEqual(len(spv_files), 89)
+            self.assertEqual(len(spv_files), 96)
             for req_sym in (
                 "qwen_ps5_glim_ffn_gu_iq4_xs_c1_spv",
                 "qwen_ps5_glim_ffn_gu_iq4_xs_c5_spv",
@@ -1354,6 +1354,361 @@ class Glimmer15Phase5FusionAndSpeculativeTest(unittest.TestCase):
                 capture_output=True,
                 text=True,
             )
+            self.assertEqual(rc.returncode, 0, rc.stderr)
+            rr = subprocess.run([str(exe)], capture_output=True, text=True)
+            self.assertEqual(rr.returncode, 0, rr.stderr)
+
+    def test_plans_abcdef_lmh_top2_gqa16_fa_dflash2_gqa4_and_early_tap_contracts(self) -> None:
+        fgu_comp = (ROOT / "native/app/ps5_glim_ffn_gu.comp").read_text(encoding="utf-8")
+        mmv_comp = (ROOT / "native/app/ps5_glim_mmv.comp").read_text(encoding="utf-8")
+        am_comp = (ROOT / "native/app/ps5_argmax_margin.comp").read_text(encoding="utf-8")
+        fa_comp = (ROOT / "native/app/ps5_glim_gqa16_fa.comp").read_text(encoding="utf-8")
+        df_ops = (ROOT / "native/app/ps5_glim_dflash2_ops.comp").read_text(encoding="utf-8")
+        df_attn = (ROOT / "native/app/ps5_glim_dflash2_attn.comp").read_text(encoding="utf-8")
+        df_inc = (ROOT / "native/app/glimmer15_dflash2_vulkan.inc").read_text(encoding="utf-8")
+        hooks_txt = (ROOT / "native/app/qwen_vk_fused_hooks.inc").read_text(encoding="utf-8")
+        optim_txt = (ROOT / "native/app/qwen_api_optim.h").read_text(encoding="utf-8")
+        dual_txt = (ROOT / "native/app/glimmer15_dual_pipeline.h").read_text(encoding="utf-8")
+        eagle_txt = (ROOT / "native/app/glimmer15_eagle_vulkan.inc").read_text(encoding="utf-8")
+
+        self.assertIn("#if defined(MAX_COLS) && (MAX_COLS >= 8)\n#define GLIM_SPLIT_GU 1", fgu_comp)
+        self.assertIn("#if defined(FUSED_LMH_TOP2)", mmv_comp)
+        self.assertIn("0x80000000u", am_comp)
+        self.assertIn("glim_gqa16_fa", hooks_txt)
+        self.assertIn("subgroupShuffleXor(v, 8u)", fa_comp)
+        self.assertIn("gl_WorkGroupID.y * 6u", df_ops)
+        self.assertIn("{ 32u, B, 1u }", df_inc)
+        self.assertIn("can_fuse_qkv", df_inc)
+        self.assertIn("loc_commit5_f32.swap(pending_commit5_f32_);", dual_txt)
+        self.assertIn("flush_pending_commit5_async", dual_txt)
+        self.assertLess(
+            optim_txt.index("bool early_deferred_for_la5 = false;"),
+            optim_txt.index("// Commit exact winning KV cells into seq 0 and clean up seq 1 / seq 2"),
+        )
+
+        cxx = shutil.which("clang++") or shutil.which("g++")
+        if not cxx:
+            self.skipTest("Host C++20 compiler not available")
+
+        q4_beg = optim_txt.index("static bool try_decode_gpu_argmax_packet(")
+        q4_end = optim_txt.index("static llama_token greedy_argmax_with_margin_any(")
+        tgt_q4_cpp = optim_txt[q4_beg:q4_end]
+
+        with tempfile.TemporaryDirectory() as td:
+            src = Path(td) / "plans_abcdef_parity.cpp"
+            exe = Path(td) / "plans_abcdef_parity"
+            src.write_text(
+                f"""
+                #include <algorithm>
+                #include <cassert>
+                #include <cmath>
+                #include <cstdint>
+                #include <cstring>
+                #include <limits>
+                #include <random>
+                #include <stdexcept>
+                #include <vector>
+
+                using llama_token = int32_t;
+                struct TargetPacketDecoder {{
+                    {tgt_q4_cpp}
+                }};
+
+                static uint32_t f2u(float f) {{
+                    uint32_t u = 0;
+                    std::memcpy(&u, &f, 4);
+                    return u;
+                }}
+                static float u2f(uint32_t u) {{
+                    float f = 0.0f;
+                    std::memcpy(&f, &u, 4);
+                    return f;
+                }}
+
+                static void run_ref_argmax_m(const float * logits, uint32_t n_vocab, uint32_t * out1028) {{
+                    const float neg_inf = -std::numeric_limits<float>::infinity();
+                    out1028[0] = 0x5134414Du;
+                    out1028[1] = 0x34514D41u;
+                    out1028[2] = n_vocab;
+                    out1028[3] = 0xA55AA55Au;
+                    for (uint32_t wg = 0; wg < 256u; ++wg) {{
+                        float cb1 = neg_inf, cb2 = neg_inf;
+                        int ci1 = 2147483647;
+                        uint32_t cbad = 0u;
+                        for (uint32_t tid = 0; tid < 256u; ++tid) {{
+                            for (uint32_t idx = wg * 256u + tid; idx < n_vocab; idx += 65536u) {{
+                                const float v = logits[idx];
+                                if ((f2u(v) & 0x7F800000u) == 0x7F800000u) {{
+                                    cbad |= 1u;
+                                }} else {{
+                                    const int j = int(idx);
+                                    if (v > cb1 || (v == cb1 && j < ci1)) {{
+                                        cb2 = cb1; cb1 = v; ci1 = j;
+                                    }} else if (v > cb2) {{
+                                        cb2 = v;
+                                    }}
+                                }}
+                            }}
+                        }}
+                        out1028[4u + wg * 4u + 0u] = f2u(cb1);
+                        out1028[4u + wg * 4u + 1u] = f2u(cb2);
+                        out1028[4u + wg * 4u + 2u] = uint32_t(ci1);
+                        out1028[4u + wg * 4u + 3u] = cbad;
+                    }}
+                }}
+
+                static void run_fused_lmh_top2(const float * logits, uint32_t n_vocab, uint32_t * out1028) {{
+                    const float neg_inf = -std::numeric_limits<float>::infinity();
+                    const uint32_t n_groups = (n_vocab + 15u) >> 4u;
+                    std::vector<uint32_t> stage1(n_groups * 4u, 0u);
+                    for (uint32_t g = 0; g < n_groups; ++g) {{
+                        float cb1 = neg_inf, cb2 = neg_inf;
+                        int ci1 = 2147483647;
+                        uint32_t cbad = 0u;
+                        for (uint32_t r = 0; r < 16u; ++r) {{
+                            const uint32_t idx = g * 16u + r;
+                            if (idx >= n_vocab) continue;
+                            const float v = logits[idx];
+                            if ((f2u(v) & 0x7F800000u) == 0x7F800000u) {{
+                                cbad |= 1u;
+                            }} else {{
+                                const int j = int(idx);
+                                if (v > cb1 || (v == cb1 && j < ci1)) {{
+                                    cb2 = cb1; cb1 = v; ci1 = j;
+                                }} else if (v > cb2) {{
+                                    cb2 = v;
+                                }}
+                            }}
+                        }}
+                        stage1[g * 4u + 0u] = f2u(cb1);
+                        stage1[g * 4u + 1u] = f2u(cb2);
+                        stage1[g * 4u + 2u] = uint32_t(ci1);
+                        stage1[g * 4u + 3u] = cbad;
+                    }}
+                    out1028[0] = 0x5134414Du;
+                    out1028[1] = 0x34514D41u;
+                    out1028[2] = n_vocab;
+                    out1028[3] = 0xA55AA55Au;
+                    for (uint32_t wg = 0; wg < 256u; ++wg) {{
+                        float cb1 = neg_inf, cb2 = neg_inf;
+                        int ci1 = 2147483647;
+                        uint32_t cbad = 0u;
+                        for (uint32_t tid = 0; tid < 256u; ++tid) {{
+                            const uint32_t gtid = wg * 256u + tid;
+                            if (gtid >= n_groups) continue;
+                            cbad |= stage1[gtid * 4u + 3u];
+                            const float v1 = u2f(stage1[gtid * 4u + 0u]);
+                            const float v2 = u2f(stage1[gtid * 4u + 1u]);
+                            const int   j1 = int(stage1[gtid * 4u + 2u]);
+                            if (v1 > cb1 || (v1 == cb1 && j1 < ci1)) {{
+                                cb2 = std::max(cb1, v2);
+                                cb1 = v1;
+                                ci1 = j1;
+                            }} else {{
+                                cb2 = std::max(cb2, v1);
+                            }}
+                        }}
+                        out1028[4u + wg * 4u + 0u] = f2u(cb1);
+                        out1028[4u + wg * 4u + 1u] = f2u(cb2);
+                        out1028[4u + wg * 4u + 2u] = uint32_t(ci1);
+                        out1028[4u + wg * 4u + 3u] = cbad;
+                    }}
+                }}
+
+                int main() {{
+                    // 1. 0-ULP bit-exact global Top-1, margin, and NaN/Inf parity across 202,048 vocab (including same-16-row collision & ties)
+                    constexpr uint32_t V = 202048u;
+                    std::mt19937 rng(20261227u);
+                    std::normal_distribution<float> nd(0.0f, 4.0f);
+                    std::vector<float> logits(V);
+                    for (int trial = 0; trial < 4; ++trial) {{
+                        for (uint32_t i = 0; i < V; ++i) logits[i] = nd(rng);
+                        if (trial == 1) {{
+                            // Force top1 & top2 inside the SAME 16-row workgroup!
+                            logits[1777u * 16u + 3u]  = 42.5f;
+                            logits[1777u * 16u + 14u] = 41.25f;
+                        }} else if (trial == 2) {{
+                            // Force exact tie between two indices in the same & different WGs!
+                            logits[500u * 16u + 2u]  = 39.0f;
+                            logits[500u * 16u + 9u]  = 39.0f;
+                            logits[9100u * 16u + 1u] = 39.0f;
+                        }} else if (trial == 3) {{
+                            logits[123456u] = std::numeric_limits<float>::quiet_NaN();
+                        }}
+                        std::vector<uint32_t> ref_pkt(1028u), opt_pkt(1028u);
+                        run_ref_argmax_m(logits.data(), V, ref_pkt.data());
+                        run_fused_lmh_top2(logits.data(), V, opt_pkt.data());
+                        int32_t r1 = -1, o1 = -1;
+                        float rm = -1.0f, om = -1.0f;
+                        bool rok = false, ook = false;
+                        bool r_threw = false, o_threw = false;
+                        try {{
+                            rok = TargetPacketDecoder::try_decode_gpu_argmax_packet(
+                                reinterpret_cast<const float *>(ref_pkt.data()), int(V), &r1, &rm);
+                        }} catch (const std::runtime_error &) {{
+                            r_threw = true;
+                        }}
+                        try {{
+                            ook = TargetPacketDecoder::try_decode_gpu_argmax_packet(
+                                reinterpret_cast<const float *>(opt_pkt.data()), int(V), &o1, &om);
+                        }} catch (const std::runtime_error &) {{
+                            o_threw = true;
+                        }}
+                        assert(r_threw == o_threw);
+                        if (trial == 3) {{
+                            assert(r_threw && o_threw);
+                        }} else {{
+                            assert(rok && ook && r1 == o1);
+                            assert(f2u(rm) == f2u(om));
+                        }}
+                    }}
+
+                    // 2. Plan C 16-Subwave Multi-Column GQA-16 Split-K Q8_0/Q4_0 Flash-Attention parity (< 1e-5 vs full FP64 reference)
+                    constexpr uint32_t N_TOK = 5u, N_QH = 32u, N_KVH = 2u, D = 128u, KV_LEN = 196u, SPLIT_K = 6u, SPLIT_KV = 36u;
+                    const float scale = 1.0f / std::sqrt(128.0f);
+                    std::vector<float> Q(N_TOK * N_QH * D);
+                    for (float & v : Q) v = 0.5f * nd(rng);
+
+                    // Quantized K (Q8_0) and V (Q4_0) + SWA/-inf mask
+                    std::vector<float> K_deq(KV_LEN * N_KVH * D), V_deq(KV_LEN * N_KVH * D);
+                    std::vector<int8_t> K_q8(KV_LEN * N_KVH * D);
+                    std::vector<float>  K_d(KV_LEN * N_KVH * 4u);
+                    std::vector<uint8_t> V_q4(KV_LEN * N_KVH * 64u);
+                    std::vector<float>   V_d(KV_LEN * N_KVH * 4u);
+                    for (uint32_t kv = 0; kv < KV_LEN; ++kv) {{
+                        for (uint32_t kh = 0; kh < N_KVH; ++kh) {{
+                            for (uint32_t ib = 0; ib < 4u; ++ib) {{
+                                const float dk = 0.02f + 0.001f * float((kv + ib) % 17);
+                                const float dv = 0.05f + 0.002f * float((kv + kh + ib) % 13);
+                                K_d[(kv * N_KVH + kh) * 4u + ib] = dk;
+                                V_d[(kv * N_KVH + kh) * 4u + ib] = dv;
+                                for (uint32_t j = 0; j < 32u; ++j) {{
+                                    const int qk = int(rng() % 201u) - 100;
+                                    K_q8[(kv * N_KVH + kh) * D + ib * 32u + j] = int8_t(qk);
+                                    K_deq[(kv * N_KVH + kh) * D + ib * 32u + j] = float(qk) * dk;
+                                }}
+                                for (uint32_t j = 0; j < 16u; ++j) {{
+                                    const uint8_t lo = uint8_t(rng() & 15u);
+                                    const uint8_t hi = uint8_t(rng() & 15u);
+                                    V_q4[(kv * N_KVH + kh) * 64u + ib * 16u + j] = uint8_t(lo | (hi << 4u));
+                                    V_deq[(kv * N_KVH + kh) * D + ib * 32u + j]       = float(int(lo) - 8) * dv;
+                                    V_deq[(kv * N_KVH + kh) * D + ib * 32u + 16u + j] = float(int(hi) - 8) * dv;
+                                }}
+                            }}
+                        }}
+                    }}
+                    std::vector<float> mask(N_TOK * KV_LEN, -std::numeric_limits<float>::infinity());
+                    for (uint32_t t = 0; t < N_TOK; ++t) {{
+                        for (uint32_t kv = 24u; kv <= 140u + t; ++kv) {{
+                            mask[t * KV_LEN + kv] = 0.0f;
+                        }}
+                    }}
+
+                    // Simulate Split-K mode 0 (16 sub-waves x 16 lanes) + mode 1 merge
+                    std::vector<float> split_buf(N_TOK * N_QH * SPLIT_K * 130u, 0.0f);
+                    for (uint32_t sp = 0; sp < SPLIT_K; ++sp) {{
+                        const uint32_t sk0 = sp * SPLIT_KV;
+                        const uint32_t sk1 = (sp + 1u == SPLIT_K) ? KV_LEN : std::min(KV_LEN, sk0 + SPLIT_KV);
+                        for (uint32_t kh = 0; kh < N_KVH; ++kh) {{
+                            for (uint32_t g16 = 0; g16 < 16u; ++g16) {{
+                                const uint32_t qh = kh * 16u + g16;
+                                float m_max[N_TOK], l_sum[N_TOK];
+                                float acc[N_TOK][D]{{}};
+                                for (uint32_t t = 0; t < N_TOK; ++t) {{ m_max[t] = -1.0e30f; l_sum[t] = 0.0f; }}
+                                for (uint32_t kv = sk0; kv < sk1; ++kv) {{
+                                    bool any_ok = false;
+                                    for (uint32_t t = 0; t < N_TOK; ++t) if (mask[t * KV_LEN + kv] > -1.0e30f) any_ok = true;
+                                    if (!any_ok) continue;
+                                    for (uint32_t t = 0; t < N_TOK; ++t) {{
+                                        const float mv = mask[t * KV_LEN + kv];
+                                        if (mv <= -1.0e30f) continue;
+                                        // 16-lane sub-wave lo/hi vec4 dot product
+                                        float partial16[16]{{}};
+                                        for (uint32_t l16 = 0; l16 < 16u; ++l16) {{
+                                            const uint32_t ib = l16 >> 2u, in4 = l16 & 3u;
+                                            const uint32_t d0 = ib * 32u + in4 * 4u, d1 = d0 + 16u;
+                                            for (uint32_t c = 0; c < 4u; ++c) {{
+                                                partial16[l16] += (Q[(t * N_QH + qh) * D + d0 + c] * scale) * K_deq[(kv * N_KVH + kh) * D + d0 + c];
+                                                partial16[l16] += (Q[(t * N_QH + qh) * D + d1 + c] * scale) * K_deq[(kv * N_KVH + kh) * D + d1 + c];
+                                            }}
+                                        }}
+                                        for (uint32_t xor_m : {{1u, 2u, 4u, 8u}}) {{
+                                            float tmp[16];
+                                            for (uint32_t l = 0; l < 16u; ++l) tmp[l] = partial16[l] + partial16[l ^ xor_m];
+                                            std::memcpy(partial16, tmp, sizeof(tmp));
+                                        }}
+                                        const float score = partial16[0] + mv;
+                                        const float m_new = std::max(m_max[t], score);
+                                        const float alpha = std::exp(m_max[t] - m_new);
+                                        const float beta  = std::exp(score - m_new);
+                                        for (uint32_t d = 0; d < D; ++d) acc[t][d] = acc[t][d] * alpha + V_deq[(kv * N_KVH + kh) * D + d] * beta;
+                                        l_sum[t] = l_sum[t] * alpha + beta;
+                                        m_max[t] = m_new;
+                                    }}
+                                }}
+                                for (uint32_t t = 0; t < N_TOK; ++t) {{
+                                    float * sl = &split_buf[((t * N_QH + qh) * SPLIT_K + sp) * 130u];
+                                    std::memcpy(sl, acc[t], D * sizeof(float));
+                                    sl[128] = m_max[t];
+                                    sl[129] = l_sum[t];
+                                }}
+                            }}
+                        }}
+                    }}
+
+                    for (uint32_t t = 0; t < N_TOK; ++t) {{
+                        for (uint32_t qh = 0; qh < N_QH; ++qh) {{
+                            const uint32_t kh = qh >> 4u;
+                            // FP64 exact reference
+                            double ref_m = -1e300;
+                            std::vector<double> scores(KV_LEN, -1e300);
+                            for (uint32_t kv = 0; kv < KV_LEN; ++kv) {{
+                                if (mask[t * KV_LEN + kv] <= -1.0e30f) continue;
+                                double dp = 0.0;
+                                for (uint32_t d = 0; d < D; ++d) {{
+                                    dp += double(Q[(t * N_QH + qh) * D + d]) * double(scale) * double(K_deq[(kv * N_KVH + kh) * D + d]);
+                                }}
+                                scores[kv] = dp + double(mask[t * KV_LEN + kv]);
+                                ref_m = std::max(ref_m, scores[kv]);
+                            }}
+                            double ref_l = 0.0;
+                            double ref_o[D]{{}};
+                            for (uint32_t kv = 0; kv < KV_LEN; ++kv) {{
+                                if (scores[kv] <= -1e200) continue;
+                                const double w = std::exp(scores[kv] - ref_m);
+                                ref_l += w;
+                                for (uint32_t d = 0; d < D; ++d) ref_o[d] += w * double(V_deq[(kv * N_KVH + kh) * D + d]);
+                            }}
+
+                            // Mode 1 Split-K merge
+                            float gm = -1.0e30f;
+                            for (uint32_t sp = 0; sp < SPLIT_K; ++sp) {{
+                                const float * sl = &split_buf[((t * N_QH + qh) * SPLIT_K + sp) * 130u];
+                                if (sl[129] > 0.0f) gm = std::max(gm, sl[128]);
+                            }}
+                            float gl = 0.0f;
+                            float go[D]{{}};
+                            for (uint32_t sp = 0; sp < SPLIT_K; ++sp) {{
+                                const float * sl = &split_buf[((t * N_QH + qh) * SPLIT_K + sp) * 130u];
+                                if (sl[129] > 0.0f) {{
+                                    const float sc = std::exp(sl[128] - gm);
+                                    gl += sl[129] * sc;
+                                    for (uint32_t d = 0; d < D; ++d) go[d] += sl[d] * sc;
+                                }}
+                            }}
+                            for (uint32_t d = 0; d < D; ++d) {{
+                                const float got = go[d] / gl;
+                                const float exp_v = float(ref_o[d] / ref_l);
+                                assert(std::fabs(got - exp_v) < 1.0e-5f);
+                            }}
+                        }}
+                    }}
+                    return 0;
+                }}
+                """,
+                encoding="utf-8",
+            )
+            rc = subprocess.run([cxx, "-std=c++20", "-O2", str(src), "-o", str(exe)], capture_output=True, text=True)
             self.assertEqual(rc.returncode, 0, rc.stderr)
             rr = subprocess.run([str(exe)], capture_output=True, text=True)
             self.assertEqual(rr.returncode, 0, rr.stderr)

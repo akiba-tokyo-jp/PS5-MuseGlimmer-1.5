@@ -319,6 +319,31 @@ struct QwenGlimDf2LmhSlPushConstants {
     uint32_t d_off;
 };
 static_assert(sizeof(QwenGlimDf2LmhSlPushConstants) == 28, "QwenGlimDf2LmhSlPushConstants size mismatch");
+
+struct QwenGlimGqa16FaPushConstants {
+    uint32_t mode;
+    uint32_t n_tok;
+    uint32_t kv_len;
+    uint32_t split_kv;
+    uint32_t split_k;
+    uint32_t v_is_q8;
+    uint32_t q_off_f32;
+    uint32_t nbq1_f32;
+    uint32_t nbq2_f32;
+    uint32_t k_off_blk;
+    uint32_t nbk1_blk;
+    uint32_t nbk2_blk;
+    uint32_t v_off_blk;
+    uint32_t nbv1_blk;
+    uint32_t nbv2_blk;
+    uint32_t m_off_f16;
+    uint32_t nbm1_f16;
+    uint32_t d_off_f32;
+    uint32_t nbd1_f32;
+    uint32_t nbd2_f32;
+    float    scale;
+};
+static_assert(sizeof(QwenGlimGqa16FaPushConstants) == 84, "QwenGlimGqa16FaPushConstants size mismatch");
 #endif
 
 struct QwenGdnFusedPipelines {
@@ -420,6 +445,13 @@ struct QwenGdnFusedPipelines {
     vk_pipeline glim_dflash2_attn;
     vk_pipeline glim_dflash2_lmh_sl_iq3_xxs;
     vk_pipeline glim_dflash2_lmh_sl_iq4_xs;
+    vk_pipeline glim_lmh_top2_iq3_xxs_c1;
+    vk_pipeline glim_lmh_top2_iq3_xxs_c2;
+    vk_pipeline glim_lmh_top2_iq3_xxs_c3;
+    vk_pipeline glim_lmh_top2_iq3_xxs_c4;
+    vk_pipeline glim_lmh_top2_iq3_xxs_c5;
+    vk_pipeline glim_lmh_top2_iq3_xxs_c8;
+    vk_pipeline glim_gqa16_fa;
 #endif
 };
 
@@ -435,6 +467,9 @@ static std::atomic<uint64_t> g_qwen_glim_stage_b_counts[5]{}; // [0]=soa4_tensor
 static std::atomic<uint64_t> g_qwen_glim_plan1234_counts[4]{}; // [0]=fa_subchunks, [1]=gemm_med_64x32, [2]=lut_decode_dispatches, [3]=lut_ready
 #if defined(GLIMMER15_NATIVE_TITLE)
 static vk_buffer g_qwen_glim_iq_lut_buf;
+static vk_buffer g_qwen_glim_fa_split_buf;
+static std::atomic<bool> g_qwen_glim_enable_gqa16_fa{true};
+static const ggml_tensor * g_qwen_lmh_top2_tensor = nullptr;
 
 static constexpr uint32_t kPs5Iq2xsPacked32[256] = {
     0x00020000u, 0x00080005u, 0x0011000au, 0x00160014u, 0x00200019u, 0x00250022u, 0x00410028u, 0x00460044u,
@@ -1013,6 +1048,19 @@ static void qwen_ensure_gdn_pipelines(ggml_backend_vk_context * ctx) {
             _mm_sfence();
             g_qwen_glim_plan1234_counts[3].store(1u, std::memory_order_relaxed);
         }
+        if (g_qwen_glim_enable_gqa16_fa.load(std::memory_order_relaxed)) {
+            constexpr size_t kGlimFaSplitBytes = 5ull * 32ull * 36ull * 132ull * sizeof(float); // 3,041,280 B (< 4 MiB GL2!)
+            if (!g_qwen_glim_fa_split_buf || g_qwen_glim_fa_split_buf->size < kGlimFaSplitBytes) {
+                if (g_qwen_glim_fa_split_buf) {
+                    ggml_vk_destroy_buffer(g_qwen_glim_fa_split_buf);
+                }
+                g_qwen_glim_fa_split_buf = ggml_vk_create_buffer_check(
+                    dev,
+                    kGlimFaSplitBytes,
+                    vk::MemoryPropertyFlagBits::eDeviceLocal,
+                    vk::MemoryPropertyFlagBits::eDeviceLocal | vk::MemoryPropertyFlagBits::eHostVisible | vk::MemoryPropertyFlagBits::eHostCoherent);
+            }
+        }
         g_qwen_gdn_pipes.glim_fgu_iq2_xs_c1 = qwen_create_raw_spv_pipeline(
             dev, "qwen_ps5_glim_ffn_gu_iq2_xs_c1", qwen_ps5_glim_ffn_gu_iq2_xs_c1_spv, qwen_ps5_glim_ffn_gu_iq2_xs_c1_spv_bytes,
             5, sizeof(QwenGlimMatVecPushConstants), {16u, 1u, 1u}, true, sg);
@@ -1282,6 +1330,34 @@ static void qwen_ensure_gdn_pipelines(ggml_backend_vk_context * ctx) {
             dev, "qwen_ps5_glim_dflash2_lmh_sl_iq4_xs",
             qwen_ps5_glim_dflash2_lmh_sl_iq4_xs_spv, qwen_ps5_glim_dflash2_lmh_sl_iq4_xs_spv_bytes,
             4, sizeof(QwenGlimDf2LmhSlPushConstants), {16u, 1u, 1u}, true, sg);
+        g_qwen_gdn_pipes.glim_lmh_top2_iq3_xxs_c1 = qwen_create_raw_spv_pipeline(
+            dev, "qwen_ps5_glim_lmh_top2_iq3_xxs_c1",
+            qwen_ps5_glim_lmh_top2_iq3_xxs_c1_spv, qwen_ps5_glim_lmh_top2_iq3_xxs_c1_spv_bytes,
+            4, sizeof(QwenGlimMatVecPushConstants), {16u, 1u, 1u}, true, sg);
+        g_qwen_gdn_pipes.glim_lmh_top2_iq3_xxs_c2 = qwen_create_raw_spv_pipeline(
+            dev, "qwen_ps5_glim_lmh_top2_iq3_xxs_c2",
+            qwen_ps5_glim_lmh_top2_iq3_xxs_c2_spv, qwen_ps5_glim_lmh_top2_iq3_xxs_c2_spv_bytes,
+            4, sizeof(QwenGlimMatVecPushConstants), {16u, 1u, 1u}, true, sg);
+        g_qwen_gdn_pipes.glim_lmh_top2_iq3_xxs_c3 = qwen_create_raw_spv_pipeline(
+            dev, "qwen_ps5_glim_lmh_top2_iq3_xxs_c3",
+            qwen_ps5_glim_lmh_top2_iq3_xxs_c3_spv, qwen_ps5_glim_lmh_top2_iq3_xxs_c3_spv_bytes,
+            4, sizeof(QwenGlimMatVecPushConstants), {16u, 1u, 1u}, true, sg);
+        g_qwen_gdn_pipes.glim_lmh_top2_iq3_xxs_c4 = qwen_create_raw_spv_pipeline(
+            dev, "qwen_ps5_glim_lmh_top2_iq3_xxs_c4",
+            qwen_ps5_glim_lmh_top2_iq3_xxs_c4_spv, qwen_ps5_glim_lmh_top2_iq3_xxs_c4_spv_bytes,
+            4, sizeof(QwenGlimMatVecPushConstants), {16u, 1u, 1u}, true, sg);
+        g_qwen_gdn_pipes.glim_lmh_top2_iq3_xxs_c5 = qwen_create_raw_spv_pipeline(
+            dev, "qwen_ps5_glim_lmh_top2_iq3_xxs_c5",
+            qwen_ps5_glim_lmh_top2_iq3_xxs_c5_spv, qwen_ps5_glim_lmh_top2_iq3_xxs_c5_spv_bytes,
+            4, sizeof(QwenGlimMatVecPushConstants), {16u, 1u, 1u}, true, sg);
+        g_qwen_gdn_pipes.glim_lmh_top2_iq3_xxs_c8 = qwen_create_raw_spv_pipeline(
+            dev, "qwen_ps5_glim_lmh_top2_iq3_xxs_c8",
+            qwen_ps5_glim_lmh_top2_iq3_xxs_c8_spv, qwen_ps5_glim_lmh_top2_iq3_xxs_c8_spv_bytes,
+            4, sizeof(QwenGlimMatVecPushConstants), {16u, 1u, 1u}, true, sg);
+        g_qwen_gdn_pipes.glim_gqa16_fa = qwen_create_raw_spv_pipeline(
+            dev, "qwen_ps5_glim_gqa16_fa",
+            qwen_ps5_glim_gqa16_fa_spv, qwen_ps5_glim_gqa16_fa_spv_bytes,
+            6, sizeof(QwenGlimGqa16FaPushConstants), {1u, 1u, 1u}, true, sg);
 #endif
     }
     g_qwen_gdn_pipes.bound_dev = dev.get();
@@ -1882,9 +1958,16 @@ void __wrap__Z15ggml_vk_upscaleP23ggml_backend_vk_contextRNSt3__110shared_ptrI17
         const ggml_tensor * t_src = dst->src[0];
         const uint32_t n_vocab = static_cast<uint32_t>(t_src->ne[0]);
         const uint32_t n_out   = static_cast<uint32_t>(dst->ne[1]);
+#if defined(GLIMMER15_NATIVE_TITLE)
+        const bool is_pre_red = (g_qwen_lmh_top2_tensor == t_src);
+        g_qwen_lmh_top2_tensor = nullptr;
+        const uint32_t arg_vocab = is_pre_red ? (n_vocab | 0x80000000u) : n_vocab;
+#else
+        const uint32_t arg_vocab = n_vocab;
+#endif
 
         QwenArgmaxMarginPushConstants pc{
-            n_vocab,
+            arg_vocab,
             static_cast<uint32_t>(t_src->nb[1] / sizeof(float)),
             static_cast<uint32_t>(dst->nb[1] / sizeof(uint32_t)),
             qwen_f32_off(ctx, t_src),
@@ -2474,11 +2557,30 @@ void __wrap__Z15ggml_vk_mul_matP23ggml_backend_vk_contextRNSt3__110shared_ptrI17
                                                                                   : ((n_cols == 4u || can_multi_c4) ? &g_qwen_gdn_pipes.glim_mmv_iq2_xs_c4
                                                                                                                     : (can_single_c8 ? &g_qwen_gdn_pipes.glim_mmv_iq2_xs_c8 : &g_qwen_gdn_pipes.glim_mmv_iq2_xs_c5))));
                 } else if (t_a->type == GGML_TYPE_IQ3_XXS) {
-                    pipe_ptr = (n_cols == 1u) ? &g_qwen_gdn_pipes.glim_mmv_iq3_xxs_c1
-                                              : ((n_cols == 2u) ? &g_qwen_gdn_pipes.glim_mmv_iq3_xxs_c2
-                                                                : ((n_cols == 3u) ? &g_qwen_gdn_pipes.glim_mmv_iq3_xxs_c3
-                                                                                  : ((n_cols == 4u || can_multi_c4) ? &g_qwen_gdn_pipes.glim_mmv_iq3_xxs_c4
-                                                                                                                    : (can_single_c8 ? &g_qwen_gdn_pipes.glim_mmv_iq3_xxs_c8 : &g_qwen_gdn_pipes.glim_mmv_iq3_xxs_c5))));
+                    const ggml_tensor * next_am =
+                        (cgraph && node_idx + 1 < cgraph->n_nodes) ? cgraph->nodes[node_idx + 1] : nullptr;
+                    const bool fuse_lmh_top2 =
+                        (!can_multi_c4 && n_cols <= 8u && d_mis == 0u &&
+                         t_a->ne[0] == 6656 && t_a->ne[1] == 202048 &&
+                         next_am && next_am->op == GGML_OP_UPSCALE && next_am->src[0] == dst &&
+                         std::strncmp(next_am->name, "qwen_argmax_m", 13) == 0 &&
+                         static_cast<uint32_t>(dst->nb[1] / sizeof(float)) >= ((static_cast<uint32_t>(t_a->ne[1]) + 15u) >> 4u) * 4u);
+                    if (fuse_lmh_top2) {
+                        g_qwen_lmh_top2_tensor = dst;
+                        pipe_ptr = (n_cols == 1u) ? &g_qwen_gdn_pipes.glim_lmh_top2_iq3_xxs_c1
+                                                  : ((n_cols == 2u) ? &g_qwen_gdn_pipes.glim_lmh_top2_iq3_xxs_c2
+                                                                    : ((n_cols == 3u) ? &g_qwen_gdn_pipes.glim_lmh_top2_iq3_xxs_c3
+                                                                                      : ((n_cols == 4u) ? &g_qwen_gdn_pipes.glim_lmh_top2_iq3_xxs_c4
+                                                                                                        : (can_single_c8 ? &g_qwen_gdn_pipes.glim_lmh_top2_iq3_xxs_c8
+                                                                                                                         : &g_qwen_gdn_pipes.glim_lmh_top2_iq3_xxs_c5))));
+                    } else {
+                        g_qwen_lmh_top2_tensor = nullptr;
+                        pipe_ptr = (n_cols == 1u) ? &g_qwen_gdn_pipes.glim_mmv_iq3_xxs_c1
+                                                  : ((n_cols == 2u) ? &g_qwen_gdn_pipes.glim_mmv_iq3_xxs_c2
+                                                                    : ((n_cols == 3u) ? &g_qwen_gdn_pipes.glim_mmv_iq3_xxs_c3
+                                                                                      : ((n_cols == 4u || can_multi_c4) ? &g_qwen_gdn_pipes.glim_mmv_iq3_xxs_c4
+                                                                                                                        : (can_single_c8 ? &g_qwen_gdn_pipes.glim_mmv_iq3_xxs_c8 : &g_qwen_gdn_pipes.glim_mmv_iq3_xxs_c5))));
+                    }
                 } else {
                     pipe_ptr = (n_cols == 1u) ? &g_qwen_gdn_pipes.glim_mmv_iq4_xs_c1
                                               : ((n_cols == 2u) ? &g_qwen_gdn_pipes.glim_mmv_iq4_xs_c2
@@ -2621,6 +2723,157 @@ void __wrap__Z18ggml_vk_mul_mat_idP23ggml_backend_vk_contextRNSt3__110shared_ptr
     __real__Z18ggml_vk_mul_mat_idP23ggml_backend_vk_contextRNSt3__110shared_ptrI17vk_context_structEEPK11ggml_cgraphi(ctx, subctx, cgraph, node_idx);
 }
 
+#if defined(GLIMMER15_NATIVE_TITLE)
+extern "C" __attribute__((visibility("default"))) void qwen_glim_set_enable_gqa16_fa(bool enable) noexcept {
+    g_qwen_glim_enable_gqa16_fa.store(enable, std::memory_order_relaxed);
+}
+
+static bool qwen_glim_try_dispatch_gqa16_fa(
+    ggml_backend_vk_context * ctx,
+    vk_context & subctx,
+    const ggml_tensor * q,
+    const ggml_tensor * k,
+    const ggml_tensor * v,
+    const ggml_tensor * mask,
+    const ggml_tensor * sinks,
+    ggml_tensor * dst)
+{
+    if (!g_qwen_glim_enable_gqa16_fa.load(std::memory_order_relaxed)) {
+        return false;
+    }
+    if (!ctx || !ctx->device || ctx->device->subgroup_size != 64u ||
+        !q || !k || !v || !mask || sinks != nullptr || !dst) {
+        return false;
+    }
+    if (q->type != GGML_TYPE_F32 || dst->type != GGML_TYPE_F32 || mask->type != GGML_TYPE_F16 ||
+        k->type != GGML_TYPE_Q8_0 || v->type != GGML_TYPE_Q4_0) {
+        return false;
+    }
+    if (q->ne[0] != 128 || k->ne[0] != 128 || v->ne[0] != 128 || dst->ne[0] != 128 ||
+        q->ne[1] < 2 || q->ne[1] > 8 ||
+        q->ne[2] != 32 || k->ne[2] != 2 || v->ne[2] != 2 ||
+        q->ne[3] != 1 || k->ne[3] != 1 || v->ne[3] != 1 ||
+        k->ne[1] < 1024 || v->ne[1] != k->ne[1] ||
+        mask->ne[0] < k->ne[1] || mask->ne[1] < q->ne[1] || mask->ne[2] != 1 || mask->ne[3] != 1 ||
+        dst->ne[1] != 32 || dst->ne[2] != q->ne[1] || dst->ne[3] != 1) {
+        return false;
+    }
+    if (q->nb[0] != sizeof(float) || dst->nb[0] != sizeof(float) || mask->nb[0] != 2u ||
+        k->nb[0] != 34u || v->nb[0] != ((v->type == GGML_TYPE_Q8_0) ? 34u : 18u)) {
+        return false;
+    }
+    float scale = 1.0f, max_bias = 0.0f, logit_softcap = 0.0f;
+    std::memcpy(&scale,         reinterpret_cast<const float *>(dst->op_params) + 0, sizeof(float));
+    std::memcpy(&max_bias,      reinterpret_cast<const float *>(dst->op_params) + 1, sizeof(float));
+    std::memcpy(&logit_softcap, reinterpret_cast<const float *>(dst->op_params) + 2, sizeof(float));
+    if (max_bias != 0.0f || logit_softcap != 0.0f) {
+        return false;
+    }
+
+    const uint32_t v_blk_sz = (v->type == GGML_TYPE_Q8_0) ? 34u : 18u;
+    const uint32_t q_mis = get_misalign_bytes(ctx, q);
+    const uint32_t k_mis = get_misalign_bytes(ctx, k);
+    const uint32_t v_mis = get_misalign_bytes(ctx, v);
+    const uint32_t m_mis = get_misalign_bytes(ctx, mask);
+    const uint32_t d_mis = get_misalign_bytes(ctx, dst);
+    if (((q_mis | d_mis) & 15u) != 0u || ((q->nb[1] | q->nb[2] | dst->nb[1] | dst->nb[2]) & 15u) != 0u ||
+        ((m_mis | mask->nb[1]) & 1u) != 0u ||
+        (k_mis % 34u) != 0u || (k->nb[1] % 34u) != 0u || (k->nb[2] % 34u) != 0u ||
+        (v_mis % v_blk_sz) != 0u || (v->nb[1] % v_blk_sz) != 0u || (v->nb[2] % v_blk_sz) != 0u) {
+        return false;
+    }
+
+    qwen_ensure_gdn_pipelines(ctx);
+    if (!g_qwen_gdn_pipes.glim_gqa16_fa) {
+        return false;
+    }
+    if (!g_qwen_glim_fa_split_buf || g_qwen_glim_fa_split_buf->size < 5ull * 32ull * 36ull * 132ull * sizeof(float)) {
+        if (g_qwen_glim_fa_split_buf) {
+            ggml_vk_destroy_buffer(g_qwen_glim_fa_split_buf);
+        }
+        constexpr size_t kGlimFaSplitBytes = 5ull * 32ull * 36ull * 132ull * sizeof(float);
+        g_qwen_glim_fa_split_buf = ggml_vk_create_buffer_check(
+            ctx->device,
+            kGlimFaSplitBytes,
+            vk::MemoryPropertyFlagBits::eDeviceLocal,
+            vk::MemoryPropertyFlagBits::eDeviceLocal | vk::MemoryPropertyFlagBits::eHostVisible | vk::MemoryPropertyFlagBits::eHostCoherent);
+        if (!g_qwen_glim_fa_split_buf) {
+            return false;
+        }
+    }
+
+    const uint32_t n_tok    = static_cast<uint32_t>(q->ne[1]);
+    const uint32_t kv_len   = static_cast<uint32_t>(k->ne[1]);
+    const uint32_t n_ttiles = (n_tok + 4u) / 5u;
+    const uint32_t max_sk   = (n_ttiles == 1u) ? 36u : 18u;
+    uint32_t split_k  = 1u;
+    uint32_t split_kv = (kv_len + 15u) & ~15u;
+    if (kv_len > 32u) {
+        split_kv = std::max<uint32_t>(16u, ((kv_len + max_sk - 1u) / max_sk + 15u) & ~15u);
+        split_k  = std::min<uint32_t>(max_sk, (kv_len + split_kv - 1u) / split_kv);
+    }
+
+    const vk_subbuffer b_q   = _Z24ggml_vk_tensor_subbufferPK23ggml_backend_vk_contextPK11ggml_tensorb(ctx, q,    true);
+    const vk_subbuffer b_k   = _Z24ggml_vk_tensor_subbufferPK23ggml_backend_vk_contextPK11ggml_tensorb(ctx, k,    true);
+    const vk_subbuffer b_v   = _Z24ggml_vk_tensor_subbufferPK23ggml_backend_vk_contextPK11ggml_tensorb(ctx, v,    true);
+    const vk_subbuffer b_m   = _Z24ggml_vk_tensor_subbufferPK23ggml_backend_vk_contextPK11ggml_tensorb(ctx, mask, true);
+    const vk_subbuffer b_dst = _Z24ggml_vk_tensor_subbufferPK23ggml_backend_vk_contextPK11ggml_tensorb(ctx, dst,  true);
+    const vk_subbuffer b_sp  = { g_qwen_glim_fa_split_buf, 0u, g_qwen_glim_fa_split_buf->size };
+    if (!b_q.buffer || !b_k.buffer || !b_v.buffer || !b_m.buffer || !b_dst.buffer ||
+        b_k.size > ctx->device->properties.limits.maxStorageBufferRange ||
+        b_v.size > ctx->device->properties.limits.maxStorageBufferRange) {
+        return false;
+    }
+
+    QwenGlimGqa16FaPushConstants pc{
+        0u,
+        n_tok,
+        kv_len,
+        split_kv,
+        split_k,
+        (v->type == GGML_TYPE_Q8_0) ? 1u : 0u,
+        q_mis / 4u,
+        static_cast<uint32_t>(q->nb[1] / 4u),
+        static_cast<uint32_t>(q->nb[2] / 4u),
+        k_mis / 34u,
+        static_cast<uint32_t>(k->nb[1] / 34u),
+        static_cast<uint32_t>(k->nb[2] / 34u),
+        v_mis / v_blk_sz,
+        static_cast<uint32_t>(v->nb[1] / v_blk_sz),
+        static_cast<uint32_t>(v->nb[2] / v_blk_sz),
+        m_mis / 2u,
+        static_cast<uint32_t>(mask->nb[1] / 2u),
+        d_mis / 4u,
+        static_cast<uint32_t>(dst->nb[1] / 4u),
+        static_cast<uint32_t>(dst->nb[2] / 4u),
+        scale,
+    };
+
+    auto & pipe = g_qwen_gdn_pipes.glim_gqa16_fa;
+    _Z37ggml_pipeline_request_descriptor_setsP23ggml_backend_vk_contextRNSt3__110shared_ptrI18vk_pipeline_structEEj(
+        ctx, pipe, (split_k > 1u) ? 2u : 1u);
+
+    ggml_vk_dispatch_pipeline(
+        ctx, subctx, pipe,
+        { b_q, b_k, b_v, b_m, b_sp, b_dst },
+        pc, { split_k, 2u, n_ttiles });
+
+    if (split_k > 1u) {
+        vk::MemoryBarrier mb(vk::AccessFlagBits::eShaderWrite, vk::AccessFlagBits::eShaderRead);
+        subctx->s->buffer->buf.pipelineBarrier(
+            vk::PipelineStageFlagBits::eComputeShader,
+            vk::PipelineStageFlagBits::eComputeShader,
+            {}, { mb }, {}, {});
+        pc.mode = 1u;
+        ggml_vk_dispatch_pipeline(
+            ctx, subctx, pipe,
+            { b_q, b_k, b_v, b_m, b_sp, b_dst },
+            pc, { 2u, n_tok, 1u });
+    }
+    return true;
+}
+#endif
+
 void __wrap__Z18ggml_vk_flash_attnP23ggml_backend_vk_contextRNSt3__110shared_ptrI17vk_context_structEEPK11ggml_tensorS8_S8_S8_S8_PS6_(
     ggml_backend_vk_context * ctx, vk_context & subctx,
     const ggml_tensor * q, const ggml_tensor * k, const ggml_tensor * v,
@@ -2665,6 +2918,11 @@ void __wrap__Z18ggml_vk_flash_attnP23ggml_backend_vk_contextRNSt3__110shared_ptr
         }
         return;
     }
+#if defined(GLIMMER15_NATIVE_TITLE)
+    if (qwen_glim_try_dispatch_gqa16_fa(ctx, subctx, q, k, v, mask, sinks, dst)) {
+        return;
+    }
+#endif
     __real__Z18ggml_vk_flash_attnP23ggml_backend_vk_contextRNSt3__110shared_ptrI17vk_context_structEEPK11ggml_tensorS8_S8_S8_S8_PS6_(
         ctx, subctx, q, k, v, mask, sinks, dst);
 }

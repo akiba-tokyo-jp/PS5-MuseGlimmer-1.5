@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
-// PS5 gfx1013 4-Wave64 Split-K (256-thread, 2 KiB LDS) Non-Causal SWA-2048 Context Ring
-// + Bidirectional Block Online-Softmax GQA-4 Attention Kernel for 5-Layer DFlash-2 (32 Q / 8 KV, head_dim=128).
-// NEOX pair layout: lane i (0..63) owns (head[i], head[i + 64]) matching packHalf2x16 in KvRingBuf.
+// PS5 gfx1013 4-Wave64 Split-K (256-thread, 2.02 KiB LDS -> 9 WGs/WGP across 160 WGs on 36 CUs) Non-Causal
+// SWA-2048 Context Ring + Bidirectional Block Online-Softmax Attention Kernel for 5-Layer DFlash-2 (32 Q / 8 KV, head_dim=128).
+// - Upper bits (p.layer_idx >> 8) optionally encode v_col_stride (e.g. 6144 for fused Q+K+V; defaults to 1024).
 #version 450
 
 #extension GL_EXT_control_flow_attributes : enable
@@ -39,26 +39,28 @@ void main() {
         return;
     }
 
-    const uint lane    = gl_SubgroupInvocationID;
-    const uint wid     = gl_SubgroupID;
-    const uint kv_head = q_head >> 2u; // 32 Q / 8 KV -> GQA 4:1
-    const int  pos_q   = p.pos_base + int(q_col);
+    const uint lane     = gl_SubgroupInvocationID;
+    const uint wid      = gl_SubgroupID;
+    const uint layer_id = p.layer_idx & 0xFFu;
+    const uint v_stride = ((p.layer_idx >> 8u) != 0u) ? (p.layer_idx >> 8u) : 1024u;
+    const uint kv_head  = q_head >> 2u;
+    const int  pos_q    = p.pos_base + int(q_col);
 
-    const uint q_base  = p.q_off + (q_col * 32u + q_head) * 128u;
-    const vec2 q_pair  = vec2(qk_f32[q_base + lane], qk_f32[q_base + 64u + lane]) * 0.08838834764831845f;
+    const uint q_base = p.q_off + (q_col * 32u + q_head) * 128u;
+    const vec2 q_pair = vec2(qk_f32[q_base + lane], qk_f32[q_base + 64u + lane]) * 0.08838834764831845f;
 
     float m_max = -1.0e30f;
     float l_sum = 0.0f;
     vec2  acc   = vec2(0.0f);
 
-    // 1. 4-Wave64 Split-K SWA-2048 Injected Target Context KV Ring [max(min_kv_pos, pos_q - 2047) .. max_kv_pos]
+    // 1. 4-Wave64 Split-K SWA-2048 Injected Target Context KV Ring
     const int start_pos = max(p.min_kv_pos, pos_q - 2047);
     for (int pos = start_pos + int(wid); pos <= p.max_kv_pos; pos += 4) {
         const uint slot = uint(pos) % 2560u;
         if (kv_u32[13107200u + slot] != (p.req_tag | (uint(pos) & 0xFFFFFu))) {
             continue;
         }
-        const uint kv_idx = ((p.layer_idx * 2560u + slot) * 8u + kv_head) * 64u + lane;
+        const uint kv_idx = ((layer_id * 2560u + slot) * 8u + kv_head) * 64u + lane;
         const vec2 k_pair = unpackHalf2x16(kv_u32[kv_idx]);
         const vec2 v_pair = unpackHalf2x16(kv_u32[6553600u + kv_idx]);
         const float score = subgroupAdd(dot(q_pair, k_pair));
@@ -73,7 +75,7 @@ void main() {
     // 2. 4-Wave64 Strided Bidirectional Block Self-Attention across all B block tokens [0 .. n_cols - 1]
     for (uint bc = wid; bc < p.n_cols; bc += 4u) {
         const uint kb = p.k_off + (bc * 8u + kv_head) * 128u;
-        const uint vb = p.v_off + (bc * 8u + kv_head) * 128u;
+        const uint vb = p.v_off + bc * v_stride + kv_head * 128u;
         const vec2 k_pair = vec2(qk_f32[kb + lane], qk_f32[kb + 64u + lane]);
         const vec2 v_pair = vec2(v_f32[vb + lane],  v_f32[vb + 64u + lane]);
         const float score = subgroupAdd(dot(q_pair, k_pair));

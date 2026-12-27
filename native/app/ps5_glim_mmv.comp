@@ -51,7 +51,15 @@ layout(push_constant) uniform Parameters {
 
 layout(binding = 0) readonly  buffer ABuf   { uint  a_u32[];     };
 layout(binding = 1) readonly  buffer XBuf4  { vec4  data_b_v4[]; };
+#if defined(FUSED_LMH_TOP2)
+layout(binding = 2) writeonly buffer DstBuf { uint  data_d_u[];  };
+shared float s_lmh_b1[4];
+shared float s_lmh_b2[4];
+shared int   s_lmh_i1[4];
+shared uint  s_lmh_bad[4];
+#else
 layout(binding = 2) writeonly buffer DstBuf { float data_d[];    };
+#endif
 #if defined(HAS_GATE)
 layout(binding = 3) readonly  buffer GateBuf4 { vec4 data_g_v4[]; };
 #if defined(GLIM_IQ2_XS) || defined(GLIM_IQ3_XXS)
@@ -382,7 +390,141 @@ void main() {
 #endif
     }
 
+#if defined(FUSED_LMH_TOP2)
 #if MAX_COLS == 1
+    {
+        float sv[4];
+        [[unroll]] for (uint r = 0u; r < 4u; ++r) {
+            sv[r] = subgroupAdd(acc[r]);
+        }
+        if (lane == 0u) {
+            float wb1  = uintBitsToFloat(0xFF800000u);
+            float wb2  = uintBitsToFloat(0xFF800000u);
+            int   wi1  = 2147483647;
+            uint  wbad = 0u;
+            [[unroll]] for (uint r = 0u; r < 4u; ++r) {
+                const uint idx = first_row + r;
+                if (idx < p.nrows) {
+                    const float v  = sv[r];
+                    const uint  vu = floatBitsToUint(v);
+                    if ((vu & 0x7F800000u) == 0x7F800000u) {
+                        wbad = 1u;
+                    } else {
+                        const int j = int(idx);
+                        if (v > wb1 || (v == wb1 && j < wi1)) {
+                            wb2 = wb1;
+                            wb1 = v;
+                            wi1 = j;
+                        } else if (v > wb2) {
+                            wb2 = v;
+                        }
+                    }
+                }
+            }
+            s_lmh_b1[wave_id]  = wb1;
+            s_lmh_b2[wave_id]  = wb2;
+            s_lmh_i1[wave_id]  = wi1;
+            s_lmh_bad[wave_id] = wbad;
+        }
+        barrier();
+        if (tid == 0u) {
+            float cb1  = s_lmh_b1[0];
+            float cb2  = s_lmh_b2[0];
+            int   ci1  = s_lmh_i1[0];
+            uint  cbad = s_lmh_bad[0];
+            [[unroll]] for (uint w = 1u; w < 4u; ++w) {
+                cbad |= s_lmh_bad[w];
+                const float v1 = s_lmh_b1[w];
+                const float v2 = s_lmh_b2[w];
+                const int   j1 = s_lmh_i1[w];
+                if (v1 > cb1 || (v1 == cb1 && j1 < ci1)) {
+                    cb2 = max(cb1, v2);
+                    cb1 = v1;
+                    ci1 = j1;
+                } else {
+                    cb2 = max(cb2, v1);
+                }
+            }
+            const uint pkt = p.d_off + gl_WorkGroupID.x * 4u;
+            data_d_u[pkt + 0u] = floatBitsToUint(cb1);
+            data_d_u[pkt + 1u] = floatBitsToUint(cb2);
+            data_d_u[pkt + 2u] = uint(ci1);
+            data_d_u[pkt + 3u] = cbad;
+        }
+    }
+#else
+#if MAX_COLS == 4
+    const uint lmh_wg_id    = row_wg;
+    const uint lmh_col_base = col_base;
+#else
+    const uint lmh_wg_id    = gl_WorkGroupID.x;
+    const uint lmh_col_base = 0u;
+#endif
+    [[unroll]] for (uint c = 0u; c < uint(MAX_COLS); ++c) {
+        if (c < active_cols) {
+            float sv[4];
+            [[unroll]] for (uint r = 0u; r < 4u; ++r) {
+                sv[r] = subgroupAdd(acc[c][r]);
+            }
+            if (lane == 0u) {
+                float wb1  = uintBitsToFloat(0xFF800000u);
+                float wb2  = uintBitsToFloat(0xFF800000u);
+                int   wi1  = 2147483647;
+                uint  wbad = 0u;
+                [[unroll]] for (uint r = 0u; r < 4u; ++r) {
+                    const uint idx = first_row + r;
+                    if (idx < p.nrows) {
+                        const float v  = sv[r];
+                        const uint  vu = floatBitsToUint(v);
+                        if ((vu & 0x7F800000u) == 0x7F800000u) {
+                            wbad = 1u;
+                        } else {
+                            const int j = int(idx);
+                            if (v > wb1 || (v == wb1 && j < wi1)) {
+                                wb2 = wb1;
+                                wb1 = v;
+                                wi1 = j;
+                            } else if (v > wb2) {
+                                wb2 = v;
+                            }
+                        }
+                    }
+                }
+                s_lmh_b1[wave_id]  = wb1;
+                s_lmh_b2[wave_id]  = wb2;
+                s_lmh_i1[wave_id]  = wi1;
+                s_lmh_bad[wave_id] = wbad;
+            }
+            barrier();
+            if (tid == 0u) {
+                float cb1  = s_lmh_b1[0];
+                float cb2  = s_lmh_b2[0];
+                int   ci1  = s_lmh_i1[0];
+                uint  cbad = s_lmh_bad[0];
+                [[unroll]] for (uint w = 1u; w < 4u; ++w) {
+                    cbad |= s_lmh_bad[w];
+                    const float v1 = s_lmh_b1[w];
+                    const float v2 = s_lmh_b2[w];
+                    const int   j1 = s_lmh_i1[w];
+                    if (v1 > cb1 || (v1 == cb1 && j1 < ci1)) {
+                        cb2 = max(cb1, v2);
+                        cb1 = v1;
+                        ci1 = j1;
+                    } else {
+                        cb2 = max(cb2, v1);
+                    }
+                }
+                const uint pkt = p.d_off + (lmh_col_base + c) * p.d_stride + lmh_wg_id * 4u;
+                data_d_u[pkt + 0u] = floatBitsToUint(cb1);
+                data_d_u[pkt + 1u] = floatBitsToUint(cb2);
+                data_d_u[pkt + 2u] = uint(ci1);
+                data_d_u[pkt + 3u] = cbad;
+            }
+            barrier();
+        }
+    }
+#endif
+#elif MAX_COLS == 1
     [[unroll]] for (uint r = 0u; r < 4u; ++r) {
         const float s = subgroupAdd(acc[r]);
         if (lane == 0u) {

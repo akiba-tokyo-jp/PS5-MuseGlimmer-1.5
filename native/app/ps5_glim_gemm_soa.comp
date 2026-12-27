@@ -13,6 +13,7 @@
 #extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
 #extension GL_EXT_shader_explicit_arithmetic_types_int32 : require
 #extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_shuffle : require
 
 #if defined(DATA_A_IQ2_XS)
 #define GLIM_IQ2_XS 1
@@ -54,12 +55,22 @@ layout(binding = 3) readonly  buffer LutBuf { uint  iq3_lut[];   };
 #if defined(GLIM_GEMM_DEC)
 shared f16vec2 buf_a[128 * 17];
 shared f16vec2 buf_b[16 * 17];
+shared float   buf_b_inv[16];
 #elif defined(GLIM_GEMM_MED)
 shared f16vec2 buf_a[64 * 17];
 shared f16vec2 buf_b[32 * 17];
+shared float   buf_b_inv[32];
 #else
 shared f16vec2 buf_a[128 * 17];
 shared f16vec2 buf_b[128 * 17];
+#endif
+
+#if defined(GLIM_GEMM_DEC) || defined(GLIM_GEMM_MED)
+void pk_fp16_pow2_scale(const float m, out float sc, out float inv_sc) {
+    const uint eb = clamp((floatBitsToUint(m) >> 23u) & 0xFFu, 96u, 150u);
+    sc     = uintBitsToFloat((259u - eb) << 23u);
+    inv_sc = uintBitsToFloat((eb - 5u) << 23u);
+}
 #endif
 
 #if defined(DATA_A_IQ4_XS)
@@ -240,33 +251,53 @@ void main() {
 
         const uint k_v4 = (k32 << 3u) + b_k4;
         const vec4 xv   = (gcol_b < p.n_cols)
-            ? clamp(data_b_v4[p.x_v4_off + gcol_b * p.x_v4_stride + k_v4], vec4(-65504.0f), vec4(65504.0f))
+            ? data_b_v4[p.x_v4_off + gcol_b * p.x_v4_stride + k_v4]
             : vec4(0.0f);
+        float m_col = max(max(abs(xv.x), abs(xv.y)), max(abs(xv.z), abs(xv.w)));
+        m_col = max(m_col, subgroupShuffleXor(m_col, 1u));
+        m_col = max(m_col, subgroupShuffleXor(m_col, 2u));
+        m_col = max(m_col, subgroupShuffleXor(m_col, 4u));
+        float sc_b = 1.0f, inv_b = 1.0f;
+        pk_fp16_pow2_scale(m_col, sc_b, inv_b);
+        const vec4 xvs  = xv * sc_b;
         const uint b_off = b_col * 17u + (b_k4 << 1u);
-        buf_b[b_off + 0u] = f16vec2(xv.xy);
-        buf_b[b_off + 1u] = f16vec2(xv.zw);
+        buf_b[b_off + 0u] = f16vec2(xvs.xy);
+        buf_b[b_off + 1u] = f16vec2(xvs.zw);
+        if (b_k4 == 0u) {
+            buf_b_inv[b_col] = inv_b;
+        }
         barrier();
 
         if (active_cols) {
+            f16vec2 tsums[8];
+            [[unroll]] for (uint k = 0u; k < 8u; ++k) {
+                tsums[k] = f16vec2(0.0hf);
+            }
             [[unroll]] for (uint i = 0u; i < BK_PAIRS; ++i) {
                 const f16vec2 ca0 = buf_a[(a_row0 + 0u) * 17u + i];
                 const f16vec2 ca1 = buf_a[(a_row0 + 1u) * 17u + i];
                 const f16vec2 ca2 = buf_a[(a_row0 + 2u) * 17u + i];
                 const f16vec2 ca3 = buf_a[(a_row0 + 3u) * 17u + i];
 
-                const vec2 ax0 = vec2(float(ca0.x), float(ca1.x));
-                const vec2 ay0 = vec2(float(ca0.y), float(ca1.y));
-                const vec2 ax1 = vec2(float(ca2.x), float(ca3.x));
-                const vec2 ay1 = vec2(float(ca2.y), float(ca3.y));
+                const f16vec2 ax0 = f16vec2(ca0.x, ca1.x);
+                const f16vec2 ay0 = f16vec2(ca0.y, ca1.y);
+                const f16vec2 ax1 = f16vec2(ca2.x, ca3.x);
+                const f16vec2 ay1 = f16vec2(ca2.y, ca3.y);
 
                 [[unroll]] for (uint cc = 0u; cc < 4u; ++cc) {
                     const f16vec2 cb = buf_b[(b_col_base + cc) * 17u + i];
-                    const vec2 bx = vec2(float(cb.x));
-                    const vec2 by = vec2(float(cb.y));
+                    const f16vec2 bx = f16vec2(cb.x);
+                    const f16vec2 by = f16vec2(cb.y);
                     const uint base  = cc << 1u;
-                    sums[base + 0u]  = fma(ax0, bx, fma(ay0, by, sums[base + 0u]));
-                    sums[base + 1u]  = fma(ax1, bx, fma(ay1, by, sums[base + 1u]));
+                    tsums[base + 0u] = fma(ax0, bx, fma(ay0, by, tsums[base + 0u]));
+                    tsums[base + 1u] = fma(ax1, bx, fma(ay1, by, tsums[base + 1u]));
                 }
+            }
+            [[unroll]] for (uint cc = 0u; cc < 4u; ++cc) {
+                const float inv_c = buf_b_inv[b_col_base + cc];
+                const uint  base  = cc << 1u;
+                sums[base + 0u]  += vec2(tsums[base + 0u]) * inv_c;
+                sums[base + 1u]  += vec2(tsums[base + 1u]) * inv_c;
             }
         }
         barrier();
@@ -347,35 +378,55 @@ void main() {
                 const uint col  = b_col0 + (s << 3u);
                 const uint gcol = wg_col_base + col;
                 const vec4 xv   = (gcol < p.n_cols)
-                    ? clamp(data_b_v4[p.x_v4_off + gcol * p.x_v4_stride + k_v4], vec4(-65504.0f), vec4(65504.0f))
+                    ? data_b_v4[p.x_v4_off + gcol * p.x_v4_stride + k_v4]
                     : vec4(0.0f);
+                float m_col = max(max(abs(xv.x), abs(xv.y)), max(abs(xv.z), abs(xv.w)));
+                m_col = max(m_col, subgroupShuffleXor(m_col, 1u));
+                m_col = max(m_col, subgroupShuffleXor(m_col, 2u));
+                m_col = max(m_col, subgroupShuffleXor(m_col, 4u));
+                float sc_b = 1.0f, inv_b = 1.0f;
+                pk_fp16_pow2_scale(m_col, sc_b, inv_b);
+                const vec4 xvs   = xv * sc_b;
                 const uint b_off = col * 17u + (b_k4 << 1u);
-                buf_b[b_off + 0u] = f16vec2(xv.xy);
-                buf_b[b_off + 1u] = f16vec2(xv.zw);
+                buf_b[b_off + 0u] = f16vec2(xvs.xy);
+                buf_b[b_off + 1u] = f16vec2(xvs.zw);
+                if (b_k4 == 0u) {
+                    buf_b_inv[col] = inv_b;
+                }
             }
         }
         barrier();
 
         if (active_cols) {
+            f16vec2 tsums[8];
+            [[unroll]] for (uint k = 0u; k < 8u; ++k) {
+                tsums[k] = f16vec2(0.0hf);
+            }
             [[unroll]] for (uint i = 0u; i < BK_PAIRS; ++i) {
                 const f16vec2 ca0 = buf_a[(a_row0 + 0u) * 17u + i];
                 const f16vec2 ca1 = buf_a[(a_row0 + 1u) * 17u + i];
                 const f16vec2 ca2 = buf_a[(a_row0 + 2u) * 17u + i];
                 const f16vec2 ca3 = buf_a[(a_row0 + 3u) * 17u + i];
 
-                const vec2 ax0 = vec2(float(ca0.x), float(ca1.x));
-                const vec2 ay0 = vec2(float(ca0.y), float(ca1.y));
-                const vec2 ax1 = vec2(float(ca2.x), float(ca3.x));
-                const vec2 ay1 = vec2(float(ca2.y), float(ca3.y));
+                const f16vec2 ax0 = f16vec2(ca0.x, ca1.x);
+                const f16vec2 ay0 = f16vec2(ca0.y, ca1.y);
+                const f16vec2 ax1 = f16vec2(ca2.x, ca3.x);
+                const f16vec2 ay1 = f16vec2(ca2.y, ca3.y);
 
                 [[unroll]] for (uint cc = 0u; cc < 4u; ++cc) {
                     const f16vec2 cb = buf_b[(b_col_base + cc) * 17u + i];
-                    const vec2 bx = vec2(float(cb.x));
-                    const vec2 by = vec2(float(cb.y));
+                    const f16vec2 bx = f16vec2(cb.x);
+                    const f16vec2 by = f16vec2(cb.y);
                     const uint base  = cc << 1u;
-                    sums[base + 0u]  = fma(ax0, bx, fma(ay0, by, sums[base + 0u]));
-                    sums[base + 1u]  = fma(ax1, bx, fma(ay1, by, sums[base + 1u]));
+                    tsums[base + 0u] = fma(ax0, bx, fma(ay0, by, tsums[base + 0u]));
+                    tsums[base + 1u] = fma(ax1, bx, fma(ay1, by, tsums[base + 1u]));
                 }
+            }
+            [[unroll]] for (uint cc = 0u; cc < 4u; ++cc) {
+                const float inv_c = buf_b_inv[b_col_base + cc];
+                const uint  base  = cc << 1u;
+                sums[base + 0u]  += vec2(tsums[base + 0u]) * inv_c;
+                sums[base + 1u]  += vec2(tsums[base + 1u]) * inv_c;
             }
         }
         barrier();

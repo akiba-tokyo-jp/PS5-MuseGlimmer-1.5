@@ -2809,9 +2809,9 @@ class AsyncLookaheadClient {
                     have_fast_commit5 = true;
                     fast_commit5_pos  = pending_commit5_pos_;
                     fast_commit5_n    = pending_commit5_n_;
-                    const std::size_t fn = std::size_t(fast_commit5_n) * kDualTap5Floats;
-                    if (loc_commit5_f32.size() < fn) loc_commit5_f32.resize(fn);
-                    std::memcpy(loc_commit5_f32.data(), pending_commit5_f32_.data(), fn * sizeof(float));
+                    const std::size_t cap = 16u * kDualTap5Floats;
+                    if (loc_commit5_f32.size() < cap) loc_commit5_f32.resize(cap);
+                    loc_commit5_f32.swap(pending_commit5_f32_);
                     has_pending_commit5_f32_ = false;
                     pending_commit5_n_       = 0u;
                 }
@@ -3119,7 +3119,8 @@ public:
     void enqueue_commit_inject5(
         std::int32_t  pos_base,
         std::uint32_t n_tok,
-        const float * taps_5x6656) noexcept
+        const float * taps_5x6656,
+        bool          notify_now = true) noexcept
     {
 #if !defined(_WIN32)
         if (!remote_has_dflash2() || pos_base < 0 || n_tok == 0u || n_tok > 16u || !taps_5x6656) return;
@@ -3146,9 +3147,25 @@ public:
             pending_commit5_n_       = n_tok;
             has_pending_commit5_f32_ = true;
         }
-        cv_work_.notify_one();
+        if (notify_now) {
+            cv_work_.notify_one();
+        }
 #else
-        (void)pos_base; (void)n_tok; (void)taps_5x6656;
+        (void)pos_base; (void)n_tok; (void)taps_5x6656; (void)notify_now;
+#endif
+    }
+
+    void flush_pending_commit5_async() noexcept {
+#if !defined(_WIN32)
+        if (!remote_has_dflash2()) return;
+        bool need_wake = false;
+        {
+            std::lock_guard<std::mutex> lk(mtx_);
+            need_wake = has_pending_commit5_f32_ && (pending_commit5_n_ > 0u);
+        }
+        if (need_wake) {
+            cv_work_.notify_one();
+        }
 #endif
     }
 

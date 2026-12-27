@@ -1,0 +1,325 @@
+// SPDX-License-Identifier: MIT
+// PS5 gfx1013 4-Wave64 (16 x 16-lane sub-waves = 16 GQA heads) 100%-Unrolled Zero-Spill Bc=16 Tiled
+// Multi-Column GQA-16 Single-Scan Split-K Decode Flash-Attention for Muse-Glimmer-1.5-30B
+// (32 Q / 2 KV, head_dim=128, K=Q8_0, V=Q4_0, F16 mask, active for n_tok in 2..8 and kv_len >= 1024).
+// - All 16 GQA query heads x 2..5 tokens (up to 80 Q rows) share ONE single KV scan (up to 5x fewer GDDR6 KV reads).
+// - Bc=16 KV tile: all 16 sub-waves (100% of 256 threads) load 16 K/V vectors in parallel, read 32-byte coalesced
+//   F16 mask rows (skipping 100% of all-masked SWA/padding tiles in 1 branch), and perform 16-lane parallel
+//   online-softmax (16x fewer v_exp_f32 transcendentals and 16x fewer accumulator rescales, 0 VGPR scratch spill).
+// - 16.33 KiB LDS fits 3 WGs/WGP (12 Waves/WGP = 3 Waves/SIMD); SPIR-V = 32,032 B <= 32 KiB SQC I-cache.
+#version 450
+
+#extension GL_EXT_control_flow_attributes : enable
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_8bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int32 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int8 : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_ballot : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+#extension GL_KHR_shader_subgroup_vote : require
+
+struct block_q8_0_u16 {
+    float16_t d;
+    uint16_t  qs[16];
+};
+
+struct block_q4_0_u16 {
+    float16_t d;
+    uint16_t  qs[8];
+};
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant) uniform Parameters {
+    uint  mode;
+    uint  n_tok;
+    uint  kv_len;
+    uint  split_kv;
+    uint  split_k;
+    uint  v_is_q8;
+    uint  q_off_f32;
+    uint  nbq1_f32;
+    uint  nbq2_f32;
+    uint  k_off_blk;
+    uint  nbk1_blk;
+    uint  nbk2_blk;
+    uint  v_off_blk;
+    uint  nbv1_blk;
+    uint  nbv2_blk;
+    uint  m_off_f16;
+    uint  nbm1_f16;
+    uint  d_off_f32;
+    uint  nbd1_f32;
+    uint  nbd2_f32;
+    float scale;
+} p;
+
+layout(binding = 0) readonly  buffer QBuf     { vec4           data_q4[];  };
+layout(binding = 1) readonly  buffer KBufQ8   { block_q8_0_u16 k_q8[];     };
+layout(binding = 2) readonly  buffer VBufQ4   { block_q4_0_u16 v_q4[];     };
+layout(binding = 3) readonly  buffer MaskBuf  { float16_t      data_m[];   };
+layout(binding = 4)           buffer SplitBuf { vec4           split_v4[]; };
+layout(binding = 5) writeonly buffer DstBuf   { vec4           data_d4[];  };
+
+shared vec4  sh_kv[16][32];       // 8,192 B: reused for 16 dequantized K[128] then 16 dequantized V[128]
+shared uvec2 sh_q_hi[16][2][32];  // 8,192 B: tokens 3..4 pre-scaled Q in packed FP16x2 (16.33 KiB total LDS -> 3 WGs/WGP!)
+shared float sh_mask[5][16];      //   320 B: coalesced 16-wide F16->F32 masks for 5 tokens x 16 KV positions
+shared uint  sh_valid_bits;       //     4 B: 16-bit mask of unmasked KV columns in [pos0 .. pos0 + 15]
+
+uvec2 pack_q_hi(const vec4 qv) {
+    return uvec2(packHalf2x16(qv.xy), packHalf2x16(qv.zw));
+}
+
+vec4 unpack_q_hi(const uvec2 u) {
+    return vec4(unpackHalf2x16(u.x), unpackHalf2x16(u.y));
+}
+
+float reduce16_sum(float v) {
+    v += subgroupShuffleXor(v, 1u);
+    v += subgroupShuffleXor(v, 2u);
+    v += subgroupShuffleXor(v, 4u);
+    v += subgroupShuffleXor(v, 8u);
+    return v;
+}
+
+float reduce16_max(float v) {
+    v = max(v, subgroupShuffleXor(v, 1u));
+    v = max(v, subgroupShuffleXor(v, 2u));
+    v = max(v, subgroupShuffleXor(v, 4u));
+    v = max(v, subgroupShuffleXor(v, 8u));
+    return v;
+}
+
+void store_vec4_out(const uint db_v4, const uint dv0, const uint dv1, const vec4 o0, const vec4 o1) {
+    data_d4[db_v4 + dv0] = o0;
+    data_d4[db_v4 + dv1] = o1;
+}
+
+void main() {
+    const uint lane     = gl_SubgroupInvocationID;
+    const uint wid      = gl_SubgroupID;
+    const uint sub      = lane >> 4u;          // 0..3 (4 x 16-lane sub-waves per Wave64)
+    const uint sub_base = sub << 4u;           // 0, 16, 32, 48 within 64-lane Wave64
+    const uint l16      = lane & 15u;          // 0..15 within 16-lane sub-wave
+    const uint g16      = (wid << 2u) + sub;   // 0..15 local GQA head / KV loader index
+    const uint ib       = l16 >> 2u;           // 0..3 (32-elem quant block index)
+    const uint in4      = l16 & 3u;            // 0..3 (4-elem vec4 slice inside half-block)
+    const uint dv0      = (ib << 3u) + in4;    // vec4 index 0..31 for lo half [ib*32 + 4*in4]
+    const uint dv1      = dv0 + 4u;            // vec4 index 0..31 for hi half [ib*32 + 16 + 4*in4]
+
+    // -------------------------------------------------------------------------
+    // mode 1: Zero-barrier 16-subwave Split-K online-softmax merge ({2, n_tok, 1})
+    // -------------------------------------------------------------------------
+    if (p.mode == 1u) {
+        const uint qh   = gl_WorkGroupID.x * 16u + g16;
+        const uint gtok = gl_WorkGroupID.y;
+        if (qh >= 32u || gtok >= p.n_tok) {
+            return;
+        }
+        const uint base_slot = (gtok * 32u + qh) * p.split_k;
+        float g_m   = -1.0e30f;
+        bool  any_l = false;
+        [[dont_unroll]] for (uint s = 0u; s < p.split_k; ++s) {
+            const vec2 ml = split_v4[(base_slot + s) * 33u + 32u].xy;
+            if (ml.y > 0.0f) { g_m = max(g_m, ml.x); any_l = true; }
+        }
+        vec4 g_acc0 = vec4(0.0f), g_acc1 = vec4(0.0f);
+        float g_l = 0.0f;
+        if (any_l) {
+            [[dont_unroll]] for (uint s = 0u; s < p.split_k; ++s) {
+                const uint sl = (base_slot + s) * 33u;
+                const vec2 ml = split_v4[sl + 32u].xy;
+                if (ml.y > 0.0f) {
+                    const float sc = exp(ml.x - g_m);
+                    g_l    += ml.y * sc;
+                    g_acc0 += split_v4[sl + dv0] * sc;
+                    g_acc1 += split_v4[sl + dv1] * sc;
+                }
+            }
+        }
+        const float inv_l = (g_l > 0.0f) ? (1.0f / g_l) : 0.0f;
+        const uint  db_v4 = (p.d_off_f32 + gtok * p.nbd2_f32 + qh * p.nbd1_f32) >> 2u;
+        store_vec4_out(db_v4, dv0, dv1, g_acc0 * inv_l, g_acc1 * inv_l);
+        return;
+    }
+
+    // -------------------------------------------------------------------------
+    // mode 0: Bc=16 Tiled 4-Wave64 (16 GQA heads x 2..5 tokens) Single-Scan Split-K ({split_k, 2, n_ttiles})
+    // -------------------------------------------------------------------------
+    const uint split_idx = gl_WorkGroupID.x;
+    const uint kv_head   = gl_WorkGroupID.y;
+    const uint tok_base  = gl_WorkGroupID.z * 5u;
+    if (split_idx >= p.split_k || kv_head >= 2u || tok_base >= p.n_tok) {
+        return;
+    }
+    const uint tile_toks = min(5u, p.n_tok - tok_base);
+    const uint qh        = kv_head * 16u + g16;
+
+    vec4  q_lo0[3];
+    vec4  q_lo1[3];
+    vec4  acc0[5];
+    vec4  acc1[5];
+    float m_max[5];
+    float l_sum[5];
+    [[unroll]] for (uint t = 0u; t < 5u; ++t) {
+        acc0[t]  = vec4(0.0f);
+        acc1[t]  = vec4(0.0f);
+        m_max[t] = -1.0e30f;
+        l_sum[t] = 0.0f;
+        vec4 qv0 = vec4(0.0f);
+        vec4 qv1 = vec4(0.0f);
+        if (t < tile_toks) {
+            const uint qb_v4 = (p.q_off_f32 + (tok_base + t) * p.nbq1_f32 + qh * p.nbq2_f32) >> 2u;
+            qv0 = data_q4[qb_v4 + dv0] * p.scale;
+            qv1 = data_q4[qb_v4 + dv1] * p.scale;
+        }
+        if (t < 3u) {
+            q_lo0[t] = qv0;
+            q_lo1[t] = qv1;
+        } else {
+            sh_q_hi[g16][t - 3u][l16]       = pack_q_hi(qv0);
+            sh_q_hi[g16][t - 3u][16u + l16] = pack_q_hi(qv1);
+        }
+    }
+    barrier();
+
+    const uint start_kv = split_idx * p.split_kv;
+    const uint end_kv   = (split_idx + 1u == p.split_k) ? p.kv_len : min(p.kv_len, start_kv + p.split_kv);
+    const uint q16_base = in4 << 1u;
+
+    for (uint pos0 = start_kv; pos0 < end_kv; pos0 += 16u) {
+        // 1. Coalesced 16-wide F16 mask read (1 single 32-byte burst per token row)
+        if (g16 < tile_toks) {
+            const uint kv_pos = pos0 + l16;
+            sh_mask[g16][l16] = (kv_pos < end_kv)
+                ? float(data_m[p.m_off_f16 + (tok_base + g16) * p.nbm1_f16 + kv_pos])
+                : -1.0e34f;
+        }
+        barrier();
+
+        if (wid == 0u) {
+            bool col_ok = false;
+            if (sub == 0u && pos0 + l16 < end_kv) {
+                [[dont_unroll]] for (uint t = 0u; t < tile_toks; ++t) {
+                    if (sh_mask[t][l16] > -1.0e30f) {
+                        col_ok = true;
+                    }
+                }
+            }
+            const uint bits = uint(subgroupBallot(col_ok).x) & 0xFFFFu;
+            if (lane == 0u) {
+                sh_valid_bits = bits;
+            }
+        }
+        barrier();
+
+        const uint valid_bits = sh_valid_bits;
+        if (valid_bits == 0u) {
+            continue;
+        }
+
+        // 2. All 16 sub-waves (256 threads) load & dequantize 16 K[128] vectors in parallel
+        if (((valid_bits >> g16) & 1u) != 0u) {
+            const uint  kv_pos = pos0 + g16;
+            const uint  k_blk  = p.k_off_blk + kv_pos * p.nbk1_blk + kv_head * p.nbk2_blk + ib;
+            const float dk     = float(k_q8[k_blk].d);
+            const uint  kw0    = uint(k_q8[k_blk].qs[q16_base + 0u]) | (uint(k_q8[k_blk].qs[q16_base + 1u]) << 16u);
+            const uint  kw1    = uint(k_q8[k_blk].qs[8u + q16_base + 0u]) | (uint(k_q8[k_blk].qs[8u + q16_base + 1u]) << 16u);
+            sh_kv[g16][l16]       = vec4(unpack8(int(kw0))) * dk;
+            sh_kv[g16][16u + l16] = vec4(unpack8(int(kw1))) * dk;
+        }
+        barrier();
+
+        // 3. Score 16 keys (lane l16 holds score for key s = l16 -> 0 B score LDS) + 16-lane parallel block softmax (100% unrolled, 0 spill!)
+        float my_sc[5];
+        [[unroll]] for (uint t = 0u; t < 5u; ++t) {
+            my_sc[t] = -1.0e34f;
+        }
+        uint vm = valid_bits;
+        while (vm != 0u) {
+            const uint s = uint(findLSB(vm));
+            vm &= (vm - 1u);
+            const vec4 kp0 = sh_kv[s][l16];
+            const vec4 kp1 = sh_kv[s][16u + l16];
+            [[unroll]] for (uint t = 0u; t < 3u; ++t) {
+                if (t < tile_toks && sh_mask[t][s] > -1.0e30f) {
+                    const float dp = reduce16_sum(dot(q_lo0[t], kp0) + dot(q_lo1[t], kp1));
+                    if (l16 == s) my_sc[t] = dp + sh_mask[t][s];
+                }
+            }
+            [[unroll]] for (uint t = 3u; t < 5u; ++t) {
+                if (t < tile_toks && sh_mask[t][s] > -1.0e30f) {
+                    const vec4 qp0 = unpack_q_hi(sh_q_hi[g16][t - 3u][l16]);
+                    const vec4 qp1 = unpack_q_hi(sh_q_hi[g16][t - 3u][16u + l16]);
+                    const float dp = reduce16_sum(dot(qp0, kp0) + dot(qp1, kp1));
+                    if (l16 == s) my_sc[t] = dp + sh_mask[t][s];
+                }
+            }
+        }
+
+        float my_beta[5];
+        [[unroll]] for (uint t = 0u; t < 5u; ++t) {
+            my_beta[t] = 0.0f;
+            if (t < tile_toks) {
+                const float bmax  = reduce16_max(my_sc[t]);
+                const bool  has_v = (bmax > -1.0e30f);
+                const float m_new = has_v ? max(m_max[t], bmax) : m_max[t];
+                const float alpha = has_v ? exp(m_max[t] - m_new) : 1.0f;
+                acc0[t]  *= alpha;
+                acc1[t]  *= alpha;
+                l_sum[t] *= alpha;
+                m_max[t]  = m_new;
+                const float b = (my_sc[t] > -1.0e30f) ? exp(my_sc[t] - m_new) : 0.0f;
+                my_beta[t] = b;
+                l_sum[t]  += reduce16_sum(b);
+            }
+        }
+        barrier();
+
+        // 4. All 16 sub-waves (256 threads) load & dequantize 16 V[128] Q4_0 vectors in parallel into reused sh_kv
+        if (((valid_bits >> g16) & 1u) != 0u) {
+            const uint  kv_pos = pos0 + g16;
+            const uint  v_blk  = p.v_off_blk + kv_pos * p.nbv1_blk + kv_head * p.nbv2_blk + ib;
+            const float dv     = float(v_q4[v_blk].d);
+            const uint  vw     = uint(v_q4[v_blk].qs[q16_base + 0u]) | (uint(v_q4[v_blk].qs[q16_base + 1u]) << 16u);
+            sh_kv[g16][l16]       = (vec4(unpack8(vw & 0x0F0F0F0Fu)) - vec4(8.0f)) * dv;
+            sh_kv[g16][16u + l16] = (vec4(unpack8((vw >> 4u) & 0x0F0F0F0Fu)) - vec4(8.0f)) * dv;
+        }
+        barrier();
+
+        uint vm2 = valid_bits;
+        while (vm2 != 0u) {
+            const uint s = uint(findLSB(vm2));
+            vm2 &= (vm2 - 1u);
+            const vec4 vp0 = sh_kv[s][l16];
+            const vec4 vp1 = sh_kv[s][16u + l16];
+            const uint src_lane = sub_base | s;
+            [[unroll]] for (uint t = 0u; t < 5u; ++t) {
+                if (t < tile_toks) {
+                    const float beta = subgroupShuffle(my_beta[t], src_lane);
+                    acc0[t] = fma(vp0, vec4(beta), acc0[t]);
+                    acc1[t] = fma(vp1, vec4(beta), acc1[t]);
+                }
+            }
+        }
+        barrier();
+    }
+
+    [[unroll]] for (uint t = 0u; t < 5u; ++t) {
+        if (t < tile_toks) {
+            const uint gtok = tok_base + t;
+            if (p.split_k <= 1u) {
+                const float inv_l = (l_sum[t] > 0.0f) ? (1.0f / l_sum[t]) : 0.0f;
+                const uint  db_v4 = (p.d_off_f32 + gtok * p.nbd2_f32 + qh * p.nbd1_f32) >> 2u;
+                store_vec4_out(db_v4, dv0, dv1, acc0[t] * inv_l, acc1[t] * inv_l);
+            } else {
+                const uint sl = ((gtok * 32u + qh) * p.split_k + split_idx) * 33u;
+                split_v4[sl + dv0] = acc0[t];
+                split_v4[sl + dv1] = acc1[t];
+                if (l16 == 0u) split_v4[sl + 32u] = vec4(m_max[t], l_sum[t], 0.0f, 0.0f);
+            }
+        }
+    }
+}

@@ -2411,7 +2411,17 @@ def build_ps5_gdn_fused_spv_header(
             fused_kernels.extend([
                 ("qwen_ps5_glim_dflash2_lmh_sl_iq3_xxs_spv", "ps5_glim_dflash2_lmh_sl.comp", [vk_inc, app_inc_flag, "-DDATA_A_IQ3_XXS=1"]),
                 ("qwen_ps5_glim_dflash2_lmh_sl_iq4_xs_spv",  "ps5_glim_dflash2_lmh_sl.comp", [vk_inc, app_inc_flag, "-DDATA_A_IQ4_XS=1"]),
+                ("qwen_ps5_glim_lmh_top2_iq3_xxs_c1_spv",    "ps5_glim_mmv.comp", [vk_inc, app_inc_flag, "-DDATA_A_IQ3_XXS=1", "-DFUSED_LMH_TOP2=1", "-DMAX_COLS=1"]),
+                ("qwen_ps5_glim_lmh_top2_iq3_xxs_c2_spv",    "ps5_glim_mmv.comp", [vk_inc, app_inc_flag, "-DDATA_A_IQ3_XXS=1", "-DFUSED_LMH_TOP2=1", "-DMAX_COLS=2"]),
+                ("qwen_ps5_glim_lmh_top2_iq3_xxs_c3_spv",    "ps5_glim_mmv.comp", [vk_inc, app_inc_flag, "-DDATA_A_IQ3_XXS=1", "-DFUSED_LMH_TOP2=1", "-DMAX_COLS=3"]),
+                ("qwen_ps5_glim_lmh_top2_iq3_xxs_c4_spv",    "ps5_glim_mmv.comp", [vk_inc, app_inc_flag, "-DDATA_A_IQ3_XXS=1", "-DFUSED_LMH_TOP2=1", "-DMAX_COLS=4"]),
+                ("qwen_ps5_glim_lmh_top2_iq3_xxs_c5_spv",    "ps5_glim_mmv.comp", [vk_inc, app_inc_flag, "-DDATA_A_IQ3_XXS=1", "-DFUSED_LMH_TOP2=1", "-DMAX_COLS=5"]),
+                ("qwen_ps5_glim_lmh_top2_iq3_xxs_c8_spv",    "ps5_glim_mmv.comp", [vk_inc, app_inc_flag, "-DDATA_A_IQ3_XXS=1", "-DFUSED_LMH_TOP2=1", "-DMAX_COLS=8"]),
             ])
+        if (app_inc / "ps5_glim_gqa16_fa.comp").is_file():
+            fused_kernels.append(
+                ("qwen_ps5_glim_gqa16_fa_spv", "ps5_glim_gqa16_fa.comp", [vk_inc, app_inc_flag])
+            )
     lines = ["#pragma once", "#include <cstddef>", "#include <cstdint>", ""]
     for sym, fname, extra_args in fused_kernels:
         src_path = app_inc / fname

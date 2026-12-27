@@ -11,6 +11,9 @@
 #extension GL_KHR_shader_subgroup_basic : require
 #extension GL_KHR_shader_subgroup_arithmetic : require
 #if defined(MAX_COLS) && (MAX_COLS >= 8)
+#define GLIM_SPLIT_GU 1
+#endif
+#if defined(MAX_COLS) && (MAX_COLS >= 8)
 #extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
 #define GLIM_PK_FP16 1
 #define N_CP ((MAX_COLS + 1) / 2)
@@ -53,7 +56,7 @@ layout(binding = 0) readonly  buffer XBuf4   { vec4  data_b_v4[]; };
 layout(binding = 1) readonly  buffer GateBuf { uint  gate_u32[];  };
 layout(binding = 2) readonly  buffer UpBuf   { uint  up_u32[];    };
 layout(binding = 3) writeonly buffer DstBuf  { float data_d[];    };
-#if MAX_COLS >= 8
+#if defined(GLIM_SPLIT_GU)
 shared float fgu_up_lds[8 * MAX_COLS];
 #endif
 #if !defined(GLIM_IQ4_XS)
@@ -104,9 +107,10 @@ void main() {
 
     const uint lane       = gl_SubgroupInvocationID;
     const uint wave_id    = gl_SubgroupID;
-#if MAX_COLS == 4
+#if defined(GLIM_SPLIT_GU)
     uint row_wg   = gl_WorkGroupID.x;
     uint col_base = 0u;
+#if MAX_COLS == 4
     if (p.n_cols > 4u) {
         if (p.n_cols <= 8u) {
             col_base = (row_wg & 1u) << 2u;
@@ -117,23 +121,32 @@ void main() {
             row_wg /= ncb;
         }
     }
-    const uint row4_group = row_wg * 4u + wave_id;
-    const uint first_row  = row4_group * 4u;
-    if (first_row >= p.nrows || col_base >= p.n_cols) {
-        return;
-    }
-#elif MAX_COLS >= 8
+#endif
     const uint is_up      = wave_id >> 1u;
     const uint half_grp   = wave_id & 1u;
-    const uint row4_group = gl_WorkGroupID.x * 2u + half_grp;
+    const uint row4_group = row_wg * 2u + half_grp;
     const uint first_row  = row4_group * 4u;
-    if (gl_WorkGroupID.x * 8u >= p.nrows) {
+    if (row_wg * 8u >= p.nrows || col_base >= p.n_cols) {
         return;
     }
 #else
-    const uint row4_group = gl_WorkGroupID.x * 4u + wave_id;
+    uint row_wg   = gl_WorkGroupID.x;
+    uint col_base = 0u;
+#if MAX_COLS == 4
+    if (p.n_cols > 4u) {
+        if (p.n_cols <= 8u) {
+            col_base = (row_wg & 1u) << 2u;
+            row_wg >>= 1u;
+        } else {
+            const uint ncb = (p.n_cols + 3u) >> 2u;
+            col_base = (row_wg % ncb) << 2u;
+            row_wg /= ncb;
+        }
+    }
+#endif
+    const uint row4_group = row_wg * 4u + wave_id;
     const uint first_row  = row4_group * 4u;
-    if (first_row >= p.nrows) {
+    if (first_row >= p.nrows || col_base >= p.n_cols) {
         return;
     }
 #endif
@@ -161,20 +174,12 @@ void main() {
         gate_acc[r] = 0.0f;
         up_acc[r]   = 0.0f;
     }
-#elif MAX_COLS == 4
-    vec4 gate_acc[4];
-    vec4 up_acc[4];
-    [[unroll]] for (uint c = 0u; c < 4u; ++c) {
-        gate_acc[c] = vec4(0.0f);
-        up_acc[c]   = vec4(0.0f);
-    }
-    const uint active_cols = min(p.n_cols - col_base, 4u);
-#elif MAX_COLS >= 8
+#elif defined(GLIM_SPLIT_GU)
     vec4 acc[MAX_COLS];
     [[unroll]] for (uint c = 0u; c < uint(MAX_COLS); ++c) {
         acc[c] = vec4(0.0f);
     }
-    const uint active_cols = min(p.n_cols, uint(MAX_COLS));
+    const uint active_cols = min(p.n_cols - col_base, uint(MAX_COLS));
 #else
     vec4 gate_acc[MAX_COLS];
     vec4 up_acc[MAX_COLS];
@@ -185,7 +190,7 @@ void main() {
     const uint active_cols = min(p.n_cols, uint(MAX_COLS));
 #endif
 
-#if MAX_COLS >= 8
+#if defined(GLIM_SPLIT_GU)
     if (first_row < p.nrows) {
         for (uint p_idx = 0u; p_idx < n_pairs; ++p_idx) {
             float db_arr[4];
@@ -271,6 +276,7 @@ void main() {
             const uint b_v4_idx = (p_idx << 7u) + (ix2 << 6u) + (itid32 << 1u);
             const uint b1_off   = 1u;
 #endif
+#if defined(GLIM_PK_FP16)
             f16vec2 hb_lo[N_CP][4];
             f16vec2 hb_hi[N_CP][4];
             float   inv_cp[N_CP];
@@ -280,12 +286,12 @@ void main() {
                 vec4 b0_0 = vec4(0.0f), b4_0 = vec4(0.0f);
                 vec4 b0_1 = vec4(0.0f), b4_1 = vec4(0.0f);
                 if (c0 < active_cols) {
-                    const uint base0 = p.x_v4_off + c0 * p.x_v4_stride + b_v4_idx;
+                    const uint base0 = p.x_v4_off + (col_base + c0) * p.x_v4_stride + b_v4_idx;
                     b0_0 = data_b_v4[base0];
                     b4_0 = data_b_v4[base0 + b1_off];
                 }
                 if (c1 < active_cols) {
-                    const uint base1 = p.x_v4_off + c1 * p.x_v4_stride + b_v4_idx;
+                    const uint base1 = p.x_v4_off + (col_base + c1) * p.x_v4_stride + b_v4_idx;
                     b0_1 = data_b_v4[base1];
                     b4_1 = data_b_v4[base1 + b1_off];
                 }
@@ -337,6 +343,37 @@ void main() {
                     }
                 }
             }
+#else
+            vec4 b0[MAX_COLS];
+            vec4 b4[MAX_COLS];
+            [[unroll]] for (uint c = 0u; c < uint(MAX_COLS); ++c) {
+                const uint c_eff = col_base + min(c, active_cols - 1u);
+                const uint base  = p.x_v4_off + c_eff * p.x_v4_stride + b_v4_idx;
+                b0[c] = data_b_v4[base];
+                b4[c] = data_b_v4[base + b1_off];
+            }
+            [[unroll]] for (uint r = 0u; r < 4u; ++r) {
+                vec4 w0, w1;
+#if defined(GLIM_IQ2_XS)
+                const uint sg = qs_arr[r] >> 9u;
+                apply_sign8(ps5_iq2_grid[qs_arr[r] & 511u], sg, bitCount(sg) & 1u, w0, w1);
+#elif defined(GLIM_IQ2_S)
+                const uint sg = qs_arr[r] >> 16u;
+                apply_sign8(ps5_iq2_grid[qs_arr[r] & 1023u], sg, sg & 128u, w0, w1);
+#elif defined(GLIM_IQ4_XS)
+                const uint w = qs_arr[r];
+                const u8vec4 q0 = unpack8(w & 0x0F0F0F0Fu);
+                const u8vec4 q1 = unpack8((w >> 4u) & 0x0F0F0F0Fu);
+                w0 = vec4(iq4nl_val(uint(q0.x)), iq4nl_val(uint(q0.y)), iq4nl_val(uint(q0.z)), iq4nl_val(uint(q0.w)));
+                w1 = vec4(iq4nl_val(uint(q1.x)), iq4nl_val(uint(q1.y)), iq4nl_val(uint(q1.z)), iq4nl_val(uint(q1.w)));
+#endif
+                w0 *= db_arr[r];
+                w1 *= db_arr[r];
+                [[unroll]] for (uint c = 0u; c < uint(MAX_COLS); ++c) {
+                    acc[c][r] += dot(b0[c], w0) + dot(b4[c], w1);
+                }
+            }
+#endif
         }
     }
     if (is_up != 0u && first_row < p.nrows) {
@@ -359,7 +396,7 @@ void main() {
                     const float gs = subgroupAdd(acc[c][r]);
                     if (lane == 0u) {
                         const float us = fgu_up_lds[(half_grp * 4u + r) * uint(MAX_COLS) + c];
-                        data_d[p.d_off + c * p.d_stride + first_row + r] = (gs / (1.0f + exp(-gs))) * us;
+                        data_d[p.d_off + (col_base + c) * p.d_stride + first_row + r] = (gs / (1.0f + exp(-gs))) * us;
                     }
                 }
             }

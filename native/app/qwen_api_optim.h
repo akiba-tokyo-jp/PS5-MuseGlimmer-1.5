@@ -6087,7 +6087,7 @@ struct PrefixCacheHelper {
                                             static_cast<std::int32_t>(pending_tok),
                                             la_t18,
                                             nullptr,
-                                            /*max_wait_us=*/0u)) {
+                                            /*max_wait_us=*/(df_cooldown == 0u) ? 1500u : 0u)) {
                                         const std::uint32_t cand_na =
                                             (la_t18[0] > 0) ? static_cast<std::uint32_t>(la_t18[0]) : 0u;
                                         // Preempt local DFlash-2 whenever secondary lookahead drafted >=2 tokens, OR drafted 1 high-confidence
@@ -6141,6 +6141,13 @@ struct PrefixCacheHelper {
                             if (df_cooldown > 0u) {
                                 --df_cooldown;
                             } else {
+#if QWEN_HAS_GLIMMER15_DUAL_PIPELINE
+                                if (use_la_df5 && lookahead_client) {
+                                    // Local 15 ms DFlash-2 is about to run: wake background worker now so secondary Q8_0 tap
+                                    // injection finishes completely overlapped behind the primary console's local DFlash-2 pass!
+                                    lookahead_client->flush_pending_commit5_async();
+                                }
+#endif
                                 if (qwen_api_opt::deferred_local_df2_taps().count > 0u) {
 #if QWEN_HAS_GLIMMER15_DUAL_PIPELINE
                                     if (pend_gpu_taps && pend_gpu_n > 0u && pend_host5_in_stg5 &&
@@ -6292,6 +6299,9 @@ struct PrefixCacheHelper {
                             la_first_kick = false;
                             la_stg_n = 0u;
                         } else {
+                            if (use_la_df5 && lookahead_client) {
+                                lookahead_client->flush_pending_commit5_async();
+                            }
                             la_stg_n = 0u;
                         }
 #endif
@@ -6563,6 +6573,36 @@ struct PrefixCacheHelper {
                             }
                         }
 
+                        // Plan E: Immediately read Direct-Tap 5-layer hidden states BEFORE 52-layer Unified-KV seq_rm / seq_cp
+                        // so background Q8_0 tap compression + secondary GPU inject_kv run concurrently with primary KV cleanup.
+                        bool early_deferred_for_la5 = false;
+#if QWEN_HAS_GLIMMER15_DUAL_PIPELINE
+                        if (want_df_now && n_committed_kv > 0u && use_la_df5 &&
+                            step_base_pos + static_cast<llama_pos>(n_committed_kv) < 131072 &&
+                            !done_loop && !abort_spec_batch && n_committed_kv <= 16u &&
+                            la_stg5_taps.size() >= std::size_t(n_committed_kv) * 33280ull &&
+                            qwen_glim_dflash2_read_committed_taps5_f32(
+                                committed_cols,
+                                n_committed_kv,
+                                la_stg5_taps.data())) {
+                            pend_gpu_taps      = true;
+                            pend_gpu_pos_base  = static_cast<std::int32_t>(step_base_pos);
+                            pend_gpu_n         = n_committed_kv;
+                            pend_host5_in_stg5 = true;
+                            for (std::uint32_t i = 0u; i < n_committed_kv; ++i) {
+                                pend_gpu_cols[i] = committed_cols[i];
+                            }
+                            la_prev_path = win_path;
+                            la_prev_acc  = n_acc;
+                            lookahead_client->enqueue_commit_inject5(
+                                static_cast<std::int32_t>(step_base_pos),
+                                n_committed_kv,
+                                la_stg5_taps.data(),
+                                /*notify_now=*/true);
+                            early_deferred_for_la5 = true;
+                        }
+#endif
+
                         // Commit exact winning KV cells into seq 0 and clean up seq 1 / seq 2
                         if (win_path == 0u) {
                             if (n_committed_kv < 1u + m_a) {
@@ -6596,30 +6636,7 @@ struct PrefixCacheHelper {
                         engine.position_ = cur_pos;
 
                         if (want_df_now && n_committed_kv > 0u) {
-                            bool deferred_for_la5 = false;
-#if QWEN_HAS_GLIMMER15_DUAL_PIPELINE
-                            if (use_la_df5 && !done_loop && !abort_spec_batch && n_committed_kv <= 16u &&
-                                la_stg5_taps.size() >= std::size_t(n_committed_kv) * 33280ull &&
-                                qwen_glim_dflash2_read_committed_taps5_f32(
-                                    committed_cols,
-                                    n_committed_kv,
-                                    la_stg5_taps.data())) {
-                                pend_gpu_taps      = true;
-                                pend_gpu_pos_base  = static_cast<std::int32_t>(step_base_pos);
-                                pend_gpu_n         = n_committed_kv;
-                                pend_host5_in_stg5 = true;
-                                for (std::uint32_t i = 0u; i < n_committed_kv; ++i) {
-                                    pend_gpu_cols[i] = committed_cols[i];
-                                }
-                                la_prev_path = win_path;
-                                la_prev_acc  = n_acc;
-                                lookahead_client->enqueue_commit_inject5(
-                                    static_cast<std::int32_t>(step_base_pos),
-                                    n_committed_kv,
-                                    la_stg5_taps.data());
-                                deferred_for_la5 = true;
-                            }
-#endif
+                            const bool deferred_for_la5 = early_deferred_for_la5;
                             if (!deferred_for_la5) {
                                 qwen_api_opt::deferred_local_df2_taps().flush();
                                 if (qwen_glim_dflash2_inject_kv_cols) {
@@ -6693,6 +6710,11 @@ struct PrefixCacheHelper {
                         if (done_loop) break;
                         pending_tok = next_pending;
                     }
+#if QWEN_HAS_GLIMMER15_DUAL_PIPELINE
+                    if (use_la_df5 && lookahead_client) {
+                        lookahead_client->flush_pending_commit5_async();
+                    }
+#endif
                     engine.pending_ = LLAMA_TOKEN_NULL;
                     return true;
                 }

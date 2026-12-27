@@ -6,7 +6,6 @@
 //   mode 3 (QKNORM_NEOX_ROPE_KV) : {n_wgs, n_cols, 1}   - 4-head/WG 128-dim RMSNorm + NEOX rotate_half RoPE (theta=500000) + optional SWA-2560 KV ring write
 //   mode 4 (TOP16_STAGE1)        : {64, n_cols, 1}      - Stage-1 256-thread WG Top-16 over [202048] raw logits -> 64*16 (val,id) pairs/col
 //   mode 5 (TOP16_STAGE2)        : {1, n_cols, 1}       - Stage-2 256-thread WG exact global Top-16 reduction over 1024 Stage-1 pairs/col
-//   mode 6 (SWIGLU_19968)        : {78, n_cols, 1}      - Elementwise SwiGLU(gate[19968, B], up[19968, B]) -> dst[19968, B]
 #version 450
 
 #extension GL_EXT_control_flow_attributes : enable
@@ -28,8 +27,10 @@ layout(push_constant) uniform Parameters {
     int  pos_base;
 } p;
 
-layout(binding = 0) readonly buffer Src0Buf { float b0[];    };
-layout(binding = 1) readonly buffer WBufU32 { uint  w_u32[]; };
+layout(binding = 0) readonly buffer Src0Buf  { float b0[];    };
+layout(binding = 0) readonly buffer Src0Buf4 { vec4  b0_v4[]; };
+layout(binding = 1) readonly buffer WBufU32  { uint  w_u32[]; };
+layout(binding = 1) readonly buffer WBufU64  { uvec2 w_u64[]; };
 layout(binding = 2) readonly buffer Src2Buf { float b2[];    };
 layout(binding = 3)          buffer DstBuf  { uint  d_u32[]; };
 
@@ -62,7 +63,7 @@ void reduce256_argmax(const float my_val, const uint my_id, out float out_val, o
 
     float b_val = s_f32[0];
     uint  b_id  = s_u32[0];
-    [[unroll]] for (uint w = 1u; w < 4u; ++w) {
+    [[dont_unroll]] for (uint w = 1u; w < 4u; ++w) {
         const float v = s_f32[w];
         const uint  i = s_u32[w];
         if (v > b_val || (v == b_val && i < b_id)) {
@@ -109,7 +110,7 @@ void main() {
         }
         const float sc = inversesqrt(reduce256_sum(sq) * (1.0f / 6656.0f) + 1.0e-5f);
         [[dont_unroll]] for (uint j = 0u; j < 26u; ++j) {
-            const uint k = tid + (j << 8u);
+            const uint  k = tid + (j << 8u);
             const float u = save_u ? uintBitsToFloat(d_u32[d1_base + k]) : (add_res ? (b0[s0_base + k] + b2[s2_base + k]) : b0[s0_base + k]);
             const float w = uintBitsToFloat(w_u32[p.w0_u32_off + k]);
             d_u32[d0_base + k] = floatBitsToUint((u * sc) * w);
@@ -118,50 +119,53 @@ void main() {
     }
 
     // -------------------------------------------------------------------------
-    // mode 1: Coalesced FP16x2 MatMul [6656 -> nrows] ({(nrows+3)/4, (n_cols+3)/4, 1})
-    //   4 rows x 4 cols per WG in a single vec4 acc (64-bit dwordx2 weight loads, ZERO dynamic array indexing!)
+    // mode 1: Coalesced 64-bit FP16x4 + 128-bit vec4 MatMul [6656 -> nrows] ({(nrows+3)/4, (n_cols+5)/6, 1})
+    //   4 rows x 6 cols per WG in 26 wide VMEM iterations (3.7x fewer VMEM ops & single-pass weight read for B=5/6!)
     // -------------------------------------------------------------------------
     if (p.mode == 1u) {
         const uint row  = gl_WorkGroupID.x * 4u + wid;
-        const uint col0 = gl_WorkGroupID.y * 4u;
+        const uint col0 = gl_WorkGroupID.y * 6u;
         if (row >= p.nrows || col0 >= p.n_cols) return;
-        const uint c0 = col0;
-        const uint c1 = min(col0 + 1u, p.n_cols - 1u);
-        const uint c2 = min(col0 + 2u, p.n_cols - 1u);
-        const uint c3 = min(col0 + 3u, p.n_cols - 1u);
+        const uint rem = p.n_cols - col0;
+        const uint c0  = col0;
+        const uint c1  = col0 + min(1u, rem - 1u);
+        const uint c2  = col0 + min(2u, rem - 1u);
+        const uint c3  = col0 + min(3u, rem - 1u);
+        const uint c4  = col0 + min(4u, rem - 1u);
+        const uint c5  = col0 + min(5u, rem - 1u);
+        const bool has_hi = (rem > 4u);
 
-        vec4 acc = vec4(0.0f);
-        const uint w_row_base = p.w0_u32_off + row * 3328u;
+        vec4 acc    = vec4(0.0f);
+        vec2 acc_hi = vec2(0.0f);
+        const uint w_u64_base = (p.w0_u32_off >> 1u) + row * 1664u;
+        const uint x4_c0 = (p.src0_off >> 2u) + c0 * 1664u;
+        const uint x4_c1 = (p.src0_off >> 2u) + c1 * 1664u;
+        const uint x4_c2 = (p.src0_off >> 2u) + c2 * 1664u;
+        const uint x4_c3 = (p.src0_off >> 2u) + c3 * 1664u;
+        const uint x4_c4 = (p.src0_off >> 2u) + c4 * 1664u;
+        const uint x4_c5 = (p.src0_off >> 2u) + c5 * 1664u;
         [[dont_unroll]] for (uint m = 0u; m < 26u; ++m) {
-            const uint u_idx = (m << 7u) + (lane << 1u);
-            const vec2 wv0   = unpackHalf2x16(w_u32[w_row_base + u_idx]);
-            const vec2 wv1   = unpackHalf2x16(w_u32[w_row_base + u_idx + 1u]);
-            const uint x_idx = u_idx << 1u;
-            const vec4 x0 = vec4(b0[p.src0_off + c0 * 6656u + x_idx],
-                                 b0[p.src0_off + c1 * 6656u + x_idx],
-                                 b0[p.src0_off + c2 * 6656u + x_idx],
-                                 b0[p.src0_off + c3 * 6656u + x_idx]);
-            const vec4 x1 = vec4(b0[p.src0_off + c0 * 6656u + x_idx + 1u],
-                                 b0[p.src0_off + c1 * 6656u + x_idx + 1u],
-                                 b0[p.src0_off + c2 * 6656u + x_idx + 1u],
-                                 b0[p.src0_off + c3 * 6656u + x_idx + 1u]);
-            const vec4 x2 = vec4(b0[p.src0_off + c0 * 6656u + x_idx + 2u],
-                                 b0[p.src0_off + c1 * 6656u + x_idx + 2u],
-                                 b0[p.src0_off + c2 * 6656u + x_idx + 2u],
-                                 b0[p.src0_off + c3 * 6656u + x_idx + 2u]);
-            const vec4 x3 = vec4(b0[p.src0_off + c0 * 6656u + x_idx + 3u],
-                                 b0[p.src0_off + c1 * 6656u + x_idx + 3u],
-                                 b0[p.src0_off + c2 * 6656u + x_idx + 3u],
-                                 b0[p.src0_off + c3 * 6656u + x_idx + 3u]);
-            acc = fma(vec4(wv0.x), x0, fma(vec4(wv0.y), x1, acc));
-            acc = fma(vec4(wv1.x), x2, fma(vec4(wv1.y), x3, acc));
+            const uint  idx = (m << 6u) + lane;
+            const uvec2 w2  = w_u64[w_u64_base + idx];
+            const vec4  wv  = vec4(unpackHalf2x16(w2.x), unpackHalf2x16(w2.y));
+            acc.x += dot(wv, b0_v4[x4_c0 + idx]);
+            acc.y += dot(wv, b0_v4[x4_c1 + idx]);
+            acc.z += dot(wv, b0_v4[x4_c2 + idx]);
+            acc.w += dot(wv, b0_v4[x4_c3 + idx]);
+            if (has_hi) {
+                acc_hi.x += dot(wv, b0_v4[x4_c4 + idx]);
+                acc_hi.y += dot(wv, b0_v4[x4_c5 + idx]);
+            }
         }
         const vec4 sum4 = subgroupAdd(acc);
+        const vec2 sum2 = has_hi ? subgroupAdd(acc_hi) : vec2(0.0f);
         if (lane == 0u) {
             d_u32[p.dst0_off + col0 * p.nrows + row] = floatBitsToUint(sum4.x);
-            if (col0 + 1u < p.n_cols) d_u32[p.dst0_off + (col0 + 1u) * p.nrows + row] = floatBitsToUint(sum4.y);
-            if (col0 + 2u < p.n_cols) d_u32[p.dst0_off + (col0 + 2u) * p.nrows + row] = floatBitsToUint(sum4.z);
-            if (col0 + 3u < p.n_cols) d_u32[p.dst0_off + (col0 + 3u) * p.nrows + row] = floatBitsToUint(sum4.w);
+            if (rem > 1u) d_u32[p.dst0_off + (col0 + 1u) * p.nrows + row] = floatBitsToUint(sum4.y);
+            if (rem > 2u) d_u32[p.dst0_off + (col0 + 2u) * p.nrows + row] = floatBitsToUint(sum4.z);
+            if (rem > 3u) d_u32[p.dst0_off + (col0 + 3u) * p.nrows + row] = floatBitsToUint(sum4.w);
+            if (rem > 4u) d_u32[p.dst0_off + (col0 + 4u) * p.nrows + row] = floatBitsToUint(sum2.x);
+            if (rem > 5u) d_u32[p.dst0_off + (col0 + 5u) * p.nrows + row] = floatBitsToUint(sum2.y);
         }
         return;
     }
@@ -207,7 +211,8 @@ void main() {
         const uint head_idx = gl_WorkGroupID.x * 4u + wid;
         const uint col      = gl_WorkGroupID.y;
         if (col >= p.n_cols) return;
-        const bool is_inject = ((p.flags & 1u) != 0u);
+        const bool is_inject   = ((p.flags & 1u) != 0u);
+        const bool strided_qkv = ((p.flags & 2u) != 0u);
         if (is_inject) {
             if (head_idx >= 8u) return;
         } else {
@@ -217,20 +222,26 @@ void main() {
         float x0, x1;
         uint  wn_off;
         if (is_inject) {
-            const uint kb = p.src0_off + (col * 8u + head_idx) * 128u;
+            const uint kb = strided_qkv
+                ? (p.src0_off + col * 2048u + head_idx * 128u)
+                : (p.src0_off + (col * 8u + head_idx) * 128u);
             x0 = b0[kb + lane];
             x1 = b0[kb + 64u + lane];
             wn_off = p.w0_u32_off;
         } else if (head_idx < 32u) {
-            const uint qb = p.src0_off + (col * 32u + head_idx) * 128u;
+            const uint qb = strided_qkv
+                ? (p.src0_off + col * 6144u + head_idx * 128u)
+                : (p.src0_off + (col * 32u + head_idx) * 128u);
             x0 = b0[qb + lane];
             x1 = b0[qb + 64u + lane];
             wn_off = p.w0_u32_off;
         } else {
             const uint kh = head_idx - 32u;
-            const uint kb = p.src2_off + (col * 8u + kh) * 128u;
-            x0 = b2[kb + lane];
-            x1 = b2[kb + 64u + lane];
+            const uint kb = strided_qkv
+                ? (p.src0_off + col * 6144u + head_idx * 128u)
+                : (p.src2_off + (col * 8u + kh) * 128u);
+            x0 = strided_qkv ? b0[kb + lane]       : b2[kb + lane];
+            x1 = strided_qkv ? b0[kb + 64u + lane] : b2[kb + 64u + lane];
             wn_off = p.nrows; // second weight offset for k_norm
         }
 
@@ -251,8 +262,12 @@ void main() {
             const uint req_tag   = (p.flags >> 8u) << 20u;
             const uint slot      = uint(pos) % 2560u;
             const uint kv_idx    = ((layer_idx * 2560u + slot) * 8u + head_idx) * 64u + lane;
-            const uint vb        = p.src2_off + (col * 8u + head_idx) * 128u;
-            const vec2 v_pair    = vec2(b2[vb + lane], b2[vb + 64u + lane]);
+            const uint vb = strided_qkv
+                ? (p.src0_off + col * 2048u + 1024u + head_idx * 128u)
+                : (p.src2_off + (col * 8u + head_idx) * 128u);
+            const vec2 v_pair = strided_qkv
+                ? vec2(b0[vb + lane], b0[vb + 64u + lane])
+                : vec2(b2[vb + lane], b2[vb + 64u + lane]);
 
             d_u32[kv_idx]            = packHalf2x16(vec2(r0, r1));
             d_u32[6553600u + kv_idx] = packHalf2x16(v_pair);
@@ -374,18 +389,5 @@ void main() {
             }
         }
         return;
-    }
-
-    // -------------------------------------------------------------------------
-    // mode 6: Elementwise SwiGLU [19968, n_cols] ({78, n_cols, 1}, 78 * 256 = 19968)
-    // -------------------------------------------------------------------------
-    if (p.mode == 6u) {
-        const uint idx = gl_WorkGroupID.x * 256u + tid;
-        const uint col = gl_WorkGroupID.y;
-        if (idx >= 19968u || col >= p.n_cols) return;
-        const uint off = col * 19968u + idx;
-        const float g  = b0[p.src0_off + off];
-        const float u  = b2[p.src2_off + off];
-        d_u32[p.dst0_off + off] = floatBitsToUint((g / (1.0f + exp(-g))) * u);
     }
 }

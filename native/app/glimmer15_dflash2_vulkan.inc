@@ -153,6 +153,8 @@ struct GlimmerDFlash2VkState {
     std::array<vk_buffer, kDf2NumWeightBufs> weight_bufs;
     std::array<uint8_t, kDf2GpuSlotCount> slot_buf_idx{};
     std::array<size_t, kDf2GpuSlotCount> slot_local_off{};
+    bool can_fuse_qkv = false;
+    bool can_fuse_kv  = false;
     vk_buffer kv_buf;
     vk_buffer work_buf;
     vk_buffer tail_tap_buf;
@@ -194,6 +196,22 @@ struct GlimmerDFlash2VkState {
 };
 
 static GlimmerDFlash2VkState g_glim_dflash2;
+
+static inline void qwen_df2_detect_contiguous_qkv(GlimmerDFlash2VkState & st) noexcept {
+    bool ok_qkv = true;
+    bool ok_kv  = true;
+    for (uint32_t il = 0u; il < 5u; ++il) {
+        const uint32_t lb = 4u + il * 15u;
+        const bool kv_c = (st.slot_buf_idx[lb + 4u] == st.slot_buf_idx[lb + 5u]) &&
+                          (st.slot_local_off[lb + 5u] == st.slot_local_off[lb + 4u] + size_t(st.slots[lb + 4u].nbytes));
+        const bool qk_c = (st.slot_buf_idx[lb + 3u] == st.slot_buf_idx[lb + 4u]) &&
+                          (st.slot_local_off[lb + 4u] == st.slot_local_off[lb + 3u] + size_t(st.slots[lb + 3u].nbytes));
+        if (!kv_c) ok_kv = false;
+        if (!kv_c || !qk_c) ok_qkv = false;
+    }
+    st.can_fuse_kv  = ok_kv;
+    st.can_fuse_qkv = ok_qkv;
+}
 
 static inline int qwen_parse_pnpf_layer_index(const char * node_name) noexcept {
     if (!node_name || node_name[13] != 'f' || node_name[14] != '_') return -1;
@@ -1004,6 +1022,7 @@ extern "C" __attribute__((visibility("default"))) bool qwen_glim_dflash2_init(
             6656ull * sizeof(float),
             6656ull * sizeof(float));
         g_glim_dflash2.slots = parsed_slots;
+        qwen_df2_detect_contiguous_qkv(g_glim_dflash2);
         g_glim_dflash2.req_gen = 1u;
         g_glim_dflash2.kv_min_pos = 1;
         g_glim_dflash2.kv_max_pos = 0;
@@ -1232,10 +1251,11 @@ static bool qwen_glim_dflash2_inject_kv_impl(
                     vk::PipelineStageFlagBits::eComputeShader,
                     {}, { mb }, {}, {});
             };
-            auto req_ds = [&](vk_pipeline & p) {
+            auto req_ds_n = [&](vk_pipeline & p, uint32_t cnt) {
                 _Z37ggml_pipeline_request_descriptor_setsP23ggml_backend_vk_contextRNSt3__110shared_ptrI18vk_pipeline_structEEj(
-                    ctx, p, 1u);
+                    ctx, p, cnt);
             };
+            req_ds_n(g_qwen_gdn_pipes.glim_dflash2_ops, 6u);
 
             // 1. fc.weight [33280 -> 6656] @ tap_cat
             qwen_df2_dispatch_iq4_matmul(
@@ -1246,7 +1266,6 @@ static bool qwen_glim_dflash2_inject_kv_impl(
 
             // 2. inp_g = hidden_norm(fc_out)
             {
-                req_ds(g_qwen_gdn_pipes.glim_dflash2_ops);
                 QwenGlimDflash2OpsPushConstants pc_hn{
                     0u, m, 6656u, 0u,
                     kDf2WorkInpLF32, w_u32_off(1u), 0u,
@@ -1258,31 +1277,42 @@ static bool qwen_glim_dflash2_inject_kv_impl(
                 barrier_cs();
             }
 
-            // 3. Concurrently project K & V across all 5 layers (single barrier across 10 matmuls!),
+            // 3. Concurrently project K & V across all 5 layers (single barrier across 5 fused K+V matmuls!),
             //    then concurrently write all 5 layers into generation-tagged SWA-2560 KV ring!
             const uint32_t req_gen_bits = (df.req_gen & 0xFFFu) << 8u;
             for (uint32_t il = 0u; il < 5u; ++il) {
                 const uint32_t lbase   = 4u + il * 15u;
                 const uint32_t k_off_l = kDf2WorkLogitsF32 + il * 65536u;
-                const uint32_t v_off_l = kDf2WorkLogitsF32 + il * 65536u + 32768u;
-                qwen_df2_dispatch_iq4_matmul(
-                    ctx, subctx, w_sub(lbase + 4u), 6656u, 1024u,
-                    b_work, kDf2WorkNormedF32, 6656u,
-                    b_work, k_off_l, 1024u, m);
-                qwen_df2_dispatch_iq4_matmul(
-                    ctx, subctx, w_sub(lbase + 5u), 6656u, 1024u,
-                    b_work, kDf2WorkNormedF32, 6656u,
-                    b_work, v_off_l, 1024u, m);
+                if (df.can_fuse_kv) {
+                    const vk_subbuffer w_kv{
+                        df.weight_bufs[df.slot_buf_idx[lbase + 4u]],
+                        df.slot_local_off[lbase + 4u],
+                        size_t(df.slots[lbase + 4u].nbytes + df.slots[lbase + 5u].nbytes)
+                    };
+                    qwen_df2_dispatch_iq4_matmul(
+                        ctx, subctx, w_kv, 6656u, 2048u,
+                        b_work, kDf2WorkNormedF32, 6656u,
+                        b_work, k_off_l, 2048u, m);
+                } else {
+                    const uint32_t v_off_l = k_off_l + 32768u;
+                    qwen_df2_dispatch_iq4_matmul(
+                        ctx, subctx, w_sub(lbase + 4u), 6656u, 1024u,
+                        b_work, kDf2WorkNormedF32, 6656u,
+                        b_work, k_off_l, 1024u, m);
+                    qwen_df2_dispatch_iq4_matmul(
+                        ctx, subctx, w_sub(lbase + 5u), 6656u, 1024u,
+                        b_work, kDf2WorkNormedF32, 6656u,
+                        b_work, v_off_l, 1024u, m);
+                }
             }
             barrier_cs();
             for (uint32_t il = 0u; il < 5u; ++il) {
                 const uint32_t lbase   = 4u + il * 15u;
                 const uint32_t k_off_l = kDf2WorkLogitsF32 + il * 65536u;
                 const uint32_t v_off_l = kDf2WorkLogitsF32 + il * 65536u + 32768u;
-                req_ds(g_qwen_gdn_pipes.glim_dflash2_ops);
                 QwenGlimDflash2OpsPushConstants pc_kv{
                     3u, m, 0u,
-                    1u | (il << 4u) | req_gen_bits,
+                    (df.can_fuse_kv ? 3u : 1u) | (il << 4u) | req_gen_bits,
                     k_off_l, w_u32_off(lbase + 8u), v_off_l,
                     0u, 0u,
                     pos_base + int32_t(off)
@@ -1664,10 +1694,13 @@ static uint32_t qwen_glim_dflash2_draft_block_impl(
             _Z37ggml_pipeline_request_descriptor_setsP23ggml_backend_vk_contextRNSt3__110shared_ptrI18vk_pipeline_structEEj(
                 ctx, p, 1u);
         };
+        _Z37ggml_pipeline_request_descriptor_setsP23ggml_backend_vk_contextRNSt3__110shared_ptrI18vk_pipeline_structEEj(
+            ctx, g_qwen_gdn_pipes.glim_dflash2_ops, 39u);
+        _Z37ggml_pipeline_request_descriptor_setsP23ggml_backend_vk_contextRNSt3__110shared_ptrI18vk_pipeline_structEEj(
+            ctx, g_qwen_gdn_pipes.glim_dflash2_attn, 5u);
 
         // Initial Layer 0 input_layernorm(inpL) -> kDf2WorkNormedF32
         {
-            req_ds(g_qwen_gdn_pipes.glim_dflash2_ops);
             QwenGlimDflash2OpsPushConstants pc_n0{
                 0u, B, 6656u, 0u,
                 kDf2WorkInpLF32, w_u32_off(4u), 0u,
@@ -1679,13 +1712,12 @@ static uint32_t qwen_glim_dflash2_draft_block_impl(
             barrier_cs();
         }
 
-        const uint32_t b_col4_groups = (B + 3u) / 4u;
+        const uint32_t b_col4_groups = (B + 5u) / 6u;
         for (uint32_t il = 0u; il < 5u; ++il) {
             const uint32_t lbase = 4u + il * 15u;
 
             // a) attn_dynamic = attn_conv.kernel_proj [6656 -> 1664] @ noise_norm
             {
-                req_ds(g_qwen_gdn_pipes.glim_dflash2_ops);
                 QwenGlimDflash2OpsPushConstants pc_ad{
                     1u, B, 1664u, 0u,
                     kDf2WorkNormedF32, w_u32_off(lbase + 2u), 0u,
@@ -1699,7 +1731,6 @@ static uint32_t qwen_glim_dflash2_draft_block_impl(
 
             // b) attn_conv_in = dflash2_conv(noise_norm, attn_dynamic, attn_conv.base_kernel, side=0)
             {
-                req_ds(g_qwen_gdn_pipes.glim_dflash2_ops);
                 QwenGlimDflash2OpsPushConstants pc_ac0{
                     2u, B, 6656u, 0u,
                     kDf2WorkNormedF32, w_u32_off(lbase + 1u), kDf2WorkConvDynF32,
@@ -1711,27 +1742,38 @@ static uint32_t qwen_glim_dflash2_draft_block_impl(
                 barrier_cs();
             }
 
-            // c) Concurrent Q [6656->4096], K [6656->1024], V [6656->1024]
-            qwen_df2_dispatch_iq4_matmul(
-                ctx, subctx, w_sub(lbase + 3u), 6656u, 4096u,
-                b_work, kDf2WorkConvBufF32, 6656u,
-                b_work, kDf2WorkQF32, 4096u, B);
-            qwen_df2_dispatch_iq4_matmul(
-                ctx, subctx, w_sub(lbase + 4u), 6656u, 1024u,
-                b_work, kDf2WorkConvBufF32, 6656u,
-                b_work, kDf2WorkKF32, 1024u, B);
-            qwen_df2_dispatch_iq4_matmul(
-                ctx, subctx, w_sub(lbase + 5u), 6656u, 1024u,
-                b_work, kDf2WorkConvBufF32, 6656u,
-                b_work, kDf2WorkVF32, 1024u, B);
+            // c) Fused single-dispatch Q+K+V [6656->6144] (when contiguous in weight_bufs; 1x X read, -10 dispatches/call!)
+            if (df.can_fuse_qkv) {
+                const vk_subbuffer w_qkv{
+                    df.weight_bufs[df.slot_buf_idx[lbase + 3u]],
+                    df.slot_local_off[lbase + 3u],
+                    size_t(df.slots[lbase + 3u].nbytes + df.slots[lbase + 4u].nbytes + df.slots[lbase + 5u].nbytes)
+                };
+                qwen_df2_dispatch_iq4_matmul(
+                    ctx, subctx, w_qkv, 6656u, 6144u,
+                    b_work, kDf2WorkConvBufF32, 6656u,
+                    b_work, kDf2WorkGateTmpF32, 6144u, B);
+            } else {
+                qwen_df2_dispatch_iq4_matmul(
+                    ctx, subctx, w_sub(lbase + 3u), 6656u, 4096u,
+                    b_work, kDf2WorkConvBufF32, 6656u,
+                    b_work, kDf2WorkQF32, 4096u, B);
+                qwen_df2_dispatch_iq4_matmul(
+                    ctx, subctx, w_sub(lbase + 4u), 6656u, 1024u,
+                    b_work, kDf2WorkConvBufF32, 6656u,
+                    b_work, kDf2WorkKF32, 1024u, B);
+                qwen_df2_dispatch_iq4_matmul(
+                    ctx, subctx, w_sub(lbase + 5u), 6656u, 1024u,
+                    b_work, kDf2WorkConvBufF32, 6656u,
+                    b_work, kDf2WorkVF32, 1024u, B);
+            }
             barrier_cs();
 
             // d) 32 Q + 8 K 128-dim RMSNorm + NEOX rotate_half RoPE (theta = 500000.0)
             {
-                req_ds(g_qwen_gdn_pipes.glim_dflash2_ops);
                 QwenGlimDflash2OpsPushConstants pc_qkr{
-                    3u, B, w_u32_off(lbase + 8u), 0u,
-                    kDf2WorkQF32, w_u32_off(lbase + 7u), kDf2WorkKF32,
+                    3u, B, w_u32_off(lbase + 8u), df.can_fuse_qkv ? 2u : 0u,
+                    df.can_fuse_qkv ? kDf2WorkGateTmpF32 : kDf2WorkQF32, w_u32_off(lbase + 7u), kDf2WorkKF32,
                     kDf2WorkQRopeF32, kDf2WorkKRopeF32,
                     anchor_pos
                 };
@@ -1741,12 +1783,14 @@ static uint32_t qwen_glim_dflash2_draft_block_impl(
                 barrier_cs();
             }
 
-            // e) Non-causal SWA-2048 context ring + bidirectional block GQA-4 attention
+            // e) Non-causal SWA-2048 context ring + bidirectional block GQA-4 attention (4 GQA heads/WG -> -75% KV ring reads!)
             {
-                req_ds(g_qwen_gdn_pipes.glim_dflash2_attn);
                 QwenGlimDflash2AttnPushConstants pc_at{
-                    il, B, anchor_pos, eff_min_kv, eff_max_kv, req_tag,
-                    kDf2WorkQRopeF32, kDf2WorkKRopeF32, kDf2WorkVF32, kDf2WorkAttnOutF32
+                    df.can_fuse_qkv ? (il | (6144u << 8u)) : il,
+                    B, anchor_pos, eff_min_kv, eff_max_kv, req_tag,
+                    kDf2WorkQRopeF32, kDf2WorkKRopeF32,
+                    df.can_fuse_qkv ? (kDf2WorkGateTmpF32 + 5120u) : kDf2WorkVF32,
+                    kDf2WorkAttnOutF32
                 };
                 ggml_vk_dispatch_pipeline(
                     ctx, subctx, g_qwen_gdn_pipes.glim_dflash2_attn,
@@ -1763,7 +1807,6 @@ static uint32_t qwen_glim_dflash2_draft_block_impl(
 
             // g) attn_conv_out = dflash2_conv(o_out, attn_dynamic, attn_conv.base_kernel, side=1)
             {
-                req_ds(g_qwen_gdn_pipes.glim_dflash2_ops);
                 QwenGlimDflash2OpsPushConstants pc_ac1{
                     2u, B, 6656u, 1u,
                     kDf2WorkConvBufF32, w_u32_off(lbase + 1u), kDf2WorkConvDynF32,
@@ -1777,7 +1820,6 @@ static uint32_t qwen_glim_dflash2_draft_block_impl(
 
             // h) Fused ffn_inp = attn_conv_out + inpL (-> kDf2WorkFfnInpF32) AND post_attention_layernorm(ffn_inp) (-> kDf2WorkNormedF32)
             {
-                req_ds(g_qwen_gdn_pipes.glim_dflash2_ops);
                 QwenGlimDflash2OpsPushConstants pc_pan{
                     0u, B, 6656u, 3u,
                     kDf2WorkNormedF32, w_u32_off(lbase + 9u), kDf2WorkInpLF32,
@@ -1791,7 +1833,6 @@ static uint32_t qwen_glim_dflash2_draft_block_impl(
 
             // i) ffn_dynamic = mlp_conv.kernel_proj [6656 -> 1664] @ ffn_norm
             {
-                req_ds(g_qwen_gdn_pipes.glim_dflash2_ops);
                 QwenGlimDflash2OpsPushConstants pc_md{
                     1u, B, 1664u, 0u,
                     kDf2WorkNormedF32, w_u32_off(lbase + 11u), 0u,
@@ -1805,7 +1846,6 @@ static uint32_t qwen_glim_dflash2_draft_block_impl(
 
             // j) ffn_conv_in = dflash2_conv(ffn_norm, ffn_dynamic, mlp_conv.base_kernel, side=0)
             {
-                req_ds(g_qwen_gdn_pipes.glim_dflash2_ops);
                 QwenGlimDflash2OpsPushConstants pc_mc0{
                     2u, B, 6656u, 0u,
                     kDf2WorkNormedF32, w_u32_off(lbase + 10u), kDf2WorkConvDynF32,
@@ -1850,7 +1890,6 @@ static uint32_t qwen_glim_dflash2_draft_block_impl(
 
             // m) mlp_conv_out = dflash2_conv(down_out, ffn_dynamic, mlp_conv.base_kernel, side=1)
             {
-                req_ds(g_qwen_gdn_pipes.glim_dflash2_ops);
                 QwenGlimDflash2OpsPushConstants pc_mc1{
                     2u, B, 6656u, 1u,
                     kDf2WorkConvBufF32, w_u32_off(lbase + 10u), kDf2WorkConvDynF32,
@@ -1866,7 +1905,6 @@ static uint32_t qwen_glim_dflash2_draft_block_impl(
             //    next input_layernorm (or final norm.weight on il == 4) (-> kDf2WorkNormedF32)
             {
                 const uint32_t next_w_slot = (il + 1u < 5u) ? (4u + (il + 1u) * 15u) : 2u;
-                req_ds(g_qwen_gdn_pipes.glim_dflash2_ops);
                 QwenGlimDflash2OpsPushConstants pc_out{
                     0u, B, 6656u, 3u,
                     kDf2WorkNormedF32, w_u32_off(next_w_slot), kDf2WorkFfnInpF32,
@@ -1930,7 +1968,6 @@ static uint32_t qwen_glim_dflash2_draft_block_impl(
             }
         }
         {
-            req_ds(g_qwen_gdn_pipes.glim_dflash2_ops);
             QwenGlimDflash2OpsPushConstants pc_sel{
                 1u, K, 256u, 0u,
                 h_draft_off, w_u32_off(3u), 0u,
@@ -1938,13 +1975,12 @@ static uint32_t qwen_glim_dflash2_draft_block_impl(
             };
             ggml_vk_dispatch_pipeline(
                 ctx, subctx, g_qwen_gdn_pipes.glim_dflash2_ops,
-                { b_work, b_all_w, b_work, b_work }, pc_sel, { 64u, (K + 3u) / 4u, 1u });
+                { b_work, b_all_w, b_work, b_work }, pc_sel, { 64u, (K + 5u) / 6u, 1u });
         }
         barrier_cs();
 
         // 2-Stage exact Top-16 reduction over full [202048, K] logits -> 2 KiB real vocab IDs
         {
-            req_ds(g_qwen_gdn_pipes.glim_dflash2_ops);
             QwenGlimDflash2OpsPushConstants pc_t1{
                 4u, K, df.n_vocab, 0u,
                 kDf2WorkLogitsF32, 0u, 0u,
@@ -1955,7 +1991,6 @@ static uint32_t qwen_glim_dflash2_draft_block_impl(
                 { b_work, b_work, b_work, b_work }, pc_t1, { 64u, K, 1u });
             barrier_cs();
 
-            req_ds(g_qwen_gdn_pipes.glim_dflash2_ops);
             QwenGlimDflash2OpsPushConstants pc_t2{
                 5u, K, 16u, 0u,
                 kDf2WorkTop16Stage1F32, 0u, 0u,
@@ -2906,6 +2941,7 @@ extern "C" __attribute__((visibility("default"))) bool qwen_glim_vault_dflash2_i
             6656ull * sizeof(float),
             6656ull * sizeof(float));
         g_glim_dflash2.slots = parsed_slots;
+        qwen_df2_detect_contiguous_qkv(g_glim_dflash2);
         g_glim_dflash2.req_gen = 1u;
         g_glim_dflash2.kv_min_pos = 1;
         g_glim_dflash2.kv_max_pos = 0;
