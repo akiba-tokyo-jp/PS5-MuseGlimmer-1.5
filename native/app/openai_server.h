@@ -111,7 +111,10 @@ struct ApiRequest {
     bool include_usage = false;
     std::vector<std::string> stop;
     std::int64_t created = 0;
-    std::uint8_t ps5_spec_mode = 2; // 0 = off (Mode A), 1 = suffix_only (Mode B), 2 = suffix_plus_eagle (Mode C)
+    std::uint8_t ps5_spec_mode = 2; // 0 = off (Mode A), 1 = suffix_only (Mode B), 2 = suffix_plus_eagle/dflash2 (Mode C)
+    std::uint32_t ps5_dflash2_block_tokens = 0u; // 0 = server default, 2..16 = per-request DFlash-2 block width override
+    std::uint32_t ps5_dflash2_max_verify = 0u;   // 0 = B-1, 1..15 = cap LM-head & 52L verify drafts while keeping B_draft wide
+    float ps5_dflash2_p_min = -1.0f; // < 0 = server default, [0.0, 0.95] = per-request DFlash-2 confidence cutoff override
     bool ps5_reset_session = false;
     bool ps5_return_token_trace = false;
     glimmer15::GlimmerSamplingParams sampling{};
@@ -778,6 +781,36 @@ inline void serve_openai_api(
                 } else {
                     throw std::invalid_argument("Unsupported ps5_spec_mode: " + sm);
                 }
+            }
+            if (body.contains("ps5_dflash2_block_tokens") && !body["ps5_dflash2_block_tokens"].is_null()) {
+                if (body["ps5_dflash2_block_tokens"].is_boolean() || !body["ps5_dflash2_block_tokens"].is_number_integer()) {
+                    throw std::invalid_argument("ps5_dflash2_block_tokens must be an integer in [2, 16]");
+                }
+                const auto bt = body["ps5_dflash2_block_tokens"].get<std::int64_t>();
+                if (bt < 2 || bt > 16) {
+                    throw std::invalid_argument("ps5_dflash2_block_tokens must lie in [2, 16]");
+                }
+                job->req.ps5_dflash2_block_tokens = static_cast<std::uint32_t>(bt);
+            }
+            if (body.contains("ps5_dflash2_max_verify") && !body["ps5_dflash2_max_verify"].is_null()) {
+                if (body["ps5_dflash2_max_verify"].is_boolean() || !body["ps5_dflash2_max_verify"].is_number_integer()) {
+                    throw std::invalid_argument("ps5_dflash2_max_verify must be an integer in [0, 15]");
+                }
+                const auto mv = body["ps5_dflash2_max_verify"].get<std::int64_t>();
+                if (mv < 0 || mv > 15) {
+                    throw std::invalid_argument("ps5_dflash2_max_verify must lie in [0, 15]");
+                }
+                job->req.ps5_dflash2_max_verify = static_cast<std::uint32_t>(mv);
+            }
+            if (body.contains("ps5_dflash2_p_min") && !body["ps5_dflash2_p_min"].is_null()) {
+                if (body["ps5_dflash2_p_min"].is_boolean() || !body["ps5_dflash2_p_min"].is_number()) {
+                    throw std::invalid_argument("ps5_dflash2_p_min must be a number in [0.0, 0.95]");
+                }
+                const float pm = body["ps5_dflash2_p_min"].get<float>();
+                if (!std::isfinite(pm) || pm < 0.0f || pm > 0.95f) {
+                    throw std::invalid_argument("ps5_dflash2_p_min must lie in [0.0, 0.95]");
+                }
+                job->req.ps5_dflash2_p_min = pm;
             }
             if (body.contains("ps5_reset_session") && !body["ps5_reset_session"].is_null()) {
                 if (!body["ps5_reset_session"].is_boolean()) {

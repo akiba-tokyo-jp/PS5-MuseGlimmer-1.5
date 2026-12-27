@@ -148,6 +148,7 @@ def transform_candidate_entry(
         'extern "C" __attribute__((weak)) void qwen_glim_dflash2_trim_kv(std::int32_t) noexcept;',
         'extern "C" __attribute__((weak)) bool qwen_glim_dflash2_inject_kv(std::int32_t, std::uint32_t, const float *, std::uint32_t) noexcept;',
         'extern "C" __attribute__((weak)) std::uint32_t qwen_glim_dflash2_draft_block(std::int32_t, std::int32_t, std::uint32_t, float, std::int32_t *) noexcept;',
+        'extern "C" __attribute__((weak)) void qwen_glim_dflash2_observe_tokens(const std::int32_t *, std::uint32_t) noexcept;',
         'extern "C" __attribute__((weak)) void qwen_glim_dflash2_stats(std::uint64_t * out9) noexcept;',
         'extern "C" __attribute__((weak)) bool glimmer15_decode_needs_full_logits() noexcept;',
         'extern "C" __attribute__((weak)) std::uint64_t qwen_glim_c3_dispatch_count() noexcept;',
@@ -867,6 +868,71 @@ def transform_glimmer15_candidate_entry(
     )
     out = _require_replace(
         out,
+        '        if (!policy.at("console_operations_enabled").get<bool>())\n'
+        '            throw std::runtime_error("Console execution is disabled for this application integration phase");',
+        '        if (!policy.at("console_operations_enabled").get<bool>())\n'
+        '            throw std::runtime_error("Console execution is disabled for this application integration phase");\n'
+        "#if QWEN_HAS_GLIMMER15_DUAL_PIPELINE\n"
+        "        {\n"
+        "            glimmer15_dual::PipelineRole early_role = glimmer15_dual::PipelineRole::Standalone;\n"
+        "            int early_http_port = startup.port > 0 ? startup.port : 8088;\n"
+        "            int early_rpc_port  = 8089;\n"
+        "            std::uint64_t early_vault_max_bytes = (5632ull << 20);\n"
+        "            std::uint64_t early_vault_min_flex  = (1280ull << 20);\n"
+        "            try {\n"
+        "                std::ifstream early_cfg(cfg_arg);\n"
+        "                if (early_cfg) {\n"
+        "                    auto ej = Json::parse(early_cfg);\n"
+        '                    if (ej.contains("pipeline_role") && ej.at("pipeline_role").is_string()) {\n'
+        '                        early_role = glimmer15_dual::parse_pipeline_role(ej.at("pipeline_role").get<std::string>());\n'
+        "                    }\n"
+        '                    if (ej.contains("port") && ej.at("port").is_number_integer()) {\n'
+        '                        const int hp = ej.at("port").get<int>();\n'
+        "                        if (hp > 0 && hp <= 65535) early_http_port = hp;\n"
+        "                    }\n"
+        '                    if (ej.contains("pipeline_rpc_port") && ej.at("pipeline_rpc_port").is_number_integer()) {\n'
+        '                        const int rp = ej.at("pipeline_rpc_port").get<int>();\n'
+        "                        if (rp > 0 && rp <= 65535) early_rpc_port = rp;\n"
+        "                    }\n"
+        '                    if (ej.contains("kv_vault_max_mib") && ej.at("kv_vault_max_mib").is_number_unsigned()) {\n'
+        '                        const std::uint64_t vm = ej.at("kv_vault_max_mib").get<std::uint64_t>();\n'
+        "                        if (vm >= 64ull && vm <= 7168ull) early_vault_max_bytes = (vm << 20);\n"
+        "                    }\n"
+        '                    if (ej.contains("kv_vault_min_free_flex_mib") && ej.at("kv_vault_min_free_flex_mib").is_number_unsigned()) {\n'
+        '                        const std::uint64_t fm = ej.at("kv_vault_min_free_flex_mib").get<std::uint64_t>();\n'
+        "                        if (fm >= 512ull && fm <= 4096ull) early_vault_min_flex = (fm << 20);\n"
+        "                    }\n"
+        "                }\n"
+        "            } catch (...) {}\n"
+        "            if (early_role == glimmer15_dual::PipelineRole::KvVault) {\n"
+        "                const auto v_slash = startup.admission_report.find_last_of('/');\n"
+        "                const std::string v_rt_dir = (v_slash != std::string::npos && v_slash > 0)\n"
+        "                    ? startup.admission_report.substr(0, v_slash)\n"
+        '                    : std::string("/app0/glimmer15-runtime");\n'
+        "                try {\n"
+        "                    write_fresh_report(v_rt_dir + \"/openai-api-ready.json\", {\n"
+        '                        {"ready", true},\n'
+        '                        {"title_id", "PPSA99195"},\n'
+        '                        {"pipeline_role", "kv_vault"},\n'
+        '                        {"http_port", early_http_port},\n'
+        '                        {"rpc_port", early_rpc_port},\n'
+        '                        {"kv_vault_max_bytes", early_vault_max_bytes}\n'
+        "                    });\n"
+        "                } catch (...) {}\n"
+        '                qwen_native_stage("openai_api_kv_vault_ready");\n'
+        "                return glimmer15_dual::run_remote_kv_vault_daemon(\n"
+        "                    early_http_port,\n"
+        "                    early_rpc_port,\n"
+        "                    early_vault_max_bytes,\n"
+        "                    early_vault_min_flex,\n"
+        "                    &qwen_api_opt::query_available_flexible_bytes);\n"
+        "            }\n"
+        "        }\n"
+        "#endif",
+        "glimmer15_early_kv_vault_daemon_entry",
+    )
+    out = _require_replace(
+        out,
         "        const auto qwen_d2_t_model0 = std::chrono::steady_clock::now();\n"
         "        model = llama_model_load_from_splits(Expert_Q2_cpaths.data(),Expert_Q2_cpaths.size(),model_params);",
         "        static llama_model_tensor_buft_override glimmer15_embd_overrides[2];\n"
@@ -966,12 +1032,12 @@ def transform_glimmer15_candidate_entry(
         "        } else {\n"
         '            (void)unsetenv("LLAMA_ATTN_ROT_DISABLE");\n'
         "        }\n"
-        "        ctx_params.n_batch = std::max<std::uint32_t>(configured_prefill_tokens, (llama_model_n_layer(model) < 52) ? configured_prefill_tokens : 512u);\n"
+        "        ctx_params.n_batch = std::max<std::uint32_t>(configured_prefill_tokens, (llama_model_n_layer(model) < 52 || configured_n_ctx > 65536u) ? configured_prefill_tokens : 512u);\n"
         "        ctx_params.n_ubatch = configured_prefill_tokens;\n"
         "        ctx_params.n_outputs_max = 16u;\n"
         "        ctx_params.type_k = glimmer15_kv_q8_0 ? GGML_TYPE_Q8_0 : GGML_TYPE_F16;\n"
         "        ctx_params.type_v = glimmer15_kv_q8_0 ? (glimmer15_kv_v_q4_0 ? GGML_TYPE_Q4_0 : GGML_TYPE_Q8_0) : GGML_TYPE_F16;\n"
-        "        if (llama_model_n_layer(model) < 52) { ctx_params.swa_full = false; }\n"
+        "        if (llama_model_n_layer(model) < 52 || configured_n_ctx > 65536u) { ctx_params.swa_full = false; }\n"
         "        ctx_params.kv_unified = true;\n"
         "        ctx_params.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_ENABLED;",
         "glimmer15_iswa_q8_kv_and_pld_outputs",
@@ -2185,56 +2251,69 @@ def build_ps5_gdn_fused_spv_header(
             ("qwen_ps5_glim_ffn_gu_iq2_xs_c3_spv", "ps5_glim_ffn_gu.comp", [vk_inc, app_inc_flag, "-DDATA_A_IQ2_XS=1", "-DMAX_COLS=3"]),
             ("qwen_ps5_glim_ffn_gu_iq2_xs_c4_spv", "ps5_glim_ffn_gu.comp", [vk_inc, app_inc_flag, "-DDATA_A_IQ2_XS=1", "-DMAX_COLS=4"]),
             ("qwen_ps5_glim_ffn_gu_iq2_xs_c5_spv", "ps5_glim_ffn_gu.comp", [vk_inc, app_inc_flag, "-DDATA_A_IQ2_XS=1", "-DMAX_COLS=5"]),
+            ("qwen_ps5_glim_ffn_gu_iq2_xs_c8_spv", "ps5_glim_ffn_gu.comp", [vk_inc, app_inc_flag, "-DDATA_A_IQ2_XS=1", "-DMAX_COLS=8"]),
             ("qwen_ps5_glim_ffn_gu_iq2_s_c1_spv",  "ps5_glim_ffn_gu.comp", [vk_inc, app_inc_flag, "-DDATA_A_IQ2_S=1",  "-DMAX_COLS=1"]),
             ("qwen_ps5_glim_ffn_gu_iq2_s_c2_spv",  "ps5_glim_ffn_gu.comp", [vk_inc, app_inc_flag, "-DDATA_A_IQ2_S=1",  "-DMAX_COLS=2"]),
             ("qwen_ps5_glim_ffn_gu_iq2_s_c3_spv",  "ps5_glim_ffn_gu.comp", [vk_inc, app_inc_flag, "-DDATA_A_IQ2_S=1",  "-DMAX_COLS=3"]),
             ("qwen_ps5_glim_ffn_gu_iq2_s_c4_spv",  "ps5_glim_ffn_gu.comp", [vk_inc, app_inc_flag, "-DDATA_A_IQ2_S=1",  "-DMAX_COLS=4"]),
             ("qwen_ps5_glim_ffn_gu_iq2_s_c5_spv",  "ps5_glim_ffn_gu.comp", [vk_inc, app_inc_flag, "-DDATA_A_IQ2_S=1",  "-DMAX_COLS=5"]),
+            ("qwen_ps5_glim_ffn_gu_iq2_s_c8_spv",  "ps5_glim_ffn_gu.comp", [vk_inc, app_inc_flag, "-DDATA_A_IQ2_S=1",  "-DMAX_COLS=8"]),
             ("qwen_ps5_glim_ffn_gu_iq4_xs_c1_spv", "ps5_glim_ffn_gu.comp", [vk_inc, app_inc_flag, "-DDATA_A_IQ4_XS=1", "-DMAX_COLS=1"]),
             ("qwen_ps5_glim_ffn_gu_iq4_xs_c2_spv", "ps5_glim_ffn_gu.comp", [vk_inc, app_inc_flag, "-DDATA_A_IQ4_XS=1", "-DMAX_COLS=2"]),
             ("qwen_ps5_glim_ffn_gu_iq4_xs_c3_spv", "ps5_glim_ffn_gu.comp", [vk_inc, app_inc_flag, "-DDATA_A_IQ4_XS=1", "-DMAX_COLS=3"]),
             ("qwen_ps5_glim_ffn_gu_iq4_xs_c4_spv", "ps5_glim_ffn_gu.comp", [vk_inc, app_inc_flag, "-DDATA_A_IQ4_XS=1", "-DMAX_COLS=4"]),
             ("qwen_ps5_glim_ffn_gu_iq4_xs_c5_spv", "ps5_glim_ffn_gu.comp", [vk_inc, app_inc_flag, "-DDATA_A_IQ4_XS=1", "-DMAX_COLS=5"]),
+            ("qwen_ps5_glim_ffn_gu_iq4_xs_c8_spv", "ps5_glim_ffn_gu.comp", [vk_inc, app_inc_flag, "-DDATA_A_IQ4_XS=1", "-DMAX_COLS=8"]),
+            ("qwen_ps5_glim_ffn_gu_iq4_xs_c12_spv", "ps5_glim_ffn_gu.comp", [vk_inc, app_inc_flag, "-DDATA_A_IQ4_XS=1", "-DMAX_COLS=12"]),
             ("qwen_ps5_glim_qkvg_iq3_xxs_c1_spv",  "ps5_glim_qkvg.comp",   [vk_inc, app_inc_flag, "-DDATA_A_IQ3_XXS=1", "-DMAX_COLS=1"]),
             ("qwen_ps5_glim_qkvg_iq3_xxs_c2_spv",  "ps5_glim_qkvg.comp",   [vk_inc, app_inc_flag, "-DDATA_A_IQ3_XXS=1", "-DMAX_COLS=2"]),
             ("qwen_ps5_glim_qkvg_iq3_xxs_c3_spv",  "ps5_glim_qkvg.comp",   [vk_inc, app_inc_flag, "-DDATA_A_IQ3_XXS=1", "-DMAX_COLS=3"]),
             ("qwen_ps5_glim_qkvg_iq3_xxs_c4_spv",  "ps5_glim_qkvg.comp",   [vk_inc, app_inc_flag, "-DDATA_A_IQ3_XXS=1", "-DMAX_COLS=4"]),
             ("qwen_ps5_glim_qkvg_iq3_xxs_c5_spv",  "ps5_glim_qkvg.comp",   [vk_inc, app_inc_flag, "-DDATA_A_IQ3_XXS=1", "-DMAX_COLS=5"]),
+            ("qwen_ps5_glim_qkvg_iq3_xxs_c8_spv",  "ps5_glim_qkvg.comp",   [vk_inc, app_inc_flag, "-DDATA_A_IQ3_XXS=1", "-DMAX_COLS=8"]),
             ("qwen_ps5_glim_qkvg_iq4_xs_c1_spv",   "ps5_glim_qkvg.comp",   [vk_inc, app_inc_flag, "-DDATA_A_IQ4_XS=1",  "-DMAX_COLS=1"]),
             ("qwen_ps5_glim_qkvg_iq4_xs_c2_spv",   "ps5_glim_qkvg.comp",   [vk_inc, app_inc_flag, "-DDATA_A_IQ4_XS=1",  "-DMAX_COLS=2"]),
             ("qwen_ps5_glim_qkvg_iq4_xs_c3_spv",   "ps5_glim_qkvg.comp",   [vk_inc, app_inc_flag, "-DDATA_A_IQ4_XS=1",  "-DMAX_COLS=3"]),
             ("qwen_ps5_glim_qkvg_iq4_xs_c4_spv",   "ps5_glim_qkvg.comp",   [vk_inc, app_inc_flag, "-DDATA_A_IQ4_XS=1",  "-DMAX_COLS=4"]),
             ("qwen_ps5_glim_qkvg_iq4_xs_c5_spv",   "ps5_glim_qkvg.comp",   [vk_inc, app_inc_flag, "-DDATA_A_IQ4_XS=1",  "-DMAX_COLS=5"]),
+            ("qwen_ps5_glim_qkvg_iq4_xs_c8_spv",   "ps5_glim_qkvg.comp",   [vk_inc, app_inc_flag, "-DDATA_A_IQ4_XS=1",  "-DMAX_COLS=8"]),
             ("qwen_ps5_glim_mmv_iq2_xs_c1_spv",    "ps5_glim_mmv.comp",    [vk_inc, app_inc_flag, "-DDATA_A_IQ2_XS=1",  "-DMAX_COLS=1"]),
             ("qwen_ps5_glim_mmv_iq2_xs_c2_spv",    "ps5_glim_mmv.comp",    [vk_inc, app_inc_flag, "-DDATA_A_IQ2_XS=1",  "-DMAX_COLS=2"]),
             ("qwen_ps5_glim_mmv_iq2_xs_c3_spv",    "ps5_glim_mmv.comp",    [vk_inc, app_inc_flag, "-DDATA_A_IQ2_XS=1",  "-DMAX_COLS=3"]),
             ("qwen_ps5_glim_mmv_iq2_xs_c4_spv",    "ps5_glim_mmv.comp",    [vk_inc, app_inc_flag, "-DDATA_A_IQ2_XS=1",  "-DMAX_COLS=4"]),
             ("qwen_ps5_glim_mmv_iq2_xs_c5_spv",    "ps5_glim_mmv.comp",    [vk_inc, app_inc_flag, "-DDATA_A_IQ2_XS=1",  "-DMAX_COLS=5"]),
+            ("qwen_ps5_glim_mmv_iq2_xs_c8_spv",    "ps5_glim_mmv.comp",    [vk_inc, app_inc_flag, "-DDATA_A_IQ2_XS=1",  "-DMAX_COLS=8"]),
             ("qwen_ps5_glim_mmv_iq3_xxs_c1_spv",   "ps5_glim_mmv.comp",    [vk_inc, app_inc_flag, "-DDATA_A_IQ3_XXS=1", "-DMAX_COLS=1"]),
             ("qwen_ps5_glim_mmv_iq3_xxs_c2_spv",   "ps5_glim_mmv.comp",    [vk_inc, app_inc_flag, "-DDATA_A_IQ3_XXS=1", "-DMAX_COLS=2"]),
             ("qwen_ps5_glim_mmv_iq3_xxs_c3_spv",   "ps5_glim_mmv.comp",    [vk_inc, app_inc_flag, "-DDATA_A_IQ3_XXS=1", "-DMAX_COLS=3"]),
             ("qwen_ps5_glim_mmv_iq3_xxs_c4_spv",   "ps5_glim_mmv.comp",    [vk_inc, app_inc_flag, "-DDATA_A_IQ3_XXS=1", "-DMAX_COLS=4"]),
             ("qwen_ps5_glim_mmv_iq3_xxs_c5_spv",   "ps5_glim_mmv.comp",    [vk_inc, app_inc_flag, "-DDATA_A_IQ3_XXS=1", "-DMAX_COLS=5"]),
+            ("qwen_ps5_glim_mmv_iq3_xxs_c8_spv",   "ps5_glim_mmv.comp",    [vk_inc, app_inc_flag, "-DDATA_A_IQ3_XXS=1", "-DMAX_COLS=8"]),
             ("qwen_ps5_glim_mmv_iq4_xs_c1_spv",    "ps5_glim_mmv.comp",    [vk_inc, app_inc_flag, "-DDATA_A_IQ4_XS=1",  "-DMAX_COLS=1"]),
             ("qwen_ps5_glim_mmv_iq4_xs_c2_spv",    "ps5_glim_mmv.comp",    [vk_inc, app_inc_flag, "-DDATA_A_IQ4_XS=1",  "-DMAX_COLS=2"]),
             ("qwen_ps5_glim_mmv_iq4_xs_c3_spv",    "ps5_glim_mmv.comp",    [vk_inc, app_inc_flag, "-DDATA_A_IQ4_XS=1",  "-DMAX_COLS=3"]),
             ("qwen_ps5_glim_mmv_iq4_xs_c4_spv",    "ps5_glim_mmv.comp",    [vk_inc, app_inc_flag, "-DDATA_A_IQ4_XS=1",  "-DMAX_COLS=4"]),
             ("qwen_ps5_glim_mmv_iq4_xs_c5_spv",    "ps5_glim_mmv.comp",    [vk_inc, app_inc_flag, "-DDATA_A_IQ4_XS=1",  "-DMAX_COLS=5"]),
+            ("qwen_ps5_glim_mmv_iq4_xs_c8_spv",    "ps5_glim_mmv.comp",    [vk_inc, app_inc_flag, "-DDATA_A_IQ4_XS=1",  "-DMAX_COLS=8"]),
+            ("qwen_ps5_glim_mmv_iq4_xs_c12_spv",   "ps5_glim_mmv.comp",    [vk_inc, app_inc_flag, "-DDATA_A_IQ4_XS=1",  "-DMAX_COLS=12"]),
             ("qwen_ps5_glim_wog_iq2_xs_c1_spv",    "ps5_glim_mmv.comp",    [vk_inc, app_inc_flag, "-DDATA_A_IQ2_XS=1",  "-DHAS_GATE=1", "-DMAX_COLS=1"]),
             ("qwen_ps5_glim_wog_iq2_xs_c2_spv",    "ps5_glim_mmv.comp",    [vk_inc, app_inc_flag, "-DDATA_A_IQ2_XS=1",  "-DHAS_GATE=1", "-DMAX_COLS=2"]),
             ("qwen_ps5_glim_wog_iq2_xs_c3_spv",    "ps5_glim_mmv.comp",    [vk_inc, app_inc_flag, "-DDATA_A_IQ2_XS=1",  "-DHAS_GATE=1", "-DMAX_COLS=3"]),
             ("qwen_ps5_glim_wog_iq2_xs_c4_spv",    "ps5_glim_mmv.comp",    [vk_inc, app_inc_flag, "-DDATA_A_IQ2_XS=1",  "-DHAS_GATE=1", "-DMAX_COLS=4"]),
             ("qwen_ps5_glim_wog_iq2_xs_c5_spv",    "ps5_glim_mmv.comp",    [vk_inc, app_inc_flag, "-DDATA_A_IQ2_XS=1",  "-DHAS_GATE=1", "-DMAX_COLS=5"]),
+            ("qwen_ps5_glim_wog_iq2_xs_c8_spv",    "ps5_glim_mmv.comp",    [vk_inc, app_inc_flag, "-DDATA_A_IQ2_XS=1",  "-DHAS_GATE=1", "-DMAX_COLS=8"]),
             ("qwen_ps5_glim_wog_iq3_xxs_c1_spv",   "ps5_glim_mmv.comp",    [vk_inc, app_inc_flag, "-DDATA_A_IQ3_XXS=1", "-DHAS_GATE=1", "-DMAX_COLS=1"]),
             ("qwen_ps5_glim_wog_iq3_xxs_c2_spv",   "ps5_glim_mmv.comp",    [vk_inc, app_inc_flag, "-DDATA_A_IQ3_XXS=1", "-DHAS_GATE=1", "-DMAX_COLS=2"]),
             ("qwen_ps5_glim_wog_iq3_xxs_c3_spv",   "ps5_glim_mmv.comp",    [vk_inc, app_inc_flag, "-DDATA_A_IQ3_XXS=1", "-DHAS_GATE=1", "-DMAX_COLS=3"]),
             ("qwen_ps5_glim_wog_iq3_xxs_c4_spv",   "ps5_glim_mmv.comp",    [vk_inc, app_inc_flag, "-DDATA_A_IQ3_XXS=1", "-DHAS_GATE=1", "-DMAX_COLS=4"]),
             ("qwen_ps5_glim_wog_iq3_xxs_c5_spv",   "ps5_glim_mmv.comp",    [vk_inc, app_inc_flag, "-DDATA_A_IQ3_XXS=1", "-DHAS_GATE=1", "-DMAX_COLS=5"]),
+            ("qwen_ps5_glim_wog_iq3_xxs_c8_spv",   "ps5_glim_mmv.comp",    [vk_inc, app_inc_flag, "-DDATA_A_IQ3_XXS=1", "-DHAS_GATE=1", "-DMAX_COLS=8"]),
             ("qwen_ps5_glim_wog_iq4_xs_c1_spv",    "ps5_glim_mmv.comp",    [vk_inc, app_inc_flag, "-DDATA_A_IQ4_XS=1",  "-DHAS_GATE=1", "-DMAX_COLS=1"]),
             ("qwen_ps5_glim_wog_iq4_xs_c2_spv",    "ps5_glim_mmv.comp",    [vk_inc, app_inc_flag, "-DDATA_A_IQ4_XS=1",  "-DHAS_GATE=1", "-DMAX_COLS=2"]),
             ("qwen_ps5_glim_wog_iq4_xs_c3_spv",    "ps5_glim_mmv.comp",    [vk_inc, app_inc_flag, "-DDATA_A_IQ4_XS=1",  "-DHAS_GATE=1", "-DMAX_COLS=3"]),
             ("qwen_ps5_glim_wog_iq4_xs_c4_spv",    "ps5_glim_mmv.comp",    [vk_inc, app_inc_flag, "-DDATA_A_IQ4_XS=1",  "-DHAS_GATE=1", "-DMAX_COLS=4"]),
             ("qwen_ps5_glim_wog_iq4_xs_c5_spv",    "ps5_glim_mmv.comp",    [vk_inc, app_inc_flag, "-DDATA_A_IQ4_XS=1",  "-DHAS_GATE=1", "-DMAX_COLS=5"]),
+            ("qwen_ps5_glim_wog_iq4_xs_c8_spv",    "ps5_glim_mmv.comp",    [vk_inc, app_inc_flag, "-DDATA_A_IQ4_XS=1",  "-DHAS_GATE=1", "-DMAX_COLS=8"]),
             ("qwen_ps5_glim_gemm_iq2_xs_spv",      "ps5_glim_gemm_soa.comp",     [vk_inc, app_inc_flag, "-DDATA_A_IQ2_XS=1"]),
             ("qwen_ps5_glim_gemm_iq2_s_spv",       "ps5_glim_gemm_soa.comp",     [vk_inc, app_inc_flag, "-DDATA_A_IQ2_S=1"]),
             ("qwen_ps5_glim_gemm_iq3_xxs_spv",     "ps5_glim_gemm_soa.comp",     [vk_inc, app_inc_flag, "-DDATA_A_IQ3_XXS=1"]),
@@ -2243,6 +2322,10 @@ def build_ps5_gdn_fused_spv_header(
             ("qwen_ps5_glim_gemm_m_iq2_s_spv",     "ps5_glim_gemm_soa.comp",     [vk_inc, app_inc_flag, "-DDATA_A_IQ2_S=1",   "-DGLIM_GEMM_MED=1"]),
             ("qwen_ps5_glim_gemm_m_iq3_xxs_spv",   "ps5_glim_gemm_soa.comp",     [vk_inc, app_inc_flag, "-DDATA_A_IQ3_XXS=1", "-DGLIM_GEMM_MED=1"]),
             ("qwen_ps5_glim_gemm_m_iq4_xs_spv",    "ps5_glim_gemm_soa.comp",     [vk_inc, app_inc_flag, "-DDATA_A_IQ4_XS=1",  "-DGLIM_GEMM_MED=1"]),
+            ("qwen_ps5_glim_gemm_d_iq2_xs_spv",    "ps5_glim_gemm_soa.comp",     [vk_inc, app_inc_flag, "-DDATA_A_IQ2_XS=1",  "-DGLIM_GEMM_DEC=1"]),
+            ("qwen_ps5_glim_gemm_d_iq2_s_spv",     "ps5_glim_gemm_soa.comp",     [vk_inc, app_inc_flag, "-DDATA_A_IQ2_S=1",   "-DGLIM_GEMM_DEC=1"]),
+            ("qwen_ps5_glim_gemm_d_iq3_xxs_spv",   "ps5_glim_gemm_soa.comp",     [vk_inc, app_inc_flag, "-DDATA_A_IQ3_XXS=1", "-DGLIM_GEMM_DEC=1"]),
+            ("qwen_ps5_glim_gemm_d_iq4_xs_spv",    "ps5_glim_gemm_soa.comp",     [vk_inc, app_inc_flag, "-DDATA_A_IQ4_XS=1",  "-DGLIM_GEMM_DEC=1"]),
             ("qwen_ps5_glim_pnp_eq6656_spv",       "ps5_glim_pnp.comp",    []),
             ("qwen_ps5_glim_qknorm_rope_spv",      "ps5_glim_qknorm_rope.comp", []),
             ("qwen_ps5_glim_eagle_prep_spv",       "ps5_glim_eagle_prep.comp", []),
@@ -2253,6 +2336,11 @@ def build_ps5_gdn_fused_spv_header(
             fused_kernels.extend([
                 ("qwen_ps5_glim_dflash2_ops_spv",  "ps5_glim_dflash2_ops.comp", []),
                 ("qwen_ps5_glim_dflash2_attn_spv", "ps5_glim_dflash2_attn.comp", []),
+            ])
+        if (app_inc / "ps5_glim_dflash2_lmh_sl.comp").is_file():
+            fused_kernels.extend([
+                ("qwen_ps5_glim_dflash2_lmh_sl_iq3_xxs_spv", "ps5_glim_dflash2_lmh_sl.comp", [vk_inc, app_inc_flag, "-DDATA_A_IQ3_XXS=1"]),
+                ("qwen_ps5_glim_dflash2_lmh_sl_iq4_xs_spv",  "ps5_glim_dflash2_lmh_sl.comp", [vk_inc, app_inc_flag, "-DDATA_A_IQ4_XS=1"]),
             ])
     lines = ["#pragma once", "#include <cstddef>", "#include <cstdint>", ""]
     for sym, fname, extra_args in fused_kernels:

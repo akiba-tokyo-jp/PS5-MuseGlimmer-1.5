@@ -89,6 +89,24 @@
                 if (cfg_j.contains("dflash2_bundle_path") && cfg_j.at("dflash2_bundle_path").is_string()) {
                     glimmer15_dual_cfg.dflash2_bundle_path = cfg_j.at("dflash2_bundle_path").get<std::string>();
                 }
+                if (cfg_j.contains("kv_vault_max_mib") && cfg_j.at("kv_vault_max_mib").is_number_unsigned()) {
+                    const std::uint64_t vmib = cfg_j.at("kv_vault_max_mib").get<std::uint64_t>();
+                    if (vmib >= 64ull && vmib <= 7168ull) {
+                        glimmer15_dual_cfg.kv_vault_max_bytes = (vmib << 20);
+                    }
+                }
+                if (cfg_j.contains("kv_vault_min_free_flex_mib") && cfg_j.at("kv_vault_min_free_flex_mib").is_number_unsigned()) {
+                    const std::uint64_t fmib = cfg_j.at("kv_vault_min_free_flex_mib").get<std::uint64_t>();
+                    if (fmib >= 512ull && fmib <= 4096ull) {
+                        glimmer15_dual_cfg.kv_vault_min_free_flex_bytes = (fmib << 20);
+                    }
+                }
+                qwen_api_opt::g_glim_local_dflash2_enabled.store(
+                    glimmer15_dual_cfg.dflash2_enabled, std::memory_order_relaxed);
+                qwen_api_opt::g_glim_local_dflash2_block_tokens.store(
+                    glimmer15_dual_cfg.dflash2_block_tokens, std::memory_order_relaxed);
+                qwen_api_opt::g_glim_local_dflash2_p_min.store(
+                    glimmer15_dual_cfg.dflash2_p_min, std::memory_order_relaxed);
 #endif
             }
         } catch (...) {}
@@ -181,6 +199,7 @@
             }
         }
         glimmer15_dual::DualPipelineClient glimmer15_dual_client;
+        glimmer15_dual::RemoteKvVaultClient glimmer15_kv_vault_client;
         std::atomic<std::uint64_t> tail_rpc_prefill_chunks{0};
         std::atomic<std::uint64_t> tail_rpc_decode_steps{0};
         std::atomic<std::uint64_t> tail_rpc_bytes_rx{0};
@@ -352,6 +371,11 @@
                     throw std::runtime_error("Dual-PS5 Head requires non-empty pipeline_peer_host in app.json");
                 }
                 prefix_cache.bind_dual_head(&glimmer15_dual_client);
+            } else if (glimmer15_dual_cfg.role == glimmer15_dual::PipelineRole::Standalone &&
+                       !glimmer15_dual_cfg.peer_host.empty()) {
+                if (glimmer15_kv_vault_client.init(glimmer15_dual_cfg.peer_host, glimmer15_dual_cfg.peer_port)) {
+                    prefix_cache.bind_kv_vault(&glimmer15_kv_vault_client);
+                }
             }
 #endif
         }
@@ -414,6 +438,10 @@
                 {"ssd_indexed_entries", prefix_cache.stats.ssd_indexed_entries},
                 {"last_ssd_load_ms", prefix_cache.stats.last_ssd_load_ms},
                 {"last_ssd_save_ms", prefix_cache.stats.last_ssd_save_ms},
+                {"vault_hits", prefix_cache.stats.vault_hits},
+                {"vault_saves", prefix_cache.stats.vault_saves},
+                {"last_vault_load_ms", prefix_cache.stats.last_vault_load_ms},
+                {"last_vault_save_ms", prefix_cache.stats.last_vault_save_ms},
                 {"slot_count_valid", prefix_cache.valid_slot_count()},
                 {"prefix_slot_tokens", prefix_cache.latest_slot_tokens_of_kind(1)},
                 {"full_slot_tokens", prefix_cache.latest_slot_tokens_of_kind(2)},
@@ -659,11 +687,19 @@
                              (glimmer15_dual_cfg.role == glimmer15_dual::PipelineRole::Head && glimmer15_dual_cfg.dflash2_enabled)
                                  ? (std::string("dual_ps5_") + std::to_string(glimmer15_n_layers_live) + "l_" +
                                     std::to_string(std::max(0, 52 - glimmer15_n_layers_live)) + "l_iq4xs_dflash2_5l")
-                                 :
+                                 : ((glimmer15_dual_cfg.role == glimmer15_dual::PipelineRole::Standalone &&
+                                     glimmer15_dual_cfg.dflash2_enabled &&
+                                     qwen_glim_dflash2_is_ready && qwen_glim_dflash2_is_ready())
+                                        ? std::string("standalone_52l_dflash2_5l_full202k_suffix_hybrid")
+                                        :
 #endif
                              ((qwen_glim_eagle1l_is_ready && qwen_glim_eagle1l_is_ready())
                                   ? std::string("hybrid_suffix_plus_eagle1l_gpu_c3_tree")
-                                  : std::string("session_suffix_automaton_tree5_3seq_0vram"))},
+                                  : std::string("session_suffix_automaton_tree5_3seq_0vram"))
+#if QWEN_HAS_GLIMMER15_DUAL_PIPELINE
+                                   )
+#endif
+                             },
                     {"session_corpus_tokens", qwen_api_opt::glimmer15_session_drafter().corpus_size()},
                     {"eagle1l_loaded", (qwen_glim_eagle1l_is_ready ? qwen_glim_eagle1l_is_ready() : false)},
                     {"eagle_drafts", mtp_decoder.stats_.eagle_drafts},
@@ -759,6 +795,32 @@
                     {"drafted_tokens", df_st[7]},
                     {"draft_us", df_st[8]}
                 };
+                if (glimmer15_kv_vault_client.is_configured()) {
+                    glimmer15_dual::DualKvVaultStatusPayload vst{};
+                    const bool have_vst = glimmer15_kv_vault_client.get_cached_status(&vst);
+                    Json vj = {
+                        {"configured", true},
+                        {"peer_port", glimmer15_dual_cfg.peer_port},
+                        {"client_put_calls", glimmer15_kv_vault_client.put_calls.load(std::memory_order_relaxed)},
+                        {"client_put_ok", glimmer15_kv_vault_client.put_ok.load(std::memory_order_relaxed)},
+                        {"client_get_hits", glimmer15_kv_vault_client.get_hits.load(std::memory_order_relaxed)},
+                        {"client_get_misses", glimmer15_kv_vault_client.get_misses.load(std::memory_order_relaxed)},
+                        {"client_bytes_tx", glimmer15_kv_vault_client.bytes_tx.load(std::memory_order_relaxed)},
+                        {"client_bytes_rx", glimmer15_kv_vault_client.bytes_rx.load(std::memory_order_relaxed)},
+                        {"remote_status_cached", have_vst}
+                    };
+                    if (have_vst) {
+                        vj["remote_max_bytes"] = vst.max_bytes;
+                        vj["remote_used_bytes"] = vst.used_bytes;
+                        vj["remote_available_flexible_bytes"] = vst.avail_flex_bytes;
+                        vj["remote_active_slots"] = vst.active_slots;
+                        vj["remote_max_slots"] = vst.max_slots;
+                        vj["remote_put_calls"] = vst.put_calls;
+                        vj["remote_get_hits"] = vst.get_hits;
+                        vj["remote_evictions"] = vst.evictions;
+                    }
+                    ex["remote_kv_vault"] = std::move(vj);
+                }
                 if (glimmer15_dual_cfg.role != glimmer15_dual::PipelineRole::Standalone) {
                     const std::uint64_t dec_steps = glimmer15_dual_client.decode_steps.load(std::memory_order_relaxed);
                     const std::uint64_t dec_tot_us = glimmer15_dual_client.total_decode_rpc_us.load(std::memory_order_relaxed);
@@ -946,6 +1008,9 @@
                 if (qwen_glim_eagle1l_reset_kv) {
                     qwen_glim_eagle1l_reset_kv();
                 }
+                if (qwen_glim_dflash2_reset_kv) {
+                    qwen_glim_dflash2_reset_kv();
+                }
             }
 #if QWEN_HAS_GLIMMER15_DUAL_PIPELINE
             if (glimmer15_dual_cfg.role == glimmer15_dual::PipelineRole::Head &&
@@ -1038,6 +1103,8 @@
                               ? &glimmer15_dual_client
                               : nullptr
 #endif
+                        , (job->req.ps5_dflash2_block_tokens & 0xFFu) | ((job->req.ps5_dflash2_max_verify & 0xFFu) << 8u)
+                        , job->req.ps5_dflash2_p_min
                         );
                     if (!ran_target_greedy) {
                         for (std::uint32_t step = 0; step < max_out; ++step) {
@@ -1071,6 +1138,9 @@
             if (job->req.ps5_reset_session) {
                 prefix_cache.invalidate_live_kv();
                 llama_memory_clear(llama_get_memory(context), true);
+                if (qwen_glim_dflash2_reset_kv) {
+                    qwen_glim_dflash2_reset_kv();
+                }
 #if QWEN_HAS_GLIMMER15_DUAL_PIPELINE
                 if (glimmer15_dual_cfg.role == glimmer15_dual::PipelineRole::Head) {
                     (void)glimmer15_dual_client.kv_clear(true);
@@ -1080,6 +1150,8 @@
 #if QWEN_HAS_GLIMMER15_DUAL_PIPELINE
             if (glimmer15_dual_cfg.role == glimmer15_dual::PipelineRole::Head) {
                 (void)glimmer15_dual_client.ping_tail_status();
+            } else if (glimmer15_kv_vault_client.is_configured()) {
+                (void)glimmer15_kv_vault_client.ping_status();
             }
 #endif
 #else
@@ -1136,6 +1208,11 @@
             bool changed = false;
             if (prefix_cache.persist_one_dirty_slot_if_any()) {
                 changed = true;
+#if defined(GLIMMER15_NATIVE_TITLE) && QWEN_HAS_GLIMMER15_DUAL_PIPELINE
+                if (glimmer15_kv_vault_client.is_configured()) {
+                    (void)glimmer15_kv_vault_client.ping_status();
+                }
+#endif
             }
             if (qwen_p4_prewarm_enabled && qwen_app_moe_save_residency) {
                 std::uint32_t act_s = 0, occ_s = 0, pw_s = 0, pw_prim = 0, pw_part = 0;

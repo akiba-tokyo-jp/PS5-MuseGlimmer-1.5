@@ -272,15 +272,16 @@ void main() {
         const uint col = gl_WorkGroupID.y;
         if (wg >= 64u || col >= p.n_cols) return;
 
-        const uint gtid   = wg * 256u + tid;
-        const uint s_base = p.src0_off + col * p.nrows;
+        const uint gtid     = wg * 256u + tid;
+        const uint s_base   = p.src0_off + col * p.nrows;
         const uint out_base = p.dst0_off + (col * 64u + wg) * 32u;
+        const uint max_j    = min(13u, (p.nrows + 16383u) >> 14u);
         uint used_mask = 0u;
         [[dont_unroll]] for (uint pick = 0u; pick < 16u; ++pick) {
             float my_best = -1.0e30f;
             uint  my_id   = 0xFFFFFFFFu;
             uint  my_slot = 0u;
-            [[dont_unroll]] for (uint j = 0u; j < 13u; ++j) {
+            [[dont_unroll]] for (uint j = 0u; j < max_j; ++j) {
                 const uint vid = gtid + (j << 14u);
                 if (vid < p.nrows && (used_mask & (1u << j)) == 0u) {
                     const float v = b0[s_base + vid];
@@ -298,8 +299,15 @@ void main() {
                 used_mask |= (1u << my_slot);
             }
             if (tid == 0u) {
+                uint out_tok = w_id;
+                if (p.flags != 0u && w_id < p.nrows) {
+                    const uint cgrp     = w_id >> 2u;
+                    const uint pair_u32 = w_u32[p.w0_u32_off + (cgrp >> 1u)];
+                    const uint real_grp = (pair_u32 >> ((cgrp & 1u) << 4u)) & 0xFFFFu;
+                    out_tok = (real_grp << 2u) | (w_id & 3u);
+                }
                 d_u32[out_base + 2u * pick + 0u] = floatBitsToUint(w_val);
-                d_u32[out_base + 2u * pick + 1u] = w_id;
+                d_u32[out_base + 2u * pick + 1u] = out_tok;
             }
         }
         return;

@@ -78,11 +78,31 @@ void main() {
 
     const uint lane       = gl_SubgroupInvocationID;
     const uint wave_id    = gl_SubgroupID;
+#if MAX_COLS == 4
+    uint row_wg   = gl_WorkGroupID.x;
+    uint col_base = 0u;
+    if (p.n_cols > 4u) {
+        if (p.n_cols <= 8u) {
+            col_base = (row_wg & 1u) << 2u;
+            row_wg >>= 1u;
+        } else {
+            const uint ncb = (p.n_cols + 3u) >> 2u;
+            col_base = (row_wg % ncb) << 2u;
+            row_wg /= ncb;
+        }
+    }
+    const uint row4_group = row_wg * 4u + wave_id;
+    const uint first_row  = row4_group * 4u;
+    if (first_row >= p.nrows || col_base >= p.n_cols) {
+        return;
+    }
+#else
     const uint row4_group = gl_WorkGroupID.x * 4u + wave_id;
     const uint first_row  = row4_group * 4u;
     if (first_row >= p.nrows) {
         return;
     }
+#endif
 
     const uint n_pairs  = p.ncols >> 9u;
     const uint itid32   = lane & 31u;
@@ -103,6 +123,12 @@ void main() {
     [[unroll]] for (uint r = 0u; r < 4u; ++r) {
         acc[r] = 0.0f;
     }
+#elif MAX_COLS == 4
+    vec4 acc[4];
+    [[unroll]] for (uint c = 0u; c < 4u; ++c) {
+        acc[c] = vec4(0.0f);
+    }
+    const uint active_cols = min(p.n_cols - col_base, 4u);
 #else
     vec4 acc[MAX_COLS];
     [[unroll]] for (uint c = 0u; c < uint(MAX_COLS); ++c) {
@@ -175,7 +201,21 @@ void main() {
         b0 *= eval_sigmoid4(data_g_v4[p.g_v4_off + b_v4_idx]);
         b1 *= eval_sigmoid4(data_g_v4[p.g_v4_off + b_v4_idx + b1_off]);
 #endif
-#else
+#elif MAX_COLS == 4
+        vec4 b0[4];
+        vec4 b1[4];
+        [[unroll]] for (uint c = 0u; c < 4u; ++c) {
+            const uint c_eff = col_base + min(c, active_cols - 1u);
+            const uint base  = p.x_v4_off + c_eff * p.x_v4_stride + b_v4_idx;
+            b0[c] = data_b_v4[base];
+            b1[c] = data_b_v4[base + b1_off];
+#if defined(HAS_GATE)
+            const uint gbase = p.g_v4_off + c_eff * p.g_v4_stride + b_v4_idx;
+            b0[c] *= eval_sigmoid4(data_g_v4[gbase]);
+            b1[c] *= eval_sigmoid4(data_g_v4[gbase + b1_off]);
+#endif
+        }
+#elif MAX_COLS < 8
         vec4 b0[MAX_COLS];
         vec4 b1[MAX_COLS];
         [[unroll]] for (uint c = 0u; c < uint(MAX_COLS); ++c) {
@@ -191,6 +231,53 @@ void main() {
         }
 #endif
 
+#if MAX_COLS >= 8
+        vec4 w0_arr[4];
+        vec4 w1_arr[4];
+        [[unroll]] for (uint r = 0u; r < 4u; ++r) {
+#if defined(GLIM_IQ2_XS)
+            const uint qs = q_arr[r];
+            const uint sign = qs >> 9u;
+            const uint sign7 = bitCount(sign);
+            const uvec2 grid = ps5_iq2_grid[qs & 511u];
+            const uvec4 f0 = floatBitsToUint(vec4(unpack8(grid.x)));
+            const uvec4 f1 = floatBitsToUint(vec4(unpack8(grid.y)));
+            const vec4 g0 = uintBitsToFloat(f0 ^ ((uvec4(sign, sign >> 1u, sign >> 2u, sign >> 3u) & 1u) << 31u));
+            const vec4 g1 = uintBitsToFloat(f1 ^ ((uvec4(sign >> 4u, sign >> 5u, sign >> 6u, sign7) & 1u) << 31u));
+#elif defined(GLIM_IQ3_XXS)
+            const uint q16 = q_arr[r];
+            const uint sign = bitfieldExtract(ss_arr[r], 7 * int(itid32 & 3u), 7);
+            const uint sign7 = bitCount(sign);
+            const uvec4 f0 = floatBitsToUint(vec4(unpack8(ps5_iq3_grid[q16 & 0xFFu])));
+            const uvec4 f1 = floatBitsToUint(vec4(unpack8(ps5_iq3_grid[q16 >> 8u])));
+            const vec4 g0 = uintBitsToFloat(f0 ^ ((uvec4(sign, sign >> 1u, sign >> 2u, sign >> 3u) & 1u) << 31u));
+            const vec4 g1 = uintBitsToFloat(f1 ^ ((uvec4(sign >> 4u, sign >> 5u, sign >> 6u, sign7) & 1u) << 31u));
+#elif defined(DATA_A_IQ4_XS)
+            const uint w = q_arr[r];
+            const u8vec4 q0 = unpack8(w & 0x0F0F0F0Fu);
+            const u8vec4 q1 = unpack8((w >> 4u) & 0x0F0F0F0Fu);
+            const vec4 g0 = vec4(iq4nl_val(uint(q0.x)), iq4nl_val(uint(q0.y)), iq4nl_val(uint(q0.z)), iq4nl_val(uint(q0.w)));
+            const vec4 g1 = vec4(iq4nl_val(uint(q1.x)), iq4nl_val(uint(q1.y)), iq4nl_val(uint(q1.z)), iq4nl_val(uint(q1.w)));
+#endif
+            w0_arr[r] = g0 * db_arr[r];
+            w1_arr[r] = g1 * db_arr[r];
+        }
+        [[unroll]] for (uint c = 0u; c < uint(MAX_COLS); ++c) {
+            if (c < active_cols) {
+                const uint base = p.x_v4_off + c * p.x_v4_stride + b_v4_idx;
+                vec4 b0_c = data_b_v4[base];
+                vec4 b1_c = data_b_v4[base + b1_off];
+#if defined(HAS_GATE)
+                const uint gbase = p.g_v4_off + c * p.g_v4_stride + b_v4_idx;
+                b0_c *= eval_sigmoid4(data_g_v4[gbase]);
+                b1_c *= eval_sigmoid4(data_g_v4[gbase + b1_off]);
+#endif
+                [[unroll]] for (uint r = 0u; r < 4u; ++r) {
+                    acc[c][r] += dot(b0_c, w0_arr[r]) + dot(b1_c, w1_arr[r]);
+                }
+            }
+        }
+#else
         [[unroll]] for (uint r = 0u; r < 4u; ++r) {
 #if defined(GLIM_IQ2_XS)
             const uint qs = q_arr[r];
@@ -225,17 +312,20 @@ void main() {
             const uint w = q_arr[r];
             const u8vec4 q0 = unpack8(w & 0x0F0F0F0Fu);
             const u8vec4 q1 = unpack8((w >> 4u) & 0x0F0F0F0Fu);
-            const vec4 g0 = vec4(iq4nl_val(uint(q0.x)), iq4nl_val(uint(q0.y)), iq4nl_val(uint(q0.z)), iq4nl_val(uint(q0.w)));
-            const vec4 g1 = vec4(iq4nl_val(uint(q1.x)), iq4nl_val(uint(q1.y)), iq4nl_val(uint(q1.z)), iq4nl_val(uint(q1.w)));
+            vec4 g0 = vec4(iq4nl_val(uint(q0.x)), iq4nl_val(uint(q0.y)), iq4nl_val(uint(q0.z)), iq4nl_val(uint(q0.w)));
+            vec4 g1 = vec4(iq4nl_val(uint(q1.x)), iq4nl_val(uint(q1.y)), iq4nl_val(uint(q1.z)), iq4nl_val(uint(q1.w)));
 #endif
 #if MAX_COLS == 1
             acc[r] = fma(db_arr[r], dot(b0, g0) + dot(b1, g1), acc[r]);
 #else
+            g0 *= db_arr[r];
+            g1 *= db_arr[r];
             [[unroll]] for (uint c = 0u; c < uint(MAX_COLS); ++c) {
-                acc[c][r] = fma(db_arr[r], dot(b0[c], g0) + dot(b1[c], g1), acc[c][r]);
+                acc[c][r] += dot(b0[c], g0) + dot(b1[c], g1);
             }
 #endif
         }
+#endif
     }
 
 #if MAX_COLS == 1
@@ -243,6 +333,17 @@ void main() {
         const float s = subgroupAdd(acc[r]);
         if (lane == 0u) {
             data_d[p.d_off + first_row + r] = s;
+        }
+    }
+#elif MAX_COLS == 4
+    [[unroll]] for (uint c = 0u; c < 4u; ++c) {
+        if (c < active_cols) {
+            [[unroll]] for (uint r = 0u; r < 4u; ++r) {
+                const float s = subgroupAdd(acc[c][r]);
+                if (lane == 0u) {
+                    data_d[p.d_off + (col_base + c) * p.d_stride + first_row + r] = s;
+                }
+            }
         }
     }
 #else

@@ -387,6 +387,7 @@ def stage_glimmer15_runtime(
     eagle1l_bundle_path: Path | None = None,
     dflash2_bundle_path: Path | None = None,
     context_tokens: int | None = None,
+    prefill_tokens: int | None = None,
     pipeline_role: str | None = None,
     pipeline_rpc_port: int | None = None,
     pipeline_peer_host: str | None = None,
@@ -394,6 +395,7 @@ def stage_glimmer15_runtime(
     dflash2_enabled: bool | None = None,
     dflash2_block_tokens: int | None = None,
     dflash2_p_min: float | None = None,
+    kv_vault_max_mib: int | None = None,
     enable_live_console_policy: bool = False,
     run_id: str | None = None,
 ) -> dict:
@@ -450,8 +452,12 @@ def stage_glimmer15_runtime(
         if not (256 <= context_tokens <= 262144):
             raise ValueError("context_tokens must lie in [256, 262144]")
         staged_app_cfg["context_tokens"] = context_tokens
+    if prefill_tokens is not None:
+        if not (1 <= prefill_tokens <= 512):
+            raise ValueError("prefill_tokens must lie in [1, 512]")
+        staged_app_cfg["prefill_tokens"] = int(prefill_tokens)
     if pipeline_role is not None:
-        if pipeline_role not in ("standalone", "head", "tail"):
+        if pipeline_role not in ("standalone", "head", "tail", "kv_vault"):
             raise ValueError(f"Invalid pipeline_role: {pipeline_role}")
         staged_app_cfg["pipeline_role"] = pipeline_role
     if pipeline_rpc_port is not None:
@@ -468,6 +474,10 @@ def stage_glimmer15_runtime(
         staged_app_cfg["dflash2_block_tokens"] = int(dflash2_block_tokens)
     if dflash2_p_min is not None:
         staged_app_cfg["dflash2_p_min"] = float(dflash2_p_min)
+    if kv_vault_max_mib is not None:
+        if not (64 <= kv_vault_max_mib <= 7168):
+            raise ValueError("kv_vault_max_mib must lie in [64, 7168]")
+        staged_app_cfg["kv_vault_max_mib"] = int(kv_vault_max_mib)
 
     for asset in ("index.html", "app.js", "style.css"):
         shutil.copy2(ROOT / "web" / asset, web_dst / asset)
@@ -596,12 +606,14 @@ def main() -> None:
     parser.add_argument("--eagle1l-bundle", type=Path, default=None, help="Optional MGEAG1L1 glimmer15-eagle1l.bin path")
     parser.add_argument("--dflash2-bundle", type=Path, default=None, help="Optional MGDFL251 glimmer15-dflash2-5l.bin path")
     parser.add_argument("--context-tokens", type=int, default=None, help="Optional context_tokens override [256..262144]")
-    parser.add_argument("--pipeline-role", choices=("standalone", "head", "tail"), default=None)
+    parser.add_argument("--prefill-tokens", type=int, default=None, help="Optional prefill_tokens override [1..512]")
+    parser.add_argument("--pipeline-role", choices=("standalone", "head", "tail", "kv_vault"), default=None)
     parser.add_argument("--pipeline-rpc-port", type=int, default=None)
     parser.add_argument("--pipeline-peer-host", default=None)
     parser.add_argument("--pipeline-peer-port", type=int, default=None)
     parser.add_argument("--dflash2-block-tokens", type=int, default=None)
     parser.add_argument("--dflash2-p-min", type=float, default=None)
+    parser.add_argument("--kv-vault-max-mib", type=int, default=None)
     parser.add_argument(
         "--enable-live-console-policy",
         action="store_true",
@@ -620,12 +632,14 @@ def main() -> None:
         eagle1l_bundle_path=args.eagle1l_bundle,
         dflash2_bundle_path=args.dflash2_bundle,
         context_tokens=args.context_tokens,
+        prefill_tokens=args.prefill_tokens,
         pipeline_role=args.pipeline_role,
         pipeline_rpc_port=args.pipeline_rpc_port,
         pipeline_peer_host=args.pipeline_peer_host,
         pipeline_peer_port=args.pipeline_peer_port,
         dflash2_block_tokens=args.dflash2_block_tokens,
         dflash2_p_min=args.dflash2_p_min,
+        kv_vault_max_mib=args.kv_vault_max_mib,
         enable_live_console_policy=args.enable_live_console_policy,
         run_id=args.run_id,
     )

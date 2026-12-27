@@ -226,6 +226,136 @@ int main() {
     fp48.device_weights = 8810663936ull;
     assert(mb.device_requirement(fp48) == 8810663936ull + (1280ull << 20));
 
+    // 5. Verify Gigabit Remote 128K Prefix KV Cache Vault daemon (PUT / GET / prefix-probe / LRU eviction / HTTP status)
+    assert(parse_pipeline_role("kv_vault") == PipelineRole::KvVault);
+    assert(std::string(pipeline_role_name(PipelineRole::KvVault)) == "kv_vault");
+
+    std::atomic<bool> vault_stop{false};
+    std::atomic<bool> vault_ready{false};
+    int vault_http_port = 0;
+    int vault_rpc_port  = 0;
+    static std::atomic<uint64_t> mock_flex_avail{(4096ull << 20)};
+    auto mock_flex_fn = +[]() noexcept -> uint64_t {
+        return mock_flex_avail.load(std::memory_order_relaxed);
+    };
+
+    // 6 MiB vault budget (2 MiB granularity -> holds at most 3 slots of <= 2 MiB each before LRU eviction)
+    std::thread vault_thr([&]() {
+        (void)run_remote_kv_vault_daemon(
+            0, 0,
+            (6ull << 20),
+            (1024ull << 20),
+            mock_flex_fn,
+            &vault_stop,
+            &vault_http_port,
+            &vault_rpc_port,
+            &vault_ready);
+    });
+    while (!vault_ready.load(std::memory_order_acquire)) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(2));
+    }
+    assert(vault_http_port > 0 && vault_rpc_port > 0);
+
+    RemoteKvVaultClient vclient;
+    assert(vclient.init("127.0.0.1", vault_rpc_port));
+    DualKvVaultStatusPayload vst{};
+    assert(vclient.ping_status(&vst));
+    assert(vst.max_bytes == (6ull << 20) && vst.active_slots == 0u);
+
+    auto make_blob = [](uint8_t tag, size_t len) {
+        std::vector<uint8_t> b(len);
+        for (size_t i = 0; i < len; ++i) b[i] = uint8_t((tag + i * 17u) & 0xFFu);
+        return b;
+    };
+    const auto b0 = make_blob(0x10, 300000);
+    const auto b1 = make_blob(0x20, 450000);
+    const auto b2 = make_blob(0x30, 500000);
+    const auto b3 = make_blob(0x40, 350000);
+
+    auto put_vec = [&](uint32_t slot_id, const std::vector<uint8_t> & v) {
+        const void * ptrs[2] = { v.data(), v.data() + 128 };
+        const size_t lens[2] = { 128u, v.size() - 128u };
+        return vclient.put_slot_segments(slot_id, ptrs, lens, 2u);
+    };
+    assert(put_vec(0u, b0));
+    assert(put_vec(1u, b1));
+    assert(put_vec(2u, b2));
+
+    // Touch slot 0 via zero-copy get_slot_segments so slot 1 becomes the oldest LRU entry
+    std::vector<uint8_t> rx0_a(128), rx0_b(b0.size() - 128);
+    void * dptrs[2] = { rx0_a.data(), rx0_b.data() };
+    const size_t dlens[2] = { rx0_a.size(), rx0_b.size() };
+    assert(vclient.get_slot_segments(0u, dptrs, dlens, 2u));
+    assert(std::memcmp(rx0_a.data(), b0.data(), 128) == 0);
+    assert(std::memcmp(rx0_b.data(), b0.data() + 128, b0.size() - 128) == 0);
+
+    // Putting slot 3 (4th 2 MiB-aligned slot into 6 MiB vault) must LRU-evict slot 1 while preserving slot 0 and slot 2!
+    assert(put_vec(3u, b3));
+    assert(vclient.ping_status(&vst));
+    assert(vst.active_slots == 3u && vst.evictions == 1ull);
+
+    std::vector<uint8_t> probe;
+    size_t full_sz = 0u;
+    assert(!vclient.get_slot_prefix(1u, 64u, probe, &full_sz)); // slot 1 evicted
+    assert(vclient.get_slot_prefix(3u, 64u, probe, &full_sz));
+    assert(probe.size() == 64u && full_sz == b3.size());
+    assert(std::memcmp(probe.data(), b3.data(), 64u) == 0);
+
+    // Verify HTTP /api/status responder on vault_http_port
+    const int hcfd = connect_tcp_nodelay("127.0.0.1", vault_http_port);
+    assert(hcfd >= 0);
+    const char hreq[] = "GET /api/status HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n";
+    assert(send_all_exact(hcfd, hreq, sizeof(hreq) - 1u));
+    std::string hresp;
+    char hbuf[1024];
+    for (;;) {
+        const ssize_t r = ::recv(hcfd, hbuf, sizeof(hbuf), 0);
+        if (r <= 0) break;
+        hresp.append(hbuf, static_cast<size_t>(r));
+    }
+    ::close(hcfd);
+    assert(hresp.find("\"pipeline_role\":\"kv_vault\"") != std::string::npos);
+    assert(hresp.find("\"active_slots\":3") != std::string::npos);
+
+    vclient.shutdown();
+    vault_stop.store(true, std::memory_order_release);
+    vault_thr.join();
+
+    // 7. Large (> 4 MiB SO_SNDBUF) 10 MiB Multi-Segment Blob Streaming over Single-Thread Event Loop
+    std::atomic<bool> big_stop{false};
+    std::atomic<bool> big_ready{false};
+    int big_http_port = 0;
+    int big_rpc_port  = 0;
+    std::thread big_thr([&]() {
+        (void)run_remote_kv_vault_daemon(
+            0, 0,
+            (32ull << 20),
+            (512ull << 20),
+            mock_flex_fn,
+            &big_stop,
+            &big_http_port,
+            &big_rpc_port,
+            &big_ready);
+    });
+    while (!big_ready.load(std::memory_order_acquire)) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(2));
+    }
+    RemoteKvVaultClient big_client;
+    assert(big_client.init("127.0.0.1", big_rpc_port));
+    const auto big_blob = make_blob(0x5A, 10u * 1024u * 1024u + 321u);
+    const void * bptrs[2] = { big_blob.data(), big_blob.data() + 4096u };
+    const size_t blens[2] = { 4096u, big_blob.size() - 4096u };
+    assert(big_client.put_slot_segments(7u, bptrs, blens, 2u));
+    std::vector<uint8_t> big_rx_a(4096u), big_rx_b(big_blob.size() - 4096u);
+    void * bdptrs[2] = { big_rx_a.data(), big_rx_b.data() };
+    const size_t bdlens[2] = { big_rx_a.size(), big_rx_b.size() };
+    assert(big_client.get_slot_segments(7u, bdptrs, bdlens, 2u));
+    assert(std::memcmp(big_rx_a.data(), big_blob.data(), 4096u) == 0);
+    assert(std::memcmp(big_rx_b.data(), big_blob.data() + 4096u, big_blob.size() - 4096u) == 0);
+    big_client.shutdown();
+    big_stop.store(true, std::memory_order_release);
+    big_thr.join();
+
     return 0;
 }
 """

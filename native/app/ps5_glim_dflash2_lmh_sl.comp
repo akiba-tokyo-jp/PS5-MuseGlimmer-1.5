@@ -1,0 +1,207 @@
+// SPDX-License-Identifier: MIT
+// PS5 gfx1013 4-Wave64 (256-thread, 4 shortlisted row4_groups = 16 vocab rows/WG) Coalesced SOA4
+// Indexed Shortlist LM Head for 5-Layer DFlash-2 Block-Diffusion Drafter (IQ3_XXS & IQ4_XS).
+// Supports K = 1..15 draft columns via consecutive-WG 4-column swizzle (2 WGs/WGP occupancy, GL2 weight reuse).
+#version 450
+#extension GL_EXT_control_flow_attributes : enable
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_8bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int32 : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+
+#if defined(DATA_A_IQ3_XXS)
+#define GLIM_IQ3_XXS 1
+#undef DATA_A_IQ3_XXS
+#endif
+
+#define FLOAT_TYPE float
+#include "types.glsl"
+#if defined(GLIM_IQ3_XXS)
+#define PS5_GLIM_DECODE_LDS_LUT 1
+#include "ps5_glim_iq2_lut.glsl"
+#endif
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant) uniform Parameters {
+    uint ncols;        // 6656
+    uint n_groups;     // active row4_groups (8192 .. 12288)
+    uint n_cols;       // K = B - 1 (1 .. 15)
+    uint x_v4_off;     // vec4 offset of normed draft hidden states [6656, K]
+    uint x_v4_stride;  // 6656 / 4 = 1664
+    uint grp_u32_off;  // uint32 offset of packed uint16 row4_group IDs in WorkBuf
+    uint d_off;        // float offset of compact logits [4 * n_groups, K] in WorkBuf
+} p;
+
+layout(binding = 0) readonly  buffer ABuf    { uint  a_u32[];     };
+layout(binding = 1) readonly  buffer XBuf4   { vec4  data_b_v4[]; };
+layout(binding = 2) readonly  buffer GrpBuf  { uint  grp_u32[];   };
+layout(binding = 3) writeonly buffer DstBuf  { float data_d[];    };
+#if defined(GLIM_IQ3_XXS)
+layout(binding = 4) readonly  buffer LutBuf4 { uvec4 lut4[];      };
+#endif
+
+#if defined(DATA_A_IQ4_XS)
+float iq4nl_val(const uint idx) {
+    const uvec4 lut = uvec4(0xBFAD9881u, 0xF6EADDCFu, 0x26190D01u, 0x71594535u);
+    return float(bitfieldExtract(int(lut[idx >> 2u]), int((idx & 3u) << 3u), 8));
+}
+#endif
+
+void main() {
+    const uint tid = gl_LocalInvocationID.x;
+#if defined(GLIM_IQ3_XXS)
+    load_ps5_iq3_lds_64(tid, (tid < 64u) ? lut4[tid] : uvec4(0u));
+#endif
+
+    const uint lane    = gl_SubgroupInvocationID;
+    const uint wave_id = gl_SubgroupID;
+
+    uint row_wg   = gl_WorkGroupID.x;
+    uint col_base = 0u;
+    if (p.n_cols > 4u) {
+        if (p.n_cols <= 8u) {
+            col_base = (row_wg & 1u) << 2u;
+            row_wg >>= 1u;
+        } else {
+            const uint ncb = (p.n_cols + 3u) >> 2u;
+            col_base = (row_wg % ncb) << 2u;
+            row_wg /= ncb;
+        }
+    }
+
+    const uint compact_group = row_wg * 4u + wave_id;
+    if (compact_group >= p.n_groups || col_base >= p.n_cols) {
+        return;
+    }
+
+    const uint pair_u32   = grp_u32[p.grp_u32_off + (compact_group >> 1u)];
+    const uint row4_group = (pair_u32 >> ((compact_group & 1u) << 4u)) & 0xFFFFu;
+    if ((row4_group << 2u) >= 202048u) {
+        const uint active_zero = min(p.n_cols - col_base, 4u);
+        const uint d_stride_z  = p.n_groups * 4u;
+        if (lane == 0u) {
+            [[unroll]] for (uint c = 0u; c < 4u; ++c) {
+                if (c < active_zero) {
+                    [[unroll]] for (uint r = 0u; r < 4u; ++r) {
+                        data_d[p.d_off + (col_base + c) * d_stride_z + compact_group * 4u + r] = -1.0e30f;
+                    }
+                }
+            }
+        }
+        return;
+    }
+
+    const uint n_pairs = p.ncols >> 9u;
+    const uint itid32  = lane & 31u;
+    const uint ix2     = lane >> 5u;
+    const uint ib32    = itid32 >> 2u;
+#if defined(GLIM_IQ3_XXS)
+    const uint row4_u32_base = row4_group * n_pairs * 196u;
+#elif defined(DATA_A_IQ4_XS)
+    const uint row4_u32_base = row4_group * n_pairs * 272u;
+#endif
+
+    vec4 acc[4];
+    [[unroll]] for (uint c = 0u; c < 4u; ++c) {
+        acc[c] = vec4(0.0f);
+    }
+    const uint active_cols = min(p.n_cols - col_base, 4u);
+
+    for (uint p_idx = 0u; p_idx < n_pairs; ++p_idx) {
+        float db_arr[4];
+        uint  q_arr[4];
+#if defined(GLIM_IQ3_XXS)
+        uint ss_arr[4];
+        const uint tbase   = row4_u32_base + p_idx * 196u;
+        const uint q01     = a_u32[tbase + 2u * lane + 0u];
+        const uint q23     = a_u32[tbase + 2u * lane + 1u];
+        const uint ss_base = tbase + 128u + (ix2 * 8u + ib32) * 4u;
+        [[unroll]] for (uint r = 0u; r < 4u; ++r) {
+            ss_arr[r] = a_u32[ss_base + r];
+        }
+        const vec2 d01 = unpackHalf2x16(a_u32[tbase + 192u + 2u * ix2 + 0u]);
+        const vec2 d23 = unpackHalf2x16(a_u32[tbase + 192u + 2u * ix2 + 1u]);
+        q_arr[0] = q01 & 0xFFFFu;
+        q_arr[1] = q01 >> 16u;
+        q_arr[2] = q23 & 0xFFFFu;
+        q_arr[3] = q23 >> 16u;
+        db_arr[0] = d01.x * 0.5f * (0.5f + float(ss_arr[0] >> 28u));
+        db_arr[1] = d01.y * 0.5f * (0.5f + float(ss_arr[1] >> 28u));
+        db_arr[2] = d23.x * 0.5f * (0.5f + float(ss_arr[2] >> 28u));
+        db_arr[3] = d23.y * 0.5f * (0.5f + float(ss_arr[3] >> 28u));
+#elif defined(DATA_A_IQ4_XS)
+        const uint tbase = row4_u32_base + p_idx * 272u;
+        [[unroll]] for (uint r = 0u; r < 4u; ++r) {
+            q_arr[r]        = a_u32[tbase + 4u * lane + r];
+            const uint dsh  = a_u32[tbase + 256u + 4u * ix2 + r];
+            const uint sl32 = a_u32[tbase + 264u + 4u * ix2 + r];
+            const float d_r = unpackHalf2x16(dsh & 0xFFFFu).x;
+            const uint  sh  = (dsh  >> (16u + 2u * ib32)) & 3u;
+            const uint  sl  = (sl32 >> (4u * ib32)) & 0xFu;
+            db_arr[r] = d_r * float(int(sl | (sh << 4u)) - 32);
+        }
+#endif
+
+#if defined(DATA_A_IQ4_XS)
+        const uint b_v4_idx = (p_idx << 7u) + (ix2 << 6u) + (ib32 << 3u) + (itid32 & 3u);
+        const uint b1_off   = 4u;
+#else
+        const uint b_v4_idx = (p_idx << 7u) + (ix2 << 6u) + (itid32 << 1u);
+        const uint b1_off   = 1u;
+#endif
+        vec4 b0[4];
+        vec4 b1[4];
+        [[unroll]] for (uint c = 0u; c < 4u; ++c) {
+            const uint c_eff = col_base + min(c, active_cols - 1u);
+            const uint base  = p.x_v4_off + c_eff * p.x_v4_stride + b_v4_idx;
+            b0[c] = data_b_v4[base];
+            b1[c] = data_b_v4[base + b1_off];
+        }
+
+        [[unroll]] for (uint r = 0u; r < 4u; ++r) {
+#if defined(GLIM_IQ3_XXS)
+            const uint q16   = q_arr[r];
+            const uint sign  = bitfieldExtract(ss_arr[r], 7 * int(itid32 & 3u), 7);
+            const uint sign7 = bitCount(sign);
+            vec4 g0 = vec4(unpack8(ps5_iq3_grid[q16 & 0xFFu]));
+            vec4 g1 = vec4(unpack8(ps5_iq3_grid[q16 >> 8u]));
+            g0 = vec4((sign & 1u) != 0u ? -g0.x : g0.x,
+                      (sign & 2u) != 0u ? -g0.y : g0.y,
+                      (sign & 4u) != 0u ? -g0.z : g0.z,
+                      (sign & 8u) != 0u ? -g0.w : g0.w);
+            g1 = vec4((sign & 16u) != 0u ? -g1.x : g1.x,
+                      (sign & 32u) != 0u ? -g1.y : g1.y,
+                      (sign & 64u) != 0u ? -g1.z : g1.z,
+                      (sign7 & 1u) != 0u ? -g1.w : g1.w);
+#elif defined(DATA_A_IQ4_XS)
+            const uint w = q_arr[r];
+            const u8vec4 q0 = unpack8(w & 0x0F0F0F0Fu);
+            const u8vec4 q1 = unpack8((w >> 4u) & 0x0F0F0F0Fu);
+            const vec4 g0 = vec4(iq4nl_val(uint(q0.x)), iq4nl_val(uint(q0.y)), iq4nl_val(uint(q0.z)), iq4nl_val(uint(q0.w)));
+            const vec4 g1 = vec4(iq4nl_val(uint(q1.x)), iq4nl_val(uint(q1.y)), iq4nl_val(uint(q1.z)), iq4nl_val(uint(q1.w)));
+#endif
+            [[unroll]] for (uint c = 0u; c < 4u; ++c) {
+                acc[c][r] = fma(db_arr[r], dot(b0[c], g0) + dot(b1[c], g1), acc[c][r]);
+            }
+        }
+    }
+
+    const uint d_stride = p.n_groups * 4u;
+    const uint first_compact_row = compact_group * 4u;
+    const uint first_real_row    = row4_group << 2u;
+    [[unroll]] for (uint c = 0u; c < 4u; ++c) {
+        if (c < active_cols) {
+            [[unroll]] for (uint r = 0u; r < 4u; ++r) {
+                float s = subgroupAdd(acc[c][r]);
+                if (first_real_row + r >= 202048u) {
+                    s = -1.0e30f;
+                }
+                if (lane == 0u) {
+                    data_d[p.d_off + (col_base + c) * d_stride + first_compact_row + r] = s;
+                }
+            }
+        }
+    }
+}

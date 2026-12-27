@@ -60,10 +60,29 @@ void main() {
 
     const uint lane    = gl_SubgroupInvocationID;
     const uint wave_id = gl_SubgroupID;
+#if MAX_COLS == 4
+    uint row_wg   = gl_WorkGroupID.x;
+    uint col_base = 0u;
+    if (p.n_cols > 4u) {
+        if (p.n_cols <= 8u) {
+            col_base = (row_wg & 1u) << 2u;
+            row_wg >>= 1u;
+        } else {
+            const uint ncb = (p.n_cols + 3u) >> 2u;
+            col_base = (row_wg % ncb) << 2u;
+            row_wg /= ncb;
+        }
+    }
+    const uint v_row = (row_wg * 4u + wave_id) * 4u;
+    if (v_row >= 8704u || col_base >= p.n_cols) {
+        return;
+    }
+#else
     const uint v_row   = (gl_WorkGroupID.x * 4u + wave_id) * 4u;
     if (v_row >= 8704u) {
         return;
     }
+#endif
 
     uint mat_sel = 0u;
     uint local_row = v_row;
@@ -103,6 +122,12 @@ void main() {
         acc[r] = 0.0f;
     }
     const uint active_cols = 1u;
+#elif MAX_COLS == 4
+    vec4 acc[4];
+    [[unroll]] for (uint c = 0u; c < 4u; ++c) {
+        acc[c] = vec4(0.0f);
+    }
+    const uint active_cols = min(p.n_cols - col_base, 4u);
 #else
     vec4 acc[MAX_COLS];
     [[unroll]] for (uint c = 0u; c < uint(MAX_COLS); ++c) {
@@ -201,7 +226,16 @@ void main() {
 #if MAX_COLS == 1
         const vec4 b0 = data_b_v4[p.x_v4_off + b_v4_idx];
         const vec4 b1 = data_b_v4[p.x_v4_off + b_v4_idx + b1_off];
-#else
+#elif MAX_COLS == 4
+        vec4 b0[4];
+        vec4 b1[4];
+        [[unroll]] for (uint c = 0u; c < 4u; ++c) {
+            const uint c_eff = col_base + min(c, active_cols - 1u);
+            const uint base  = p.x_v4_off + c_eff * p.x_v4_stride + b_v4_idx;
+            b0[c] = data_b_v4[base];
+            b1[c] = data_b_v4[base + b1_off];
+        }
+#elif MAX_COLS < 8
         vec4 b0[MAX_COLS];
         vec4 b1[MAX_COLS];
         [[unroll]] for (uint c = 0u; c < uint(MAX_COLS); ++c) {
@@ -212,6 +246,39 @@ void main() {
         }
 #endif
 
+#if MAX_COLS >= 8
+        vec4 w0_arr[4];
+        vec4 w1_arr[4];
+        [[unroll]] for (uint r = 0u; r < 4u; ++r) {
+#if defined(GLIM_IQ3_XXS)
+            const uint q16 = q_arr[r];
+            const uint sign = bitfieldExtract(ss_arr[r], 7 * int(itid32 & 3u), 7);
+            const uint sign7 = bitCount(sign);
+            const uvec4 f0 = floatBitsToUint(vec4(unpack8(ps5_iq3_grid[q16 & 0xFFu])));
+            const uvec4 f1 = floatBitsToUint(vec4(unpack8(ps5_iq3_grid[q16 >> 8u])));
+            const vec4 g0 = uintBitsToFloat(f0 ^ ((uvec4(sign, sign >> 1u, sign >> 2u, sign >> 3u) & 1u) << 31u));
+            const vec4 g1 = uintBitsToFloat(f1 ^ ((uvec4(sign >> 4u, sign >> 5u, sign >> 6u, sign7) & 1u) << 31u));
+#elif defined(DATA_A_IQ4_XS)
+            const uint w = q_arr[r];
+            const u8vec4 q0 = unpack8(w & 0x0F0F0F0Fu);
+            const u8vec4 q1 = unpack8((w >> 4u) & 0x0F0F0F0Fu);
+            const vec4 g0 = vec4(iq4nl_val(uint(q0.x)), iq4nl_val(uint(q0.y)), iq4nl_val(uint(q0.z)), iq4nl_val(uint(q0.w)));
+            const vec4 g1 = vec4(iq4nl_val(uint(q1.x)), iq4nl_val(uint(q1.y)), iq4nl_val(uint(q1.z)), iq4nl_val(uint(q1.w)));
+#endif
+            w0_arr[r] = g0 * db_arr[r];
+            w1_arr[r] = g1 * db_arr[r];
+        }
+        [[unroll]] for (uint c = 0u; c < uint(MAX_COLS); ++c) {
+            if (c < active_cols) {
+                const uint base = p.x_v4_off + c * p.x_v4_stride + b_v4_idx;
+                const vec4 b0_c = data_b_v4[base];
+                const vec4 b1_c = data_b_v4[base + b1_off];
+                [[unroll]] for (uint r = 0u; r < 4u; ++r) {
+                    acc[c][r] += dot(b0_c, w0_arr[r]) + dot(b1_c, w1_arr[r]);
+                }
+            }
+        }
+#else
         [[unroll]] for (uint r = 0u; r < 4u; ++r) {
 #if defined(GLIM_IQ3_XXS)
             const uint q16 = q_arr[r];
@@ -231,28 +298,44 @@ void main() {
             const uint w = q_arr[r];
             const u8vec4 q0 = unpack8(w & 0x0F0F0F0Fu);
             const u8vec4 q1 = unpack8((w >> 4u) & 0x0F0F0F0Fu);
-            const vec4 g0 = vec4(iq4nl_val(uint(q0.x)), iq4nl_val(uint(q0.y)), iq4nl_val(uint(q0.z)), iq4nl_val(uint(q0.w)));
-            const vec4 g1 = vec4(iq4nl_val(uint(q1.x)), iq4nl_val(uint(q1.y)), iq4nl_val(uint(q1.z)), iq4nl_val(uint(q1.w)));
+            vec4 g0 = vec4(iq4nl_val(uint(q0.x)), iq4nl_val(uint(q0.y)), iq4nl_val(uint(q0.z)), iq4nl_val(uint(q0.w)));
+            vec4 g1 = vec4(iq4nl_val(uint(q1.x)), iq4nl_val(uint(q1.y)), iq4nl_val(uint(q1.z)), iq4nl_val(uint(q1.w)));
 #endif
 #if MAX_COLS == 1
             acc[r] = fma(db_arr[r], dot(b0, g0) + dot(b1, g1), acc[r]);
 #else
+            g0 *= db_arr[r];
+            g1 *= db_arr[r];
             [[unroll]] for (uint c = 0u; c < uint(MAX_COLS); ++c) {
-                acc[c][r] = fma(db_arr[r], dot(b0[c], g0) + dot(b1[c], g1), acc[c][r]);
+                acc[c][r] += dot(b0[c], g0) + dot(b1[c], g1);
             }
 #endif
         }
+#endif
     }
 
-    const uint slab_off = p.d_off + slab_base_mult * active_cols;
 #if MAX_COLS == 1
+    const uint slab_off = p.d_off + slab_base_mult;
     [[unroll]] for (uint r = 0u; r < 4u; ++r) {
         const float s = subgroupAdd(acc[r]);
         if (lane == 0u) {
             data_d[slab_off + local_row + r] = s;
         }
     }
+#elif MAX_COLS == 4
+    const uint slab_off = p.d_off + slab_base_mult * p.n_cols;
+    [[unroll]] for (uint c = 0u; c < 4u; ++c) {
+        if (c < active_cols) {
+            [[unroll]] for (uint r = 0u; r < 4u; ++r) {
+                const float s = subgroupAdd(acc[c][r]);
+                if (lane == 0u) {
+                    data_d[slab_off + (col_base + c) * slab_rows + local_row + r] = s;
+                }
+            }
+        }
+    }
 #else
+    const uint slab_off = p.d_off + slab_base_mult * active_cols;
     [[unroll]] for (uint c = 0u; c < uint(MAX_COLS); ++c) {
         if (c < active_cols) {
             [[unroll]] for (uint r = 0u; r < 4u; ++r) {

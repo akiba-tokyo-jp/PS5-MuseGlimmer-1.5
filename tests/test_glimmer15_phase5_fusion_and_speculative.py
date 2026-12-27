@@ -50,12 +50,19 @@ class Glimmer15Phase5FusionAndSpeculativeTest(unittest.TestCase):
             self.assertTrue(hdr.is_file())
             hdr_txt = hdr.read_text(encoding="utf-8")
             spv_files = sorted((out_dir / "ps5_gdn_shaders").glob("qwen_ps5_glim_*.spv"))
-            self.assertEqual(len(spv_files), 70)
+            self.assertEqual(len(spv_files), 89)
             for req_sym in (
                 "qwen_ps5_glim_ffn_gu_iq4_xs_c1_spv",
                 "qwen_ps5_glim_ffn_gu_iq4_xs_c5_spv",
+                "qwen_ps5_glim_ffn_gu_iq4_xs_c8_spv",
+                "qwen_ps5_glim_ffn_gu_iq4_xs_c12_spv",
+                "qwen_ps5_glim_mmv_iq3_xxs_c8_spv",
+                "qwen_ps5_glim_gemm_d_iq3_xxs_spv",
+                "qwen_ps5_glim_gemm_d_iq4_xs_spv",
                 "qwen_ps5_glim_dflash2_ops_spv",
                 "qwen_ps5_glim_dflash2_attn_spv",
+                "qwen_ps5_glim_dflash2_lmh_sl_iq3_xxs_spv",
+                "qwen_ps5_glim_dflash2_lmh_sl_iq4_xs_spv",
             ):
                 self.assertIn(req_sym, hdr_txt)
             for spv in spv_files:
@@ -698,11 +705,19 @@ class Glimmer15Phase5FusionAndSpeculativeTest(unittest.TestCase):
         self.assertFalse((ROOT / "native/app/ps5_glim_lmhead_argmax.comp").exists())
         self.assertNotIn("qwen_glim_lmh_am", hooks_text)
         self.assertIn("phase_flipped", glim_build_text)
+        df2_text = (ROOT / "native/app/glimmer15_dflash2_vulkan.inc").read_text(encoding="utf-8")
+        self.assertIn("shared f16vec2 buf_a[128 * 17];", gemm_text)
+        self.assertIn("shared f16vec2 buf_b[16 * 17];", gemm_text)
         self.assertIn("shared f16vec2 buf_a[64 * 17];", gemm_text)
         self.assertIn("shared f16vec2 buf_b[32 * 17];", gemm_text)
+        self.assertIn("{128u, 16u, 1u}", hooks_text)
         self.assertIn("{64u, 32u, 1u}", hooks_text)
-        self.assertIn("use_gemm   = (n_cols >= 6u || t_a->type == GGML_TYPE_IQ2_S)", hooks_text)
-        self.assertIn("use_gemm_m = (use_gemm && n_cols <= 96u)", hooks_text)
+        self.assertIn("{8u, 1u, 1u}", hooks_text)
+        self.assertIn("can_single_c8  = (n_cols >= 6u && n_cols <= 8u && t_a->type != GGML_TYPE_IQ2_S)", hooks_text)
+        self.assertIn("use_gemm_d = (use_gemm && n_cols <= 16u)", hooks_text)
+        self.assertIn("use_gemm_m = (use_gemm && !use_gemm_d && n_cols <= 96u)", hooks_text)
+        self.assertIn("glim_mmv_iq3_xxs_c8", df2_text)
+        self.assertIn("glim_fgu_iq4_xs_c12", df2_text)
         self.assertIn("#if !defined(GLIMMER15_NATIVE_TITLE)\n                if (raw_count > chunk)", optim_text)
         self.assertIn("draft_tree_width5(", optim_text)
 

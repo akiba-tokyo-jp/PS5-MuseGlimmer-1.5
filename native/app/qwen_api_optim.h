@@ -110,6 +110,7 @@ extern "C" void qwen_glim_dflash2_reset_kv() noexcept __attribute__((weak));
 extern "C" void qwen_glim_dflash2_trim_kv(std::int32_t) noexcept __attribute__((weak));
 extern "C" bool qwen_glim_dflash2_inject_kv(std::int32_t, std::uint32_t, const float *, std::uint32_t) noexcept __attribute__((weak));
 extern "C" std::uint32_t qwen_glim_dflash2_draft_block(std::int32_t, std::int32_t, std::uint32_t, float, std::int32_t *) noexcept __attribute__((weak));
+extern "C" void qwen_glim_dflash2_observe_tokens(const std::int32_t *, std::uint32_t) noexcept __attribute__((weak));
 extern "C" void qwen_glim_dflash2_stats(std::uint64_t *) noexcept __attribute__((weak));
 #endif
 extern "C" void qwen_app_protection_commit();
@@ -118,6 +119,10 @@ namespace qwen_api_opt {
 
 inline std::atomic<bool> in_prefill{false};
 inline std::atomic<bool> in_prefill_need_last_logit{true};
+inline std::atomic<bool>          g_glim_local_dflash2_enabled{true};
+inline std::atomic<std::uint32_t> g_glim_local_dflash2_block_tokens{4u};
+inline std::atomic<std::uint32_t> g_glim_local_dflash2_max_verify{3u};
+inline std::atomic<float>         g_glim_local_dflash2_p_min{0.60f};
 
 inline void enable_single_submit_decode_tail() noexcept {
 #if defined(__ELF__)
@@ -535,6 +540,10 @@ struct PrefixCacheStats {
     std::uint64_t ssd_indexed_entries = 0;
     double last_ssd_load_ms = 0.0;
     double last_ssd_save_ms = 0.0;
+    std::uint64_t vault_hits = 0;
+    std::uint64_t vault_saves = 0;
+    double last_vault_load_ms = 0.0;
+    double last_vault_save_ms = 0.0;
     std::uint64_t live_kv_hits = 0;
     std::uint64_t live_kv_reused_tokens = 0;
     std::uint64_t live_swa_restores = 0;
@@ -2408,6 +2417,15 @@ struct PrefixCacheHelper {
     static constexpr std::size_t kMinSnapAdvanceTokens = 16;
     static constexpr std::size_t kKpoolCompressRatio = 4;
 
+    static std::size_t effective_direct_reserve_bytes() noexcept {
+#if defined(GLIMMER15_NATIVE_TITLE) && defined(__ELF__)
+        if (qwen_glim_dflash2_is_ready && qwen_glim_dflash2_is_ready()) {
+            return (256u << 20);
+        }
+#endif
+        return kMinDirectReserveBytes;
+    }
+
     static constexpr bool is_kpool_aligned(std::size_t pos_len) noexcept {
         return pos_len > 0 && (pos_len % kKpoolCompressRatio) == 0;
     }
@@ -2478,7 +2496,7 @@ struct PrefixCacheHelper {
         if (!src.valid || src.state_size == 0 || !src.state_buf.data() || dst.state_buf.large_floor() == 0) return false;
         const std::size_t bytes = src.total_used_bytes();
         if (bytes == 0 || (bytes > (64u << 20) && bytes > dst.state_buf.large_floor())) return false;
-        if (!dst.state_buf.ensure(bytes, kMinDirectReserveBytes)) return false;
+        if (!dst.state_buf.ensure(bytes, effective_direct_reserve_bytes())) return false;
         try {
             dst.tokens = src.tokens;
             dst.mtp_state = src.mtp_state;
@@ -2530,7 +2548,14 @@ struct PrefixCacheHelper {
     qwen_api_opt::MtpSpeculativeDecoder * mtp_ = nullptr;
 #if QWEN_HAS_GLIMMER15_DUAL_PIPELINE
     glimmer15_dual::DualPipelineClient * dual_head_ = nullptr;
+    glimmer15_dual::RemoteKvVaultClient * kv_vault_ = nullptr;
     void bind_dual_head(glimmer15_dual::DualPipelineClient * dh) noexcept { dual_head_ = dh; }
+    void bind_kv_vault(glimmer15_dual::RemoteKvVaultClient * v) noexcept {
+        kv_vault_ = v;
+        if (kv_vault_ && kv_vault_->is_configured()) {
+            sync_index_from_remote_vault();
+        }
+    }
 #endif
 
     void invalidate_live_kv() noexcept {
@@ -2547,10 +2572,11 @@ struct PrefixCacheHelper {
 
     void bind_mtp(qwen_api_opt::MtpSpeculativeDecoder * mtp) noexcept { mtp_ = mtp; }
 
-    static constexpr std::size_t kMaxSsdSlots = 12;
 #if defined(GLIMMER15_NATIVE_TITLE)
+    static constexpr std::size_t kMaxSsdSlots = 32;
     static constexpr char kSsdPrefixMagic[8] = {'M', 'G', 'P', 'X', 'S', 'S', 'D', '1'};
 #else
+    static constexpr std::size_t kMaxSsdSlots = 12;
     static constexpr char kSsdPrefixMagic[8] = {'Q', '4', 'P', 'X', 'S', 'S', 'D', '1'};
 #endif
 
@@ -2578,6 +2604,8 @@ struct PrefixCacheHelper {
         bool has_logits = false;
         bool canonical_32 = false;
         bool has_mtp = false;
+        bool in_remote_vault = false;
+        bool on_local_ssd = false;
         std::uint8_t kind = 0;
         std::uint64_t last_used = 0;
         llama_pos min_pos = -1;
@@ -2910,6 +2938,79 @@ struct PrefixCacheHelper {
             e.has_logits = (hdr.has_logits != 0);
             e.canonical_32 = (hdr.canonical_32 != 0);
             e.has_mtp = ((hdr.reserved0 & 1u) != 0u);
+            e.in_remote_vault = false;
+            e.on_local_ssd = true;
+            e.last_used = hdr.last_used;
+            e.min_pos = hdr.min_pos;
+            e.max_pos = hdr.max_pos;
+            e.state_size = static_cast<std::size_t>(hdr.state_size);
+            e.logits_count = hdr.logits_count;
+            e.state_checksum = hdr.state_checksum;
+            e.tokens = std::move(toks);
+            if (e.last_used > lru_tick_) lru_tick_ = e.last_used;
+        }
+#if QWEN_HAS_GLIMMER15_DUAL_PIPELINE
+        if (kv_vault_ && kv_vault_->is_configured()) {
+            sync_index_from_remote_vault();
+        }
+#endif
+        update_ssd_indexed_count();
+    }
+
+#if QWEN_HAS_GLIMMER15_DUAL_PIPELINE
+    void sync_index_from_remote_vault() noexcept {
+        if (!kv_vault_ || !kv_vault_->is_configured() || ssd_n_ctx_ == 0u) return;
+        ssd_enabled_ = true;
+#if defined(GLIMMER15_NATIVE_TITLE)
+        constexpr std::uint64_t kMaxSsdStateHdrBytes = (224ull << 20);
+#else
+        constexpr std::uint64_t kMaxSsdStateHdrBytes = (160ull << 20);
+#endif
+        const std::size_t max_probe =
+            sizeof(SsdPrefixFileHeader) + std::size_t(ssd_n_ctx_) * sizeof(llama_token);
+        std::vector<std::uint8_t> pbuf;
+        for (std::size_t i = 0; i < kMaxSsdSlots && i < glimmer15_dual::kDualKvVaultMaxSlots; ++i) {
+            std::size_t full_blob = 0u;
+            if (!kv_vault_->get_slot_prefix(static_cast<std::uint32_t>(i), max_probe, pbuf, &full_blob) ||
+                pbuf.size() < sizeof(SsdPrefixFileHeader)) {
+                continue;
+            }
+            SsdPrefixFileHeader hdr{};
+            std::memcpy(&hdr, pbuf.data(), sizeof(hdr));
+            if (std::memcmp(hdr.magic, kSsdPrefixMagic, 8) != 0 ||
+                hdr.version != 1u ||
+                (((hdr.reserved0 & 2u) != 0u) != ssd_kv_q8_) ||
+                (((hdr.reserved0 & 4u) != 0u) != ssd_kv_v_q4_) ||
+                hdr.n_ctx != ssd_n_ctx_ ||
+                hdr.canon_chunk != ssd_canon_chunk_ ||
+                hdr.token_count == 0u || hdr.token_count > ssd_n_ctx_ ||
+                hdr.state_size == 0u || hdr.state_size > kMaxSsdStateHdrBytes) {
+                continue;
+            }
+            const std::size_t tok_bytes = std::size_t(hdr.token_count) * sizeof(llama_token);
+            if (pbuf.size() < sizeof(SsdPrefixFileHeader) + tok_bytes) continue;
+            std::vector<llama_token> toks(hdr.token_count);
+            std::memcpy(toks.data(), pbuf.data() + sizeof(SsdPrefixFileHeader), tok_bytes);
+            std::uint64_t mh = fnv1a64_bytes(&hdr, offsetof(SsdPrefixFileHeader, meta_checksum));
+            mh = fnv1a64_bytes(toks.data(), tok_bytes, mh);
+            if (mh != hdr.meta_checksum) continue;
+
+            SsdIndexEntry & e = ssd_index_[i];
+            if (e.valid && e.on_local_ssd && e.tokens == toks && e.state_checksum == hdr.state_checksum) {
+                e.in_remote_vault = true;
+                continue;
+            }
+            if (e.valid && e.last_used > hdr.last_used) {
+                continue;
+            }
+            const bool keep_local = (e.valid && e.on_local_ssd && e.tokens == toks);
+            e.valid = true;
+            e.kind = hdr.kind;
+            e.has_logits = (hdr.has_logits != 0);
+            e.canonical_32 = (hdr.canonical_32 != 0);
+            e.has_mtp = ((hdr.reserved0 & 1u) != 0u);
+            e.in_remote_vault = true;
+            e.on_local_ssd = keep_local;
             e.last_used = hdr.last_used;
             e.min_pos = hdr.min_pos;
             e.max_pos = hdr.max_pos;
@@ -2921,6 +3022,7 @@ struct PrefixCacheHelper {
         }
         update_ssd_indexed_count();
     }
+#endif
 
     bool save_slot_to_ssd(qwen_api_opt::PrefixSlot & slot, int avoid_ssd_idx = -1) noexcept {
 #if defined(GLIMMER15_NATIVE_TITLE)
@@ -2940,7 +3042,15 @@ struct PrefixCacheHelper {
         for (std::size_t i = 0; i < kMaxSsdSlots; ++i) {
             if (ssd_index_[i].valid && ssd_index_[i].tokens == slot.tokens) {
                 const bool slot_has_mtp = (slot.mtp_bytes() > 0u && !slot.mtp_pending_h.empty());
-                if ((ssd_index_[i].has_logits || !slot.has_logits) &&
+                const bool want_vault_now =
+#if QWEN_HAS_GLIMMER15_DUAL_PIPELINE
+                    (kv_vault_ != nullptr && kv_vault_->is_configured() &&
+                     i < glimmer15_dual::kDualKvVaultMaxSlots);
+#else
+                    false;
+#endif
+                if ((!want_vault_now || ssd_index_[i].in_remote_vault) &&
+                    (ssd_index_[i].has_logits || !slot.has_logits) &&
                     (ssd_index_[i].canonical_32 || !slot.canonical_32) &&
                     (ssd_index_[i].has_mtp || !slot_has_mtp)) {
                     ssd_index_[i].last_used = slot.last_used;
@@ -3008,39 +3118,76 @@ struct PrefixCacheHelper {
         hdr.meta_checksum = mh;
         hdr.state_checksum = sample_state_checksum(slot.state_buf.data(), slot.state_size, lg_ptr, lg_bytes);
 
-        const std::string final_path = ssd_slot_path(target_idx);
-        const std::string tmp_path = final_path + ".tmp";
-        (void)std::remove(tmp_path.c_str());
-        SsdWriteStream ws;
-        if (!ws.open(tmp_path.c_str())) return false;
-        const bool ok =
-            ws.write(&hdr, sizeof(hdr)) &&
-            ws.write(slot.tokens.data(), slot.tokens.size() * sizeof(llama_token)) &&
-            ws.write(slot.state_buf.data(), slot.state_size) &&
-            (lg_ptr == nullptr || ws.write(lg_ptr, lg_bytes)) &&
-            (!write_mtp || (
-                ws.write(mtp_trl, sizeof(mtp_trl)) &&
-                ws.write(mtp_ptr, mtp_len) &&
-                ws.write(slot.mtp_pending_h.data(), slot.mtp_pending_h.size() * sizeof(float)))) &&
-            ws.finish_and_close();
-        if (!ok) {
-            (void)std::remove(tmp_path.c_str());
-            return false;
+        bool saved_to_vault = false;
+        bool saved_to_local = false;
+#if QWEN_HAS_GLIMMER15_DUAL_PIPELINE
+        if (kv_vault_ != nullptr && kv_vault_->is_configured() &&
+            target_idx < glimmer15_dual::kDualKvVaultMaxSlots) {
+            const auto tv0 = ProfileClock::now();
+            const void * seg_ptrs[7]{};
+            std::size_t  seg_lens[7]{};
+            std::size_t  n_segs = 0u;
+            seg_ptrs[n_segs] = &hdr;              seg_lens[n_segs++] = sizeof(hdr);
+            seg_ptrs[n_segs] = slot.tokens.data(); seg_lens[n_segs++] = slot.tokens.size() * sizeof(llama_token);
+            seg_ptrs[n_segs] = slot.state_buf.data(); seg_lens[n_segs++] = slot.state_size;
+            if (lg_ptr != nullptr && lg_bytes > 0u) {
+                seg_ptrs[n_segs] = lg_ptr;        seg_lens[n_segs++] = lg_bytes;
+            }
+            if (write_mtp) {
+                seg_ptrs[n_segs] = mtp_trl;       seg_lens[n_segs++] = sizeof(mtp_trl);
+                seg_ptrs[n_segs] = mtp_ptr;       seg_lens[n_segs++] = mtp_len;
+                seg_ptrs[n_segs] = slot.mtp_pending_h.data();
+                seg_lens[n_segs++] = slot.mtp_pending_h.size() * sizeof(float);
+            }
+            if (kv_vault_->put_slot_segments(static_cast<std::uint32_t>(target_idx), seg_ptrs, seg_lens, n_segs)) {
+                saved_to_vault = true;
+                ++stats.vault_saves;
+                stats.last_vault_save_ms = double(profile_elapsed_ns(tv0)) / 1e6;
+            }
         }
-        if (std::rename(tmp_path.c_str(), final_path.c_str()) != 0) {
-            (void)std::remove(final_path.c_str());
-            if (std::rename(tmp_path.c_str(), final_path.c_str()) != 0) {
+#endif
+        if (!saved_to_vault && !ssd_dir_.empty()) {
+            const std::string final_path = ssd_slot_path(target_idx);
+            const std::string tmp_path = final_path + ".tmp";
+            (void)std::remove(tmp_path.c_str());
+            SsdWriteStream ws;
+            if (!ws.open(tmp_path.c_str())) return false;
+            const bool ok =
+                ws.write(&hdr, sizeof(hdr)) &&
+                ws.write(slot.tokens.data(), slot.tokens.size() * sizeof(llama_token)) &&
+                ws.write(slot.state_buf.data(), slot.state_size) &&
+                (lg_ptr == nullptr || ws.write(lg_ptr, lg_bytes)) &&
+                (!write_mtp || (
+                    ws.write(mtp_trl, sizeof(mtp_trl)) &&
+                    ws.write(mtp_ptr, mtp_len) &&
+                    ws.write(slot.mtp_pending_h.data(), slot.mtp_pending_h.size() * sizeof(float)))) &&
+                ws.finish_and_close();
+            if (!ok) {
                 (void)std::remove(tmp_path.c_str());
                 return false;
             }
+            if (std::rename(tmp_path.c_str(), final_path.c_str()) != 0) {
+                (void)std::remove(final_path.c_str());
+                if (std::rename(tmp_path.c_str(), final_path.c_str()) != 0) {
+                    (void)std::remove(tmp_path.c_str());
+                    return false;
+                }
+            }
+            saved_to_local = true;
+        }
+        if (!saved_to_vault && !saved_to_local) {
+            return false;
         }
 
         SsdIndexEntry & e = ssd_index_[target_idx];
+        const bool had_local_ssd = (e.valid && e.on_local_ssd && e.tokens == slot.tokens);
         e.valid = true;
         e.kind = hdr.kind;
         e.has_logits = (hdr.has_logits != 0);
         e.canonical_32 = (hdr.canonical_32 != 0);
         e.has_mtp = write_mtp;
+        e.in_remote_vault = saved_to_vault;
+        e.on_local_ssd = saved_to_local || had_local_ssd;
         e.last_used = hdr.last_used;
         e.min_pos = hdr.min_pos;
         e.max_pos = hdr.max_pos;
@@ -3076,7 +3223,7 @@ struct PrefixCacheHelper {
             for (std::size_t i = 0; i < kMaxSlots; ++i) {
 #if defined(GLIMMER15_NATIVE_TITLE)
                 const bool free_growable = !slots_[i].valid &&
-                    slots_[i].state_buf.would_fit_if_replaced(total_need, kMinDirectReserveBytes);
+                    slots_[i].state_buf.would_fit_if_replaced(total_need, effective_direct_reserve_bytes());
 #else
                 const bool free_growable = !slots_[i].valid && slots_[i].state_buf.capacity() == 0 &&
                     slots_[i].state_buf.large_floor() > 0 &&
@@ -3089,14 +3236,14 @@ struct PrefixCacheHelper {
                     }
                 }
             }
-            if (best_unalloc >= 0 && slots_[std::size_t(best_unalloc)].state_buf.ensure(total_need, kMinDirectReserveBytes)) {
+            if (best_unalloc >= 0 && slots_[std::size_t(best_unalloc)].state_buf.ensure(total_need, effective_direct_reserve_bytes())) {
                 dst_idx = best_unalloc;
             }
         }
         if (dst_idx < 0) {
             for (std::size_t i = 0; i < kMaxSlots; ++i) {
 #if defined(GLIMMER15_NATIVE_TITLE)
-                if (!slots_[i].state_buf.would_fit_if_replaced(total_need, kMinDirectReserveBytes)) continue;
+                if (!slots_[i].state_buf.would_fit_if_replaced(total_need, effective_direct_reserve_bytes())) continue;
 #else
                 if (slots_[i].state_buf.capacity() < total_need) continue;
 #endif
@@ -3115,44 +3262,106 @@ struct PrefixCacheHelper {
         if (dst_idx == active_turn_idx_) active_turn_idx_ = -1;
 
         slot.invalidate();
-        if (!slot.state_buf.ensure(total_need, kMinDirectReserveBytes)) return nullptr;
+        if (!slot.state_buf.ensure(total_need, effective_direct_reserve_bytes())) return nullptr;
 
-        const std::string p = ssd_slot_path(ssd_idx);
-        SsdReadStream rs;
-        if (!rs.open(p.c_str())) {
-            e = {};
-            update_ssd_indexed_count();
-            return nullptr;
-        }
         SsdPrefixFileHeader hdr{};
         std::vector<llama_token> file_toks(e.tokens.size());
-        bool ok =
-            rs.read(&hdr, sizeof(hdr)) &&
-            hdr.state_size == e.state_size &&
-            hdr.token_count == e.tokens.size() &&
-            rs.read(file_toks.data(), file_toks.size() * sizeof(llama_token)) &&
-            rs.read(slot.state_buf.data(), e.state_size) &&
-            (lg_bytes == 0 || rs.read(slot.state_buf.data() + lg_off, lg_bytes));
-        if (ok && (hdr.reserved0 & 1u) != 0u) {
-            std::uint64_t mtp_trl[2]{};
-            if (rs.read(mtp_trl, sizeof(mtp_trl)) &&
-                mtp_trl[0] > 0u && mtp_trl[0] <= (32ull << 20) &&
-                mtp_trl[1] > 0u && mtp_trl[1] <= 65536u) {
-                try {
-                    std::vector<std::uint8_t> m_st(static_cast<std::size_t>(mtp_trl[0]));
-                    std::vector<float> m_h(static_cast<std::size_t>(mtp_trl[1]));
-                    if (rs.read(m_st.data(), m_st.size()) &&
-                        rs.read(m_h.data(), m_h.size() * sizeof(float))) {
-                        slot.mtp_state = std::move(m_st);
-                        slot.mtp_pending_h = std::move(m_h);
+        bool loaded_from_vault = false;
+        bool ok = false;
+#if QWEN_HAS_GLIMMER15_DUAL_PIPELINE
+        if (kv_vault_ != nullptr && kv_vault_->is_configured() && e.in_remote_vault &&
+            ssd_idx < glimmer15_dual::kDualKvVaultMaxSlots) {
+            const auto tv0 = ProfileClock::now();
+            void *      seg_ptrs[4]{};
+            std::size_t seg_lens[4]{};
+            std::size_t n_segs = 0u;
+            seg_ptrs[n_segs] = &hdr;               seg_lens[n_segs++] = sizeof(hdr);
+            seg_ptrs[n_segs] = file_toks.data();   seg_lens[n_segs++] = file_toks.size() * sizeof(llama_token);
+            seg_ptrs[n_segs] = slot.state_buf.data(); seg_lens[n_segs++] = e.state_size;
+            if (lg_bytes > 0u) {
+                seg_ptrs[n_segs] = slot.state_buf.data() + lg_off;
+                seg_lens[n_segs++] = lg_bytes;
+            }
+            std::vector<std::uint8_t> trailing_mtp;
+            if (kv_vault_->get_slot_segments(static_cast<std::uint32_t>(ssd_idx), seg_ptrs, seg_lens, n_segs, &trailing_mtp) &&
+                hdr.state_size == e.state_size &&
+                hdr.token_count == e.tokens.size()) {
+                ok = true;
+                loaded_from_vault = true;
+                if ((hdr.reserved0 & 1u) != 0u && trailing_mtp.size() >= sizeof(std::uint64_t) * 2u) {
+                    std::uint64_t mtp_trl[2]{};
+                    std::memcpy(mtp_trl, trailing_mtp.data(), sizeof(mtp_trl));
+                    const std::size_t need_tail =
+                        sizeof(mtp_trl) + static_cast<std::size_t>(mtp_trl[0]) +
+                        static_cast<std::size_t>(mtp_trl[1]) * sizeof(float);
+                    if (mtp_trl[0] > 0u && mtp_trl[0] <= (32ull << 20) &&
+                        mtp_trl[1] > 0u && mtp_trl[1] <= 65536u &&
+                        trailing_mtp.size() >= need_tail) {
+                        try {
+                            slot.mtp_state.assign(
+                                trailing_mtp.begin() + sizeof(mtp_trl),
+                                trailing_mtp.begin() + sizeof(mtp_trl) + static_cast<std::ptrdiff_t>(mtp_trl[0]));
+                            slot.mtp_pending_h.resize(static_cast<std::size_t>(mtp_trl[1]));
+                            std::memcpy(
+                                slot.mtp_pending_h.data(),
+                                trailing_mtp.data() + sizeof(mtp_trl) + static_cast<std::size_t>(mtp_trl[0]),
+                                static_cast<std::size_t>(mtp_trl[1]) * sizeof(float));
+                        } catch (...) {
+                            slot.mtp_state.clear();
+                            slot.mtp_pending_h.clear();
+                        }
                     }
-                } catch (...) {
-                    slot.mtp_state.clear();
-                    slot.mtp_pending_h.clear();
                 }
+                ++stats.vault_hits;
+                stats.last_vault_load_ms = double(profile_elapsed_ns(tv0)) / 1e6;
+            } else {
+                e.in_remote_vault = false;
             }
         }
-        rs.close();
+#endif
+        if (!loaded_from_vault) {
+            if (!e.on_local_ssd || ssd_dir_.empty()) {
+                slot.invalidate();
+                e = {};
+                update_ssd_indexed_count();
+                return nullptr;
+            }
+            const std::string p = ssd_slot_path(ssd_idx);
+            SsdReadStream rs;
+            if (!rs.open(p.c_str())) {
+                slot.invalidate();
+                e = {};
+                update_ssd_indexed_count();
+                return nullptr;
+            }
+            ok =
+                rs.read(&hdr, sizeof(hdr)) &&
+                hdr.state_size == e.state_size &&
+                hdr.token_count == e.tokens.size() &&
+                rs.read(file_toks.data(), file_toks.size() * sizeof(llama_token)) &&
+                rs.read(slot.state_buf.data(), e.state_size) &&
+                (lg_bytes == 0 || rs.read(slot.state_buf.data() + lg_off, lg_bytes));
+            if (ok && (hdr.reserved0 & 1u) != 0u) {
+                std::uint64_t mtp_trl[2]{};
+                if (rs.read(mtp_trl, sizeof(mtp_trl)) &&
+                    mtp_trl[0] > 0u && mtp_trl[0] <= (32ull << 20) &&
+                    mtp_trl[1] > 0u && mtp_trl[1] <= 65536u) {
+                    try {
+                        std::vector<std::uint8_t> m_st(static_cast<std::size_t>(mtp_trl[0]));
+                        std::vector<float> m_h(static_cast<std::size_t>(mtp_trl[1]));
+                        if (rs.read(m_st.data(), m_st.size()) &&
+                            rs.read(m_h.data(), m_h.size() * sizeof(float))) {
+                            slot.mtp_state = std::move(m_st);
+                            slot.mtp_pending_h = std::move(m_h);
+                        }
+                    } catch (...) {
+                        slot.mtp_state.clear();
+                        slot.mtp_pending_h.clear();
+                    }
+                }
+            }
+            rs.close();
+        }
         if (!ok || file_toks != e.tokens) {
             slot.invalidate();
             e = {};
@@ -3173,7 +3382,12 @@ struct PrefixCacheHelper {
         slot.logits_count = e.has_logits ? e.logits_count : 0u;
         slot.has_logits = e.has_logits;
         slot.canonical_32 = e.canonical_32;
+#if QWEN_HAS_GLIMMER15_DUAL_PIPELINE
+        slot.ssd_persisted = !(kv_vault_ != nullptr && kv_vault_->is_configured() &&
+                               !loaded_from_vault && ssd_idx < glimmer15_dual::kDualKvVaultMaxSlots);
+#else
         slot.ssd_persisted = true;
+#endif
         slot.kind = e.kind;
         slot.min_pos = e.min_pos;
         slot.max_pos = e.max_pos;
@@ -3498,10 +3712,10 @@ struct PrefixCacheHelper {
         const bool fit_inline_mtp =
             (mtp_sz > 0u) &&
             (with_mtp_need <= (64u << 20) || with_mtp_need <= slot.state_buf.large_floor()) &&
-            slot.state_buf.ensure(with_mtp_need, kMinDirectReserveBytes);
+            slot.state_buf.ensure(with_mtp_need, effective_direct_reserve_bytes());
         if (!fit_inline_mtp) {
             if ((base_need > (64u << 20) && base_need > slot.state_buf.large_floor()) ||
-                !slot.state_buf.ensure(base_need, kMinDirectReserveBytes)) {
+                !slot.state_buf.ensure(base_need, effective_direct_reserve_bytes())) {
                 slot.invalidate();
                 return false;
             }
@@ -3625,7 +3839,7 @@ struct PrefixCacheHelper {
         for (std::size_t i = 0; i < kMaxSlots; ++i) {
 #if defined(GLIMMER15_NATIVE_TITLE)
             const bool free_ok = !slots_[i].valid &&
-                slots_[i].state_buf.would_fit_if_replaced(need_cap, kMinDirectReserveBytes);
+                slots_[i].state_buf.would_fit_if_replaced(need_cap, effective_direct_reserve_bytes());
 #else
             const bool free_ok = !slots_[i].valid && slots_[i].state_buf.capacity() == 0 &&
                 slots_[i].state_buf.large_floor() > 0 &&
@@ -3713,7 +3927,7 @@ struct PrefixCacheHelper {
 
         auto slot_fits_victim = [&](std::size_t idx) noexcept -> bool {
 #if defined(GLIMMER15_NATIVE_TITLE)
-            return slots_[idx].state_buf.would_fit_if_replaced(need_cap, kMinDirectReserveBytes);
+            return slots_[idx].state_buf.would_fit_if_replaced(need_cap, effective_direct_reserve_bytes());
 #else
             return slots_[idx].state_buf.capacity() >= need_cap;
 #endif
@@ -3806,8 +4020,15 @@ struct PrefixCacheHelper {
                 llama_sampler_reset(engine.sampler_);
                 return false;
             }
-        }
+        } else
 #endif
+        {
+#if defined(GLIMMER15_NATIVE_TITLE) && defined(__ELF__)
+            if (qwen_glim_dflash2_reset_kv) {
+                qwen_glim_dflash2_reset_kv();
+            }
+#endif
+        }
         slot.last_used = ++lru_tick_;
         live_kv_tokens_ = slot.tokens;
         if (mtp_) {
@@ -3827,8 +4048,13 @@ struct PrefixCacheHelper {
 #if QWEN_HAS_GLIMMER15_DUAL_PIPELINE
             if (dual_head_ != nullptr) {
                 (void)dual_head_->kv_finish_request(0, false);
-            }
+            } else
 #endif
+            {
+#if defined(__ELF__)
+                if (qwen_glim_dflash2_reset_kv) qwen_glim_dflash2_reset_kv();
+#endif
+            }
             engine.finish();
             return;
         }
@@ -3864,8 +4090,13 @@ struct PrefixCacheHelper {
 #if QWEN_HAS_GLIMMER15_DUAL_PIPELINE
                 if (dual_head_ != nullptr) {
                     (void)dual_head_->kv_finish_request(0, false);
-                }
+                } else
 #endif
+                {
+#if defined(__ELF__)
+                    if (qwen_glim_dflash2_reset_kv) qwen_glim_dflash2_reset_kv();
+#endif
+                }
             } else {
 #if QWEN_HAS_GLIMMER15_DUAL_PIPELINE
                 if (dual_head_ != nullptr) {
@@ -3873,8 +4104,15 @@ struct PrefixCacheHelper {
                         invalidate_live_kv();
                         llama_memory_clear(mem, true);
                     }
-                }
+                } else
 #endif
+                {
+#if defined(__ELF__)
+                    if (qwen_glim_dflash2_trim_kv) {
+                        qwen_glim_dflash2_trim_kv(static_cast<std::int32_t>(live_kv_tokens_.size()));
+                    }
+#endif
+                }
             }
             llama_sampler_reset(engine.sampler_);
             engine.speculative_bonus_ready_ = false;
@@ -4055,6 +4293,15 @@ struct PrefixCacheHelper {
                                 llama_memory_seq_pos_max(mem, 0) == static_cast<llama_pos>(live_lcp) - 1 &&
                                 llama_memory_seq_pos_min(mem, 0) <= req_swa_min) {
                                 live_kv_tokens_.resize(live_lcp);
+#if defined(__ELF__)
+                                if (
+#if QWEN_HAS_GLIMMER15_DUAL_PIPELINE
+                                    dual_head_ == nullptr &&
+#endif
+                                    qwen_glim_dflash2_trim_kv != nullptr) {
+                                    qwen_glim_dflash2_trim_kv(static_cast<std::int32_t>(live_lcp));
+                                }
+#endif
                                 if (live_prompt_swa_len_ > live_lcp) {
                                     live_prompt_swa_bytes_ = 0;
                                     live_prompt_swa_len_ = 0;
@@ -4106,6 +4353,15 @@ struct PrefixCacheHelper {
                                 llama_memory_seq_pos_max(mem, 0) == static_cast<llama_pos>(live_lcp) - 1 &&
                                 llama_memory_seq_pos_min(mem, 0) <= req_swa_min) {
                                 live_kv_tokens_.resize(live_lcp);
+#if defined(__ELF__)
+                                if (
+#if QWEN_HAS_GLIMMER15_DUAL_PIPELINE
+                                    dual_head_ == nullptr &&
+#endif
+                                    qwen_glim_dflash2_trim_kv != nullptr) {
+                                    qwen_glim_dflash2_trim_kv(static_cast<std::int32_t>(live_lcp));
+                                }
+#endif
                                 if (live_prompt_swa_len_ > live_lcp) {
                                     live_prompt_swa_bytes_ = 0;
                                     live_prompt_swa_len_ = 0;
@@ -4207,8 +4463,15 @@ struct PrefixCacheHelper {
                     if (!dual_head_->kv_clear(true)) {
                         throw std::runtime_error("Dual-PS5 Tail kv_clear RPC failed");
                     }
-                }
+                } else
 #endif
+                {
+#if defined(GLIMMER15_NATIVE_TITLE) && defined(__ELF__)
+                    if (qwen_glim_dflash2_reset_kv) {
+                        qwen_glim_dflash2_reset_kv();
+                    }
+#endif
+                }
                 engine.restored_logits_active_ = false;
                 engine.position_ = 0;
                 engine.pending_ = LLAMA_TOKEN_NULL;
@@ -4346,6 +4609,30 @@ struct PrefixCacheHelper {
 #endif
                 const auto count = std::uint32_t(raw_count);
                 const bool is_final_prompt_step = (i + count >= prompt_len);
+#if defined(GLIMMER15_NATIVE_TITLE) && defined(__ELF__)
+                std::uint32_t local_df_tap_col_off = 0u;
+                std::uint32_t local_df_tap_cnt     = 0u;
+                const bool local_df_active =
+#if QWEN_HAS_GLIMMER15_DUAL_PIPELINE
+                    (dual_head_ == nullptr) &&
+#endif
+                    (spec_mode >= 2u) &&
+                    qwen_api_opt::g_glim_local_dflash2_enabled.load(std::memory_order_relaxed) &&
+                    (qwen_glim_dflash2_is_ready != nullptr) &&
+                    qwen_glim_dflash2_is_ready();
+                if (local_df_active) {
+                    const llama_pos tap_start_pos = std::max<llama_pos>(0, static_cast<llama_pos>(prompt_len) - 2048);
+                    const llama_pos chunk_end_pos = engine.position_ + static_cast<llama_pos>(count);
+                    if (chunk_end_pos > tap_start_pos) {
+                        const llama_pos eff_start = std::max<llama_pos>(engine.position_, tap_start_pos);
+                        local_df_tap_col_off = static_cast<std::uint32_t>(eff_start - engine.position_);
+                        local_df_tap_cnt     = count - local_df_tap_col_off;
+                    }
+                    if (qwen_glim_tail_tap_arm) {
+                        qwen_glim_tail_tap_arm(local_df_tap_cnt > 0u);
+                    }
+                }
+#endif
 #if defined(GLIMMER15_NATIVE_TITLE) && QWEN_HAS_GLIMMER15_DUAL_PIPELINE && defined(__ELF__)
                 std::uint32_t dual_tap_col_off = 0u;
                 std::uint32_t dual_tap_cnt     = 0u;
@@ -4366,6 +4653,20 @@ struct PrefixCacheHelper {
                     qwen_api_opt::PrefillGuard pg(count, is_final_prompt_step);
                     engine.process_batch(engine.prompt_.data() + i, count, engine.position_);
                 }
+#if defined(GLIMMER15_NATIVE_TITLE) && defined(__ELF__)
+                if (local_df_active) {
+                    if (qwen_glim_tail_tap_arm) {
+                        qwen_glim_tail_tap_arm(false);
+                    }
+                    if (local_df_tap_cnt > 0u && qwen_glim_dflash2_inject_kv) {
+                        (void)qwen_glim_dflash2_inject_kv(
+                            static_cast<std::int32_t>(engine.position_) + static_cast<std::int32_t>(local_df_tap_col_off),
+                            local_df_tap_cnt,
+                            nullptr,
+                            local_df_tap_col_off);
+                    }
+                }
+#endif
 #if defined(GLIMMER15_NATIVE_TITLE) && QWEN_HAS_GLIMMER15_DUAL_PIPELINE && defined(__ELF__)
                 if (dual_head_ != nullptr) {
                     if (qwen_glim_head_tap_arm) {
@@ -4468,7 +4769,7 @@ struct PrefixCacheHelper {
                 qwen_context_swa_seq_get_size != nullptr && qwen_context_swa_seq_get_data != nullptr) {
                 const std::size_t swa_sz = qwen_context_swa_seq_get_size(engine.context_, 0);
                 if (swa_sz > 0u && swa_sz <= (64u << 20)) {
-                    if (!live_prompt_swa_buf_.ensure(swa_sz, kMinDirectReserveBytes)) {
+                    if (!live_prompt_swa_buf_.ensure(swa_sz, effective_direct_reserve_bytes())) {
                         int evict_i = -1;
                         for (std::size_t si = 0; si < kMaxSlots; ++si) {
                             const int sii = static_cast<int>(si);
@@ -4488,7 +4789,7 @@ struct PrefixCacheHelper {
                                 (void)save_slot_to_ssd(slots_[std::size_t(evict_i)]);
                             }
                             slots_[std::size_t(evict_i)].clear_all();
-                            (void)live_prompt_swa_buf_.ensure(swa_sz, kMinDirectReserveBytes);
+                            (void)live_prompt_swa_buf_.ensure(swa_sz, effective_direct_reserve_bytes());
                         }
                     }
                     if (live_prompt_swa_buf_.capacity() >= swa_sz && live_prompt_swa_buf_.data() != nullptr) {
@@ -4658,6 +4959,8 @@ struct PrefixCacheHelper {
 #if QWEN_HAS_GLIMMER15_DUAL_PIPELINE
         , glimmer15_dual::DualPipelineClient * dual_head = nullptr
 #endif
+        , std::uint32_t dflash2_block_override = 0u
+        , float dflash2_p_min_override = -1.0f
         )
     {
 #if __has_include("llama-ext.h")
@@ -4934,8 +5237,33 @@ struct PrefixCacheHelper {
                 }
 
                 bool eagle_ready = false;
+                bool dflash2_local_ready = false;
 #if defined(__ELF__)
-                if (allow_eagle_cfg && qwen_glim_eagle1l_is_ready && qwen_glim_eagle1l_reset_kv && qwen_glim_eagle1l_draft) {
+                if (allow_eagle_cfg &&
+#if QWEN_HAS_GLIMMER15_DUAL_PIPELINE
+                    dual_head == nullptr &&
+#endif
+                    qwen_api_opt::g_glim_local_dflash2_enabled.load(std::memory_order_relaxed) &&
+                    qwen_glim_dflash2_is_ready && qwen_glim_dflash2_is_ready() &&
+                    qwen_glim_dflash2_draft_block && qwen_glim_dflash2_inject_kv) {
+                    dflash2_local_ready = true;
+                    static_assert(sizeof(llama_token) == sizeof(std::int32_t), "llama_token int32");
+                    if (qwen_glim_dflash2_observe_tokens) {
+                        std::vector<std::int32_t> seed_toks;
+                        pld.copy_eagle_seed_tokens(seed_toks);
+                        if (!seed_toks.empty()) {
+                            qwen_glim_dflash2_observe_tokens(
+                                seed_toks.data(),
+                                static_cast<std::uint32_t>(seed_toks.size()));
+                        }
+                        if (!engine.prompt_.empty()) {
+                            qwen_glim_dflash2_observe_tokens(
+                                reinterpret_cast<const std::int32_t *>(engine.prompt_.data()),
+                                static_cast<std::uint32_t>(engine.prompt_.size()));
+                        }
+                    }
+                }
+                if (!dflash2_local_ready && allow_eagle_cfg && qwen_glim_eagle1l_is_ready && qwen_glim_eagle1l_reset_kv && qwen_glim_eagle1l_draft) {
                     eagle_ready = qwen_glim_eagle1l_is_ready();
                     if (eagle_ready) {
                         qwen_glim_eagle1l_reset_kv();
@@ -4986,6 +5314,10 @@ struct PrefixCacheHelper {
                         pld.on_emitted(tid);
                     }
 #if defined(__ELF__)
+                    if (dflash2_local_ready && qwen_glim_dflash2_observe_tokens) {
+                        const std::int32_t obs_t = static_cast<std::int32_t>(tid);
+                        qwen_glim_dflash2_observe_tokens(&obs_t, 1u);
+                    }
                     if (eagle_ready && qwen_glim_eagle1l_observe_tokens) {
                         const std::int32_t obs_t = static_cast<std::int32_t>(tid);
                         qwen_glim_eagle1l_observe_tokens(&obs_t, 1u);
@@ -5327,6 +5659,230 @@ struct PrefixCacheHelper {
 
                         if (!drafted_by_dflash2 && m_a > 0u) {
                             pld.on_verify_result(m_a, n_acc);
+                        }
+                        if (pld_stats) {
+                            if (n_acc >= 2u) ++pld_stats->multi_accept_steps;
+                            if (n_acc >= 3u) ++pld_stats->width4_accept_steps;
+                        }
+                        if (done_loop) break;
+                        pending_tok = next_pending;
+                    }
+                    engine.pending_ = LLAMA_TOKEN_NULL;
+                    return true;
+                }
+#endif
+
+#if defined(__ELF__)
+                if (dflash2_local_ready && spec_mode >= 2u) {
+                    llama_memory_t kv_mem_df = llama_get_memory(engine.context_);
+                    const std::uint32_t ov_bt  = dflash2_block_override & 0xFFu;
+                    const std::uint32_t ov_cap = (dflash2_block_override >> 8u) & 0xFFu;
+                    const std::uint32_t cfg_bt_raw =
+                        (ov_bt >= 2u && ov_bt <= 16u)
+                            ? ov_bt
+                            : qwen_api_opt::g_glim_local_dflash2_block_tokens.load(std::memory_order_relaxed);
+                    const std::uint32_t cfg_bt = std::min<std::uint32_t>(16u, std::max<std::uint32_t>(2u, cfg_bt_raw));
+                    const std::uint32_t srv_mv = qwen_api_opt::g_glim_local_dflash2_max_verify.load(std::memory_order_relaxed);
+                    const std::uint32_t cfg_mv = (ov_cap >= 1u && ov_cap <= 15u)
+                        ? ov_cap
+                        : ((ov_bt >= 2u) ? (cfg_bt - 1u) : ((srv_mv >= 1u && srv_mv < cfg_bt) ? srv_mv : (cfg_bt - 1u)));
+                    const float cfg_pmin = (dflash2_p_min_override >= 0.0f && dflash2_p_min_override <= 0.95f)
+                        ? dflash2_p_min_override
+                        : qwen_api_opt::g_glim_local_dflash2_p_min.load(std::memory_order_relaxed);
+                    std::uint32_t df_consec_zero = 0u;
+                    std::uint32_t df_cooldown    = 0u;
+                    float         df_acc_ema     = 0.62f;
+
+                    while (generated < max_out && std::uint64_t(cur_pos) + 1u <= n_ctx_live) {
+                        abort_spec_batch = false;
+                        sync_full_logits_mode();
+                        const bool spec_allowed_now = sampler_ctrl.allow_speculative_drafting();
+                        const std::uint32_t rem_out = max_out - generated;
+                        const std::uint32_t rem_ctx = static_cast<std::uint32_t>(n_ctx_live - std::uint32_t(cur_pos));
+                        const std::uint32_t max_rem_draft = (spec_allowed_now && rem_out > 1u && rem_ctx > 1u)
+                            ? std::min<std::uint32_t>({15u, rem_out - 1u, rem_ctx - 1u})
+                            : 0u;
+                        const std::uint32_t max_draft_df = std::min<std::uint32_t>({max_rem_draft, cfg_bt - 1u, cfg_mv});
+
+                        std::int32_t draft_buf[16]{};
+                        std::uint32_t m_a = 0u;
+                        bool drafted_by_dflash2 = false;
+                        bool invoked_dflash2    = false;
+
+                        // 1. Run 0.002 ms multi-order Session Suffix Automaton (4-gram / 3-gram / kConvSeedPhrases) FIRST!
+                        //    On any high-consensus suffix hit (82-97% acceptance), we skip the ~14 ms DFlash-2 pass completely.
+                        if (max_rem_draft >= 1u && allow_suffix_cfg &&
+                            (!gram_guard.chain || pending_tok != kGlimmerEomTokenId)) {
+                            const auto td_lin = pld.draft_tree_width5(std::min<std::uint32_t>(4u, max_rem_draft), false);
+                            while (m_a < td_lin.n_a && td_lin.a[m_a] >= 0 && td_lin.a[m_a] < n_vocab &&
+                                   !llama_vocab_is_eog(engine.vocabulary_, td_lin.a[m_a]) &&
+                                   (!gram_guard.chain || td_lin.a[m_a] != kGlimmerEomTokenId)) {
+                                draft_buf[m_a] = static_cast<std::int32_t>(td_lin.a[m_a]);
+                                ++m_a;
+                            }
+                        }
+
+                        // 2. When Suffix Automaton has no match, run Official 5-Layer DFlash-2 gated by adaptive rejection cooldown.
+                        if (m_a == 0u && max_draft_df >= 1u && sampling.is_pure_greedy() &&
+                            gram_guard.chain == nullptr && !cur_full_logits_mode) {
+                            if (df_cooldown > 0u) {
+                                --df_cooldown;
+                            } else {
+                                invoked_dflash2 = true;
+                                std::int32_t raw_df[16]{};
+                                const std::uint32_t eff_df_b = std::min<std::uint32_t>(cfg_bt, 1u + max_rem_draft);
+                                const std::uint32_t got_df = qwen_glim_dflash2_draft_block(
+                                    static_cast<std::int32_t>(pending_tok),
+                                    static_cast<std::int32_t>(cur_pos),
+                                    eff_df_b | (max_draft_df << 8u),
+                                    cfg_pmin,
+                                    raw_df);
+                                while (m_a < got_df && m_a < max_draft_df &&
+                                       raw_df[m_a] >= 0 && raw_df[m_a] < n_vocab &&
+                                       !llama_vocab_is_eog(engine.vocabulary_, static_cast<llama_token>(raw_df[m_a]))) {
+                                    draft_buf[m_a] = raw_df[m_a];
+                                    ++m_a;
+                                }
+                                if (m_a > 0u) {
+                                    drafted_by_dflash2 = true;
+                                } else if (++df_consec_zero >= 2u) {
+                                    df_cooldown = 2u;
+                                    df_consec_zero = 0u;
+                                }
+                            }
+                        }
+
+                        if (cur_pos >= 2304 && qwen_context_iswa_prune_swa_before != nullptr) {
+                            (void)qwen_context_iswa_prune_swa_before(engine.context_, 0, cur_pos - 2304);
+                        }
+
+                        const llama_pos step_base_pos = cur_pos;
+                        const std::uint32_t n_cols = 1u + m_a;
+                        const bool want_df_now =
+                            sampling.is_pure_greedy() &&
+                            (gram_guard.chain == nullptr) &&
+                            !cur_full_logits_mode &&
+                            spec_allowed_now;
+
+                        if (qwen_glim_tail_tap_arm) {
+                            qwen_glim_tail_tap_arm(want_df_now);
+                        }
+                        reset_flops_cap();
+                        llama_batch_ext_clear(engine.batch_);
+                        for (std::uint32_t j = 0u; j < n_cols; ++j) {
+                            const llama_token vtok = (j == 0u)
+                                ? pending_tok
+                                : static_cast<llama_token>(draft_buf[j - 1u]);
+                            const int32_t bidx = llama_batch_ext_add_token(engine.batch_, 0, vtok);
+                            const llama_pos bpos = step_base_pos + static_cast<llama_pos>(j);
+                            if (bidx < 0 ||
+                                !llama_batch_ext_set_pos(engine.batch_, bidx, &bpos) ||
+                                !llama_batch_ext_set_output_logits(engine.batch_, bidx, true)) {
+                                if (qwen_glim_tail_tap_arm) qwen_glim_tail_tap_arm(false);
+                                throw std::runtime_error("Failed to build 52L DFlash-2 verification batch");
+                            }
+                        }
+                        if (llama_process(engine.context_, LLAMA_PROCESS_TYPE_DECODE, engine.batch_) != 0) {
+                            if (qwen_glim_tail_tap_arm) qwen_glim_tail_tap_arm(false);
+                            throw std::runtime_error("52L DFlash-2 verification decode failed");
+                        }
+                        llama_synchronize(engine.context_);
+                        qwen_app_protection_commit();
+                        if (qwen_glim_tail_tap_arm) {
+                            qwen_glim_tail_tap_arm(false);
+                        }
+
+                        std::uint32_t n_acc = 0u;
+                        std::uint32_t n_committed_kv = 0u;
+                        bool done_loop = false;
+                        llama_token next_pending = LLAMA_TOKEN_NULL;
+                        const std::uint8_t lin_cols = static_cast<std::uint8_t>(n_cols);
+                        const std::uint8_t lin_src_tag = drafted_by_dflash2 ? 4u : (m_a > 0u ? 1u : 0u);
+
+                        for (std::uint32_t k = 0u; k <= m_a; ++k) {
+                            const float * lg_k = llama_get_logits_ith(engine.context_, static_cast<int32_t>(k));
+                            if (!lg_k) {
+                                throw std::runtime_error("52L DFlash-2 verification missing logits row");
+                            }
+                            float mg_k = 0.0f;
+                            const llama_token tgt_k = sample_and_accept_exact(lg_k, on_trace ? &mg_k : nullptr);
+                            if (k < m_a && pld_stats) {
+                                ++pld_stats->drafts;
+                                if (drafted_by_dflash2) ++pld_stats->dflash2_drafts;
+                                else ++pld_stats->ngram_drafts;
+                            }
+                            if (k < m_a && tgt_k == static_cast<llama_token>(draft_buf[k])) {
+                                ++n_acc;
+                                if (pld_stats) {
+                                    ++pld_stats->accepted;
+                                    if (drafted_by_dflash2) ++pld_stats->dflash2_accepted;
+                                    else ++pld_stats->ngram_accepted;
+                                }
+                                if (!emit_checked(tgt_k, mg_k, lin_cols, lin_src_tag)) {
+                                    if (1u + n_acc < n_cols) {
+                                        (void)llama_memory_seq_rm(
+                                            kv_mem_df, 0,
+                                            step_base_pos + static_cast<llama_pos>(1u + n_acc), -1);
+                                    }
+                                    n_committed_kv = 1u + n_acc;
+                                    cur_pos = step_base_pos + static_cast<llama_pos>(n_committed_kv);
+                                    engine.position_ = cur_pos;
+                                    done_loop = true;
+                                    break;
+                                }
+                                if (abort_spec_batch) {
+                                    (void)llama_memory_seq_rm(
+                                        kv_mem_df, 0,
+                                        step_base_pos + static_cast<llama_pos>(n_acc), -1);
+                                    n_committed_kv = n_acc;
+                                    cur_pos = step_base_pos + static_cast<llama_pos>(n_committed_kv);
+                                    engine.position_ = cur_pos;
+                                    next_pending = tgt_k;
+                                    break;
+                                }
+                            } else {
+                                if (k < m_a && pld_stats) {
+                                    ++pld_stats->rejected;
+                                }
+                                if (k < m_a) {
+                                    (void)llama_memory_seq_rm(
+                                        kv_mem_df, 0,
+                                        step_base_pos + static_cast<llama_pos>(1u + n_acc), -1);
+                                }
+                                n_committed_kv = 1u + n_acc;
+                                cur_pos = step_base_pos + static_cast<llama_pos>(n_committed_kv);
+                                engine.position_ = cur_pos;
+                                next_pending = tgt_k;
+                                if (!emit_checked(next_pending, mg_k, lin_cols, (m_a > 0u) ? 3u : 0u)) {
+                                    done_loop = true;
+                                }
+                                break;
+                            }
+                        }
+
+                        if (want_df_now && n_committed_kv > 0u) {
+                            (void)qwen_glim_dflash2_inject_kv(
+                                static_cast<std::int32_t>(step_base_pos),
+                                n_committed_kv,
+                                nullptr,
+                                0u);
+                        }
+                        if (drafted_by_dflash2 && m_a > 0u) {
+                            const float step_rate = static_cast<float>(n_acc) / static_cast<float>(m_a);
+                            df_acc_ema = 0.80f * df_acc_ema + 0.20f * step_rate;
+                            if (n_acc == 0u) {
+                                if (++df_consec_zero >= 2u && df_acc_ema < 0.48f) {
+                                    df_cooldown = 2u;
+                                    df_consec_zero = 0u;
+                                }
+                            } else {
+                                df_consec_zero = 0u;
+                            }
+                        } else if (!invoked_dflash2 && m_a > 0u) {
+                            pld.on_verify_result(m_a, n_acc);
+                            if (n_acc >= 2u) {
+                                df_consec_zero = 0u;
+                            }
                         }
                         if (pld_stats) {
                             if (n_acc >= 2u) ++pld_stats->multi_accept_steps;

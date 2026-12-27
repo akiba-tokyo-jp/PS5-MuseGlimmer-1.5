@@ -34,7 +34,10 @@
 #include <netdb.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
+#include <sys/mman.h>
+#include <sys/select.h>
 #include <sys/socket.h>
+#include <sys/time.h>
 #include <sys/types.h>
 #include <sys/uio.h>
 #include <unistd.h>
@@ -46,31 +49,36 @@ enum class PipelineRole : std::uint8_t {
     Standalone = 0,
     Head       = 1,
     Tail       = 2,
+    KvVault    = 3,
 };
 
 inline const char * pipeline_role_name(PipelineRole r) noexcept {
     switch (r) {
-        case PipelineRole::Head: return "head";
-        case PipelineRole::Tail: return "tail";
-        default:                 return "standalone";
+        case PipelineRole::Head:    return "head";
+        case PipelineRole::Tail:    return "tail";
+        case PipelineRole::KvVault: return "kv_vault";
+        default:                    return "standalone";
     }
 }
 
 inline PipelineRole parse_pipeline_role(const std::string & s) noexcept {
     if (s == "head" || s == "HEAD" || s == "Head") return PipelineRole::Head;
     if (s == "tail" || s == "TAIL" || s == "Tail") return PipelineRole::Tail;
+    if (s == "kv_vault" || s == "KV_VAULT" || s == "KvVault" || s == "vault") return PipelineRole::KvVault;
     return PipelineRole::Standalone;
 }
 
 struct DualPipelineConfig {
-    PipelineRole role                 = PipelineRole::Standalone;
-    int          rpc_port             = 8089;
-    std::string  peer_host;
-    int          peer_port            = 8089;
-    bool         dflash2_enabled      = true;
-    std::uint32_t dflash2_block_tokens = 4u; // B in [2..16] (1 anchor + B-1 draft tokens; B=4 targets narrow _c4 Wave64 fusion)
-    float        dflash2_p_min        = 0.06f;
-    std::string  dflash2_bundle_path;
+    PipelineRole  role                 = PipelineRole::Standalone;
+    int           rpc_port             = 8089;
+    std::string   peer_host;
+    int           peer_port            = 8089;
+    bool          dflash2_enabled      = true;
+    std::uint32_t dflash2_block_tokens = 4u; // B in [2..16] (1 anchor + B-1 draft tokens; B=4, p_min=0.60 hardware optimum)
+    float         dflash2_p_min        = 0.60f;
+    std::string   dflash2_bundle_path;
+    std::uint64_t kv_vault_max_bytes           = (5632ull << 20); // 5.5 GiB Gigabit RAM Prefix KV Vault ceiling
+    std::uint64_t kv_vault_min_free_flex_bytes = (1280ull << 20); // >= 1,280 MiB live OS Flexible RAM safety floor
 };
 
 static constexpr std::uint32_t kDualReqMagic      = 0x3244474Du; // "MGD2"
@@ -90,6 +98,13 @@ static constexpr std::uint16_t kDualCmdPingStatus   = 1u;
 static constexpr std::uint16_t kDualCmdKvOp         = 2u;
 static constexpr std::uint16_t kDualCmdPrefillChunk = 3u;
 static constexpr std::uint16_t kDualCmdDecodeVerify = 4u;
+static constexpr std::uint16_t kDualCmdVaultPing    = 10u;
+static constexpr std::uint16_t kDualCmdVaultPut     = 11u;
+static constexpr std::uint16_t kDualCmdVaultGet     = 12u;
+static constexpr std::uint16_t kDualCmdVaultDelete  = 13u;
+
+static constexpr std::uint32_t kDualKvVaultMaxSlots = 32u;
+static constexpr std::size_t   kDualKvVaultMaxBlobBytes = (384ull << 20);
 
 // KV sub-operations (DualRpcReqHeader::arg0)
 static constexpr std::int32_t kDualKvClear                 = 1;
@@ -176,6 +191,21 @@ struct DualTailStatusPayload {
     std::uint64_t dflash2_stats[9]; // loaded, direct_b, flex_b, inj_calls, inj_toks, inj_us, dft_calls, dft_toks, dft_us
 };
 static_assert(sizeof(DualTailStatusPayload) == 136, "DualTailStatusPayload must be 136 bytes");
+
+struct DualKvVaultStatusPayload {
+    std::uint64_t max_bytes;
+    std::uint64_t used_bytes;
+    std::uint64_t avail_flex_bytes;
+    std::uint64_t put_calls;
+    std::uint64_t get_hits;
+    std::uint64_t get_misses;
+    std::uint64_t evictions;
+    std::uint64_t bytes_rx;
+    std::uint64_t bytes_tx;
+    std::uint32_t active_slots;
+    std::uint32_t max_slots;
+};
+static_assert(sizeof(DualKvVaultStatusPayload) == 80, "DualKvVaultStatusPayload must be 80 bytes");
 #pragma pack(pop)
 
 // =============================================================================
@@ -539,7 +569,7 @@ inline bool send_all_exact(int fd, const void * src, std::size_t len) noexcept {
     flags |= MSG_NOSIGNAL;
 #endif
     while (done < len) {
-        const std::size_t chunk = std::min<std::size_t>(len - done, 8u << 20);
+        const std::size_t chunk = std::min<std::size_t>(len - done, 1u << 20);
         const ssize_t w = ::send(fd, p + done, chunk, flags);
         if (w < 0) {
             if (errno == EINTR) continue;
@@ -591,7 +621,7 @@ inline bool recv_all_exact(int fd, void * dst, std::size_t len) noexcept {
     auto * p = static_cast<std::uint8_t *>(dst);
     std::size_t done = 0u;
     while (done < len) {
-        const std::size_t chunk = std::min<std::size_t>(len - done, 8u << 20);
+        const std::size_t chunk = std::min<std::size_t>(len - done, 1u << 20);
         const ssize_t r = ::recv(fd, p + done, chunk, 0);
         if (r < 0) {
             if (errno == EINTR) continue;
@@ -1340,6 +1370,877 @@ public:
         (void)cur_pos; (void)n_cols; (void)draft_ids; (void)x27_f32; (void)tap1_f32; (void)tap13_f32; (void)tap25_f32;
         (void)need_full_logits; (void)want_dflash; (void)n_vocab; (void)out_row_stride;
         return nullptr;
+#endif
+    }
+};
+
+// =============================================================================
+// Gigabit Remote 128K Prefix KV Cache Vault (0 B GPU-Wired RAM, Anonymous mmap)
+// =============================================================================
+class RemoteKvVaultStore {
+    struct VaultSlot {
+        bool           valid      = false;
+        std::uint8_t * ptr        = nullptr;
+        std::size_t    map_bytes  = 0u;
+        std::size_t    blob_bytes = 0u;
+        std::uint64_t  last_used  = 0u;
+    };
+
+    mutable std::mutex mtx_;
+    std::array<VaultSlot, kDualKvVaultMaxSlots> slots_{};
+    std::uint64_t max_bytes_           = (5632ull << 20);
+    std::uint64_t min_free_flex_bytes_ = (1280ull << 20);
+    std::uint64_t (*avail_flex_fn_)() noexcept = nullptr;
+    std::uint64_t used_bytes_ = 0u;
+    std::uint64_t lru_tick_   = 0u;
+    std::uint64_t put_calls_  = 0u;
+    std::uint64_t get_hits_   = 0u;
+    std::uint64_t get_misses_ = 0u;
+    std::uint64_t evictions_  = 0u;
+    std::uint64_t bytes_rx_   = 0u;
+    std::uint64_t bytes_tx_   = 0u;
+
+    static std::size_t align_map_size(std::size_t n) noexcept {
+        constexpr std::size_t kGran = (2ull << 20);
+        return ((n + kGran - 1u) / kGran) * kGran;
+    }
+
+    void free_slot_locked(VaultSlot & s) noexcept {
+        if (s.ptr && s.map_bytes > 0u) {
+#if !defined(_WIN32)
+            (void)::munmap(s.ptr, s.map_bytes);
+#else
+            delete[] s.ptr;
+#endif
+            if (used_bytes_ >= s.map_bytes) used_bytes_ -= s.map_bytes;
+            else used_bytes_ = 0u;
+        }
+        s = VaultSlot{};
+    }
+
+    std::uint64_t query_flex_locked() const noexcept {
+        return avail_flex_fn_ ? avail_flex_fn_() : std::numeric_limits<std::uint64_t>::max();
+    }
+
+    bool evict_oldest_locked(int avoid_idx) noexcept {
+        int victim = -1;
+        for (std::uint32_t i = 0u; i < kDualKvVaultMaxSlots; ++i) {
+            if (static_cast<int>(i) == avoid_idx || !slots_[i].valid) continue;
+            if (victim < 0 || slots_[i].last_used < slots_[std::size_t(victim)].last_used) {
+                victim = static_cast<int>(i);
+            }
+        }
+        if (victim < 0) return false;
+        free_slot_locked(slots_[std::size_t(victim)]);
+        ++evictions_;
+        return true;
+    }
+
+public:
+    RemoteKvVaultStore(
+        std::uint64_t max_bytes = (5632ull << 20),
+        std::uint64_t min_free_flex_bytes = (1280ull << 20),
+        std::uint64_t (*avail_flex_fn)() noexcept = nullptr) noexcept
+        : max_bytes_(max_bytes),
+          min_free_flex_bytes_(min_free_flex_bytes),
+          avail_flex_fn_(avail_flex_fn) {}
+
+    ~RemoteKvVaultStore() {
+        clear_all();
+    }
+
+    RemoteKvVaultStore(const RemoteKvVaultStore &) = delete;
+    RemoteKvVaultStore & operator=(const RemoteKvVaultStore &) = delete;
+
+    void clear_all() noexcept {
+        std::lock_guard<std::mutex> lk(mtx_);
+        for (auto & s : slots_) free_slot_locked(s);
+        used_bytes_ = 0u;
+    }
+
+    bool delete_slot(std::int32_t slot_idx) noexcept {
+        if (slot_idx < 0) {
+            clear_all();
+            return true;
+        }
+        if (static_cast<std::uint32_t>(slot_idx) >= kDualKvVaultMaxSlots) return false;
+        std::lock_guard<std::mutex> lk(mtx_);
+        free_slot_locked(slots_[std::size_t(slot_idx)]);
+        return true;
+    }
+
+    void add_wire_rx(std::uint64_t b) noexcept {
+        std::lock_guard<std::mutex> lk(mtx_);
+        bytes_rx_ += b;
+    }
+
+    void add_wire_tx(std::uint64_t b) noexcept {
+        std::lock_guard<std::mutex> lk(mtx_);
+        bytes_tx_ += b;
+    }
+
+#if !defined(_WIN32)
+    bool put_slot_from_socket(int cfd, std::uint32_t slot_idx, std::size_t blob_bytes) noexcept {
+        if (cfd < 0 || slot_idx >= kDualKvVaultMaxSlots || blob_bytes == 0u || blob_bytes > kDualKvVaultMaxBlobBytes) {
+            return false;
+        }
+        const std::size_t need_map = align_map_size(blob_bytes);
+        if (need_map > max_bytes_) {
+            // Drain socket payload to keep stream framed if caller sent oversized blob
+            std::uint8_t drain[65536];
+            std::size_t rem = blob_bytes;
+            while (rem > 0u) {
+                const std::size_t take = std::min<std::size_t>(rem, sizeof(drain));
+                if (!recv_all_exact(cfd, drain, take)) return false;
+                rem -= take;
+            }
+            return false;
+        }
+
+        // Allocate outside lock? No: first evict under lock so budget + OS Flexible RAM floor hold strictly,
+        // then mmap, receive payload outside lock into newly mapped private buffer so concurrent GETs never stall,
+        // and commit under lock!
+        {
+            std::lock_guard<std::mutex> lk(mtx_);
+            ++put_calls_;
+            if (slots_[slot_idx].valid) {
+                free_slot_locked(slots_[slot_idx]);
+            }
+            while (used_bytes_ + need_map > max_bytes_ ||
+                   (avail_flex_fn_ != nullptr && query_flex_locked() < need_map + min_free_flex_bytes_)) {
+                if (!evict_oldest_locked(static_cast<int>(slot_idx))) {
+                    break;
+                }
+            }
+            if (used_bytes_ + need_map > max_bytes_ ||
+                (avail_flex_fn_ != nullptr && query_flex_locked() < need_map + min_free_flex_bytes_)) {
+                // Drain payload cleanly and report miss/oom
+                std::uint8_t drain[65536];
+                std::size_t rem = blob_bytes;
+                while (rem > 0u) {
+                    const std::size_t take = std::min<std::size_t>(rem, sizeof(drain));
+                    if (!recv_all_exact(cfd, drain, take)) return false;
+                    rem -= take;
+                }
+                return false;
+            }
+            used_bytes_ += need_map; // reserve quota while receiving
+        }
+
+        void * mem = ::mmap(nullptr, need_map, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        if (mem == MAP_FAILED || mem == nullptr) {
+            {
+                std::lock_guard<std::mutex> lk(mtx_);
+                if (used_bytes_ >= need_map) used_bytes_ -= need_map;
+                else used_bytes_ = 0u;
+            }
+            std::uint8_t drain[65536];
+            std::size_t rem = blob_bytes;
+            while (rem > 0u) {
+                const std::size_t take = std::min<std::size_t>(rem, sizeof(drain));
+                if (!recv_all_exact(cfd, drain, take)) return false;
+                rem -= take;
+            }
+            return false;
+        }
+
+        if (!recv_all_exact(cfd, mem, blob_bytes)) {
+            (void)::munmap(mem, need_map);
+            std::lock_guard<std::mutex> lk(mtx_);
+            if (used_bytes_ >= need_map) used_bytes_ -= need_map;
+            else used_bytes_ = 0u;
+            return false;
+        }
+
+        std::lock_guard<std::mutex> lk(mtx_);
+        if (avail_flex_fn_ != nullptr && query_flex_locked() < (min_free_flex_bytes_ * 3ull) / 4ull) {
+            (void)::munmap(mem, need_map);
+            if (used_bytes_ >= need_map) used_bytes_ -= need_map;
+            else used_bytes_ = 0u;
+            return false;
+        }
+        auto & dst = slots_[slot_idx];
+        if (dst.valid) {
+            free_slot_locked(dst);
+        }
+        dst.valid      = true;
+        dst.ptr        = static_cast<std::uint8_t *>(mem);
+        dst.map_bytes  = need_map;
+        dst.blob_bytes = blob_bytes;
+        dst.last_used  = ++lru_tick_;
+        bytes_rx_     += blob_bytes;
+        return true;
+    }
+
+    // Stream slot (or prefix slice up to max_read_bytes when max_read_bytes > 0) directly to cfd
+    bool send_slot_to_socket(int cfd, std::uint32_t slot_idx, std::uint32_t seq_no, std::size_t max_read_bytes) noexcept {
+        std::lock_guard<std::mutex> lk(mtx_);
+        if (slot_idx >= kDualKvVaultMaxSlots || !slots_[slot_idx].valid || !slots_[slot_idx].ptr || slots_[slot_idx].blob_bytes == 0u) {
+            ++get_misses_;
+            DualRpcRespHeader miss{ kDualRespMagic, kDualCmdVaultGet, kDualStatusMiss, seq_no, 0u, 0, 0, 0u, 0u };
+            return send_all_exact(cfd, &miss, sizeof(miss));
+        }
+        auto & s = slots_[slot_idx];
+        if (max_read_bytes == 0u) {
+            s.last_used = ++lru_tick_;
+            ++get_hits_;
+        }
+        const std::size_t send_len = (max_read_bytes > 0u)
+            ? std::min<std::size_t>(s.blob_bytes, max_read_bytes)
+            : s.blob_bytes;
+        DualRpcRespHeader resp{};
+        resp.magic         = kDualRespMagic;
+        resp.cmd           = kDualCmdVaultGet;
+        resp.status        = kDualStatusOk;
+        resp.seq_no        = seq_no;
+        resp.payload_bytes = static_cast<std::uint32_t>(send_len);
+        resp.res0          = static_cast<std::int32_t>(s.blob_bytes);
+        const bool ok = send_all_exact(cfd, &resp, sizeof(resp)) &&
+                        (send_len == 0u || send_all_exact(cfd, s.ptr, send_len));
+        if (ok) {
+            bytes_tx_ += sizeof(resp) + send_len;
+        }
+        return ok;
+    }
+#endif
+
+    DualKvVaultStatusPayload snapshot_status() const noexcept {
+        std::lock_guard<std::mutex> lk(mtx_);
+        DualKvVaultStatusPayload st{};
+        st.max_bytes        = max_bytes_;
+        st.used_bytes       = used_bytes_;
+        st.avail_flex_bytes = avail_flex_fn_ ? avail_flex_fn_() : 0ull;
+        st.put_calls        = put_calls_;
+        st.get_hits         = get_hits_;
+        st.get_misses       = get_misses_;
+        st.evictions        = evictions_;
+        st.bytes_rx         = bytes_rx_;
+        st.bytes_tx         = bytes_tx_;
+        std::uint32_t cnt   = 0u;
+        for (const auto & s : slots_) {
+            if (s.valid) ++cnt;
+        }
+        st.active_slots = cnt;
+        st.max_slots    = kDualKvVaultMaxSlots;
+        return st;
+    }
+};
+
+#if !defined(_WIN32)
+inline void configure_vault_client_timeouts(int fd, int timeout_ms = 2500) noexcept {
+    if (fd < 0 || timeout_ms <= 0) return;
+    struct timeval tv{};
+    tv.tv_sec  = timeout_ms / 1000;
+    tv.tv_usec = (timeout_ms % 1000) * 1000;
+    (void)::setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+    (void)::setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+}
+
+inline int bind_listen_tcp_port(int port, int * out_bound_port = nullptr) noexcept {
+    ignore_sigpipe_once();
+    const int lfd = ::socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+    if (lfd < 0) return -1;
+    int one = 1;
+    (void)::setsockopt(lfd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
+    sockaddr_in addr{};
+    addr.sin_family      = AF_INET;
+    addr.sin_addr.s_addr = htonl(INADDR_ANY);
+    addr.sin_port        = htons(static_cast<std::uint16_t>(port >= 0 ? port : 0));
+    if (::bind(lfd, reinterpret_cast<sockaddr *>(&addr), sizeof(addr)) != 0 ||
+        ::listen(lfd, 16) != 0) {
+        ::close(lfd);
+        return -1;
+    }
+    if (out_bound_port) {
+        socklen_t alen = sizeof(addr);
+        if (::getsockname(lfd, reinterpret_cast<sockaddr *>(&addr), &alen) == 0) {
+            *out_bound_port = ntohs(addr.sin_port);
+        }
+    }
+    return lfd;
+}
+
+inline bool serve_vault_rpc_one_request(int cfd, RemoteKvVaultStore * store) noexcept {
+    DualRpcReqHeader req{};
+    if (!recv_all_exact(cfd, &req, sizeof(req))) return false;
+    if (req.magic != kDualReqMagic) return false;
+    store->add_wire_rx(sizeof(req));
+
+    if (req.cmd == kDualCmdVaultPing) {
+        if (req.payload_bytes != 0u) return false;
+        const DualKvVaultStatusPayload st = store->snapshot_status();
+        DualRpcRespHeader resp{
+            kDualRespMagic, req.cmd, kDualStatusOk, req.seq_no,
+            static_cast<std::uint32_t>(sizeof(st)),
+            static_cast<std::int32_t>(st.active_slots), 0, 0u, 0u
+        };
+        if (!send_all_exact(cfd, &resp, sizeof(resp)) || !send_all_exact(cfd, &st, sizeof(st))) {
+            return false;
+        }
+        store->add_wire_tx(sizeof(resp) + sizeof(st));
+        return true;
+    }
+    if (req.cmd == kDualCmdVaultPut) {
+        const std::int32_t slot_i = req.arg0;
+        if (slot_i < 0 || static_cast<std::uint32_t>(slot_i) >= kDualKvVaultMaxSlots || req.payload_bytes == 0u) {
+            return false;
+        }
+        const bool ok = store->put_slot_from_socket(cfd, static_cast<std::uint32_t>(slot_i), req.payload_bytes);
+        DualRpcRespHeader resp{
+            kDualRespMagic, req.cmd, ok ? kDualStatusOk : kDualStatusMiss, req.seq_no,
+            0u, slot_i, 0, 0u, 0u
+        };
+        if (!send_all_exact(cfd, &resp, sizeof(resp))) return false;
+        store->add_wire_tx(sizeof(resp));
+        return true;
+    }
+    if (req.cmd == kDualCmdVaultGet) {
+        if (req.payload_bytes != 0u) return false;
+        const std::int32_t slot_i = req.arg0;
+        const std::size_t max_read = static_cast<std::size_t>(req.arg2);
+        if (slot_i < 0 || static_cast<std::uint32_t>(slot_i) >= kDualKvVaultMaxSlots) {
+            DualRpcRespHeader miss{ kDualRespMagic, req.cmd, kDualStatusMiss, req.seq_no, 0u, 0, 0, 0u, 0u };
+            return send_all_exact(cfd, &miss, sizeof(miss));
+        }
+        return store->send_slot_to_socket(cfd, static_cast<std::uint32_t>(slot_i), req.seq_no, max_read);
+    }
+    if (req.cmd == kDualCmdVaultDelete) {
+        if (req.payload_bytes != 0u) return false;
+        const bool ok = store->delete_slot(req.arg0);
+        DualRpcRespHeader resp{
+            kDualRespMagic, req.cmd, ok ? kDualStatusOk : kDualStatusErr, req.seq_no,
+            0u, 0, 0, 0u, 0u
+        };
+        if (!send_all_exact(cfd, &resp, sizeof(resp))) return false;
+        store->add_wire_tx(sizeof(resp));
+        return true;
+    }
+    return false;
+}
+
+inline void serve_vault_http_once(
+    int cfd,
+    int rpc_port,
+    RemoteKvVaultStore * store,
+    const std::chrono::steady_clock::time_point & t_boot) noexcept
+{
+    configure_vault_client_timeouts(cfd, 2000);
+    char req_buf[2048]{};
+    const ssize_t got = ::recv(cfd, req_buf, sizeof(req_buf) - 1u, 0);
+    if (got > 0) {
+        const DualKvVaultStatusPayload st = store->snapshot_status();
+        const double up_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_boot).count();
+        char body[1536];
+        const int body_len = std::snprintf(
+            body, sizeof(body),
+            "{\"status\":\"ok\",\"state\":\"READY\",\"ready\":true,\"busy\":false,"
+            "\"title_id\":\"PPSA99195\",\"model\":\"muse-glimmer-1.5-30b\",\"n_ctx\":131072,"
+            "\"pipeline_role\":\"kv_vault\",\"rpc_port\":%d,\"uptime_s\":%.3f,"
+            "\"kv_vault\":{\"max_bytes\":%llu,\"used_bytes\":%llu,\"available_flexible_bytes\":%llu,"
+            "\"active_slots\":%u,\"max_slots\":%u,\"put_calls\":%llu,\"get_hits\":%llu,"
+            "\"get_misses\":%llu,\"evictions\":%llu,\"bytes_rx\":%llu,\"bytes_tx\":%llu},"
+            "\"extra\":{\"title_id\":\"PPSA99195\",\"n_ctx\":131072,\"pipeline_role\":\"kv_vault\","
+            "\"profile\":\"profile_remote_kv_vault\",\"gpu_wired_bytes\":0}}\n",
+            rpc_port,
+            up_s,
+            static_cast<unsigned long long>(st.max_bytes),
+            static_cast<unsigned long long>(st.used_bytes),
+            static_cast<unsigned long long>(st.avail_flex_bytes),
+            st.active_slots,
+            st.max_slots,
+            static_cast<unsigned long long>(st.put_calls),
+            static_cast<unsigned long long>(st.get_hits),
+            static_cast<unsigned long long>(st.get_misses),
+            static_cast<unsigned long long>(st.evictions),
+            static_cast<unsigned long long>(st.bytes_rx),
+            static_cast<unsigned long long>(st.bytes_tx));
+        const int safe_blen = (body_len > 0 && body_len < static_cast<int>(sizeof(body))) ? body_len : 0;
+        char hdr[384];
+        const int hdr_len = std::snprintf(
+            hdr, sizeof(hdr),
+            "HTTP/1.1 200 OK\r\n"
+            "Content-Type: application/json; charset=utf-8\r\n"
+            "Content-Length: %d\r\n"
+            "Access-Control-Allow-Origin: *\r\n"
+            "Connection: close\r\n\r\n",
+            safe_blen);
+        if (hdr_len > 0) {
+            (void)send_all_exact(cfd, hdr, static_cast<std::size_t>(hdr_len));
+            if (safe_blen > 0) {
+                (void)send_all_exact(cfd, body, static_cast<std::size_t>(safe_blen));
+            }
+        }
+    }
+    ::close(cfd);
+}
+
+inline int run_remote_kv_vault_daemon(
+    int http_port,
+    int rpc_port,
+    std::uint64_t max_bytes = (5632ull << 20),
+    std::uint64_t min_free_flex_bytes = (1280ull << 20),
+    std::uint64_t (*avail_flex_fn)() noexcept = nullptr,
+    std::atomic<bool> * stop_flag = nullptr,
+    int * out_bound_http_port = nullptr,
+    int * out_bound_rpc_port = nullptr,
+    std::atomic<bool> * ready_flag = nullptr) noexcept
+{
+    int bound_rpc = rpc_port;
+    const int rfd = bind_listen_tcp_port(rpc_port, &bound_rpc);
+    if (rfd < 0) return 1;
+    if (out_bound_rpc_port) *out_bound_rpc_port = bound_rpc;
+
+    int bound_http = http_port;
+    int hfd = -1;
+    if (http_port >= 0) {
+        hfd = bind_listen_tcp_port(http_port, &bound_http);
+        if (hfd < 0) {
+            ::close(rfd);
+            return 1;
+        }
+        if (out_bound_http_port) *out_bound_http_port = bound_http;
+    }
+
+    // Single-threaded event loop (0 pthread_create / 0 __emutls thread-exit hooks / 0 ps5_heap allocations!)
+    RemoteKvVaultStore store(max_bytes, min_free_flex_bytes, avail_flex_fn);
+    const auto t_boot = std::chrono::steady_clock::now();
+    std::array<int, 8> rpc_clients{};
+    rpc_clients.fill(-1);
+    std::size_t next_evict_client = 0u;
+
+    if (ready_flag) {
+        ready_flag->store(true, std::memory_order_release);
+    }
+
+    while (!stop_flag || !stop_flag->load(std::memory_order_acquire)) {
+        fd_set rfds;
+        FD_ZERO(&rfds);
+        FD_SET(rfd, &rfds);
+        int max_fd = rfd;
+        if (hfd >= 0) {
+            FD_SET(hfd, &rfds);
+            if (hfd > max_fd) max_fd = hfd;
+        }
+        for (int cfd : rpc_clients) {
+            if (cfd >= 0) {
+                FD_SET(cfd, &rfds);
+                if (cfd > max_fd) max_fd = cfd;
+            }
+        }
+        struct timeval tv{};
+        tv.tv_sec  = 0;
+        tv.tv_usec = 200000; // 200 ms poll granularity for clean stop_flag shutdown
+        const int nready = ::select(max_fd + 1, &rfds, nullptr, nullptr, &tv);
+        if (nready < 0) {
+            if (errno == EINTR) continue;
+            break;
+        }
+        if (nready == 0) continue;
+
+        if (stop_flag && stop_flag->load(std::memory_order_acquire)) {
+            break;
+        }
+
+        if (hfd >= 0 && FD_ISSET(hfd, &rfds)) {
+            const int hcfd = ::accept(hfd, nullptr, nullptr);
+            if (hcfd >= 0) {
+                serve_vault_http_once(hcfd, bound_rpc, &store, t_boot);
+            }
+        }
+
+        if (FD_ISSET(rfd, &rfds)) {
+            const int cfd = ::accept(rfd, nullptr, nullptr);
+            if (cfd >= 0) {
+                configure_pipeline_socket(cfd);
+                configure_vault_client_timeouts(cfd, 15000);
+                bool placed = false;
+                for (int & slot_fd : rpc_clients) {
+                    if (slot_fd < 0) {
+                        slot_fd = cfd;
+                        placed = true;
+                        break;
+                    }
+                }
+                if (!placed) {
+                    const std::size_t victim = (next_evict_client++) % rpc_clients.size();
+                    ::close(rpc_clients[victim]);
+                    rpc_clients[victim] = cfd;
+                }
+            }
+        }
+
+        for (int & cfd : rpc_clients) {
+            if (cfd >= 0 && FD_ISSET(cfd, &rfds)) {
+                if (!serve_vault_rpc_one_request(cfd, &store)) {
+                    ::close(cfd);
+                    cfd = -1;
+                }
+            }
+        }
+    }
+
+    for (int & cfd : rpc_clients) {
+        if (cfd >= 0) {
+            ::close(cfd);
+            cfd = -1;
+        }
+    }
+    ::close(rfd);
+    if (hfd >= 0) {
+        (void)::shutdown(hfd, SHUT_RDWR);
+        ::close(hfd);
+    }
+    return 0;
+}
+#endif // !_WIN32
+
+class RemoteKvVaultClient {
+#if !defined(_WIN32)
+    std::string        peer_host_;
+    int                peer_port_ = 8089;
+    mutable std::mutex mtx_;
+    int                fd_        = -1;
+    std::uint32_t      seq_no_    = 0u;
+    bool               configured_ = false;
+    DualKvVaultStatusPayload cached_status_{};
+    bool               have_cached_status_ = false;
+
+    void close_locked() noexcept {
+        if (fd_ >= 0) {
+            ::close(fd_);
+            fd_ = -1;
+        }
+    }
+
+    bool ensure_connected_locked() noexcept {
+        if (!configured_) return false;
+        if (fd_ >= 0) return true;
+        fd_ = connect_tcp_nodelay(peer_host_, peer_port_);
+        if (fd_ >= 0) {
+            configure_vault_client_timeouts(fd_, 15000);
+            return true;
+        }
+        return false;
+    }
+#endif
+
+public:
+    std::atomic<std::uint64_t> put_calls{0};
+    std::atomic<std::uint64_t> put_ok{0};
+    std::atomic<std::uint64_t> get_hits{0};
+    std::atomic<std::uint64_t> get_misses{0};
+    std::atomic<std::uint64_t> bytes_tx{0};
+    std::atomic<std::uint64_t> bytes_rx{0};
+
+    RemoteKvVaultClient() = default;
+    ~RemoteKvVaultClient() { shutdown(); }
+    RemoteKvVaultClient(const RemoteKvVaultClient &) = delete;
+    RemoteKvVaultClient & operator=(const RemoteKvVaultClient &) = delete;
+
+    bool init(const std::string & host, int port) noexcept {
+#if !defined(_WIN32)
+        if (host.empty() || port <= 0 || port > 65535) return false;
+        {
+            std::lock_guard<std::mutex> lk(mtx_);
+            close_locked();
+            peer_host_  = host;
+            peer_port_  = port;
+            configured_ = true;
+        }
+        (void)ping_status();
+        return true;
+#else
+        (void)host; (void)port;
+        return false;
+#endif
+    }
+
+    void shutdown() noexcept {
+#if !defined(_WIN32)
+        std::lock_guard<std::mutex> lk(mtx_);
+        close_locked();
+        configured_ = false;
+#endif
+    }
+
+    bool is_configured() const noexcept {
+#if !defined(_WIN32)
+        return configured_;
+#else
+        return false;
+#endif
+    }
+
+    bool ping_status(DualKvVaultStatusPayload * out = nullptr) noexcept {
+#if !defined(_WIN32)
+        std::lock_guard<std::mutex> lk(mtx_);
+        for (int attempt = 0; attempt < 2; ++attempt) {
+            if (!ensure_connected_locked()) return false;
+            DualRpcReqHeader req{};
+            req.magic  = kDualReqMagic;
+            req.cmd    = kDualCmdVaultPing;
+            req.seq_no = ++seq_no_;
+            DualRpcRespHeader resp{};
+            DualKvVaultStatusPayload st{};
+            if (send_all_exact(fd_, &req, sizeof(req)) &&
+                recv_all_exact(fd_, &resp, sizeof(resp)) &&
+                resp.magic == kDualRespMagic &&
+                resp.cmd == kDualCmdVaultPing &&
+                resp.seq_no == req.seq_no &&
+                resp.status == kDualStatusOk &&
+                resp.payload_bytes == sizeof(st) &&
+                recv_all_exact(fd_, &st, sizeof(st))) {
+                cached_status_      = st;
+                have_cached_status_ = true;
+                bytes_tx.fetch_add(sizeof(req), std::memory_order_relaxed);
+                bytes_rx.fetch_add(sizeof(resp) + sizeof(st), std::memory_order_relaxed);
+                if (out) *out = st;
+                return true;
+            }
+            close_locked();
+        }
+        return false;
+#else
+        (void)out;
+        return false;
+#endif
+    }
+
+    bool get_cached_status(DualKvVaultStatusPayload * out) const noexcept {
+#if !defined(_WIN32)
+        std::lock_guard<std::mutex> lk(mtx_);
+        if (!have_cached_status_) return false;
+        if (out) *out = cached_status_;
+        return true;
+#else
+        (void)out;
+        return false;
+#endif
+    }
+
+    bool put_slot_segments(
+        std::uint32_t slot_idx,
+        const void * const * ptrs,
+        const std::size_t * lens,
+        std::size_t n_segs) noexcept
+    {
+#if !defined(_WIN32)
+        if (slot_idx >= kDualKvVaultMaxSlots || !ptrs || !lens || n_segs == 0u || n_segs > 8u) return false;
+        std::size_t total_len = 0u;
+        for (std::size_t i = 0u; i < n_segs; ++i) {
+            if (lens[i] > 0u && !ptrs[i]) return false;
+            total_len += lens[i];
+        }
+        if (total_len == 0u || total_len > kDualKvVaultMaxBlobBytes) return false;
+
+        put_calls.fetch_add(1u, std::memory_order_relaxed);
+        std::lock_guard<std::mutex> lk(mtx_);
+        for (int attempt = 0; attempt < 2; ++attempt) {
+            if (!ensure_connected_locked()) return false;
+            DualRpcReqHeader req{};
+            req.magic         = kDualReqMagic;
+            req.cmd           = kDualCmdVaultPut;
+            req.seq_no        = ++seq_no_;
+            req.payload_bytes = static_cast<std::uint32_t>(total_len);
+            req.arg0          = static_cast<std::int32_t>(slot_idx);
+
+            bool tx_ok = send_all_exact(fd_, &req, sizeof(req));
+            for (std::size_t i = 0u; tx_ok && i < n_segs; ++i) {
+                if (lens[i] > 0u) {
+                    tx_ok = send_all_exact(fd_, ptrs[i], lens[i]);
+                }
+            }
+            DualRpcRespHeader resp{};
+            if (tx_ok &&
+                recv_all_exact(fd_, &resp, sizeof(resp)) &&
+                resp.magic == kDualRespMagic &&
+                resp.cmd == kDualCmdVaultPut &&
+                resp.seq_no == req.seq_no) {
+                bytes_tx.fetch_add(sizeof(req) + total_len, std::memory_order_relaxed);
+                bytes_rx.fetch_add(sizeof(resp), std::memory_order_relaxed);
+                if (resp.status == kDualStatusOk) {
+                    put_ok.fetch_add(1u, std::memory_order_relaxed);
+                    return true;
+                }
+                return false;
+            }
+            close_locked();
+        }
+        return false;
+#else
+        (void)slot_idx; (void)ptrs; (void)lens; (void)n_segs;
+        return false;
+#endif
+    }
+
+    // Fetch up to max_read_bytes (0 = full blob) of slot_idx into out_buf (or resized vector)
+    bool get_slot_prefix(
+        std::uint32_t slot_idx,
+        std::size_t max_read_bytes,
+        std::vector<std::uint8_t> & out_bytes,
+        std::size_t * out_full_blob_bytes = nullptr) noexcept
+    {
+#if !defined(_WIN32)
+        if (slot_idx >= kDualKvVaultMaxSlots) return false;
+        std::lock_guard<std::mutex> lk(mtx_);
+        for (int attempt = 0; attempt < 2; ++attempt) {
+            if (!ensure_connected_locked()) return false;
+            DualRpcReqHeader req{};
+            req.magic  = kDualReqMagic;
+            req.cmd    = kDualCmdVaultGet;
+            req.seq_no = ++seq_no_;
+            req.arg0   = static_cast<std::int32_t>(slot_idx);
+            req.arg2   = static_cast<std::uint32_t>(max_read_bytes);
+
+            DualRpcRespHeader resp{};
+            if (send_all_exact(fd_, &req, sizeof(req)) &&
+                recv_all_exact(fd_, &resp, sizeof(resp)) &&
+                resp.magic == kDualRespMagic &&
+                resp.cmd == kDualCmdVaultGet &&
+                resp.seq_no == req.seq_no) {
+                bytes_tx.fetch_add(sizeof(req), std::memory_order_relaxed);
+                bytes_rx.fetch_add(sizeof(resp), std::memory_order_relaxed);
+                if (resp.status != kDualStatusOk || resp.payload_bytes == 0u || resp.payload_bytes > kDualKvVaultMaxBlobBytes) {
+                    if (max_read_bytes == 0u) get_misses.fetch_add(1u, std::memory_order_relaxed);
+                    return false;
+                }
+                try {
+                    out_bytes.resize(resp.payload_bytes);
+                } catch (...) {
+                    close_locked();
+                    return false;
+                }
+                if (!recv_all_exact(fd_, out_bytes.data(), resp.payload_bytes)) {
+                    close_locked();
+                    return false;
+                }
+                bytes_rx.fetch_add(resp.payload_bytes, std::memory_order_relaxed);
+                if (out_full_blob_bytes) {
+                    *out_full_blob_bytes = (resp.res0 > 0) ? static_cast<std::size_t>(resp.res0) : resp.payload_bytes;
+                }
+                if (max_read_bytes == 0u) {
+                    get_hits.fetch_add(1u, std::memory_order_relaxed);
+                }
+                return true;
+            }
+            close_locked();
+        }
+        return false;
+#else
+        (void)slot_idx; (void)max_read_bytes; (void)out_bytes; (void)out_full_blob_bytes;
+        return false;
+#endif
+    }
+
+    // Zero-copy streaming GET straight into pre-allocated destination segments!
+    bool get_slot_segments(
+        std::uint32_t slot_idx,
+        void * const * dst_ptrs,
+        const std::size_t * dst_lens,
+        std::size_t n_segs,
+        std::vector<std::uint8_t> * out_trailing = nullptr) noexcept
+    {
+#if !defined(_WIN32)
+        if (slot_idx >= kDualKvVaultMaxSlots || !dst_ptrs || !dst_lens || n_segs == 0u) return false;
+        std::size_t min_expected = 0u;
+        for (std::size_t i = 0u; i < n_segs; ++i) {
+            if (dst_lens[i] > 0u && !dst_ptrs[i]) return false;
+            min_expected += dst_lens[i];
+        }
+        std::lock_guard<std::mutex> lk(mtx_);
+        for (int attempt = 0; attempt < 2; ++attempt) {
+            if (!ensure_connected_locked()) return false;
+            DualRpcReqHeader req{};
+            req.magic  = kDualReqMagic;
+            req.cmd    = kDualCmdVaultGet;
+            req.seq_no = ++seq_no_;
+            req.arg0   = static_cast<std::int32_t>(slot_idx);
+            req.arg2   = 0u;
+
+            DualRpcRespHeader resp{};
+            if (send_all_exact(fd_, &req, sizeof(req)) &&
+                recv_all_exact(fd_, &resp, sizeof(resp)) &&
+                resp.magic == kDualRespMagic &&
+                resp.cmd == kDualCmdVaultGet &&
+                resp.seq_no == req.seq_no) {
+                bytes_tx.fetch_add(sizeof(req), std::memory_order_relaxed);
+                bytes_rx.fetch_add(sizeof(resp), std::memory_order_relaxed);
+                if (resp.status != kDualStatusOk) {
+                    get_misses.fetch_add(1u, std::memory_order_relaxed);
+                    return false;
+                }
+                if (resp.payload_bytes < min_expected || resp.payload_bytes > kDualKvVaultMaxBlobBytes) {
+                    close_locked();
+                    return false;
+                }
+                for (std::size_t i = 0u; i < n_segs; ++i) {
+                    if (dst_lens[i] > 0u && !recv_all_exact(fd_, dst_ptrs[i], dst_lens[i])) {
+                        close_locked();
+                        return false;
+                    }
+                }
+                const std::size_t rem = resp.payload_bytes - min_expected;
+                if (rem > 0u) {
+                    if (out_trailing && rem <= (64ull << 20)) {
+                        try {
+                            out_trailing->resize(rem);
+                        } catch (...) {
+                            close_locked();
+                            return false;
+                        }
+                        if (!recv_all_exact(fd_, out_trailing->data(), rem)) {
+                            close_locked();
+                            return false;
+                        }
+                    } else {
+                        std::uint8_t drain[16384];
+                        std::size_t drem = rem;
+                        while (drem > 0u) {
+                            const std::size_t take = std::min<std::size_t>(drem, sizeof(drain));
+                            if (!recv_all_exact(fd_, drain, take)) {
+                                close_locked();
+                                return false;
+                            }
+                            drem -= take;
+                        }
+                    }
+                }
+                bytes_rx.fetch_add(resp.payload_bytes, std::memory_order_relaxed);
+                get_hits.fetch_add(1u, std::memory_order_relaxed);
+                return true;
+            }
+            close_locked();
+        }
+        return false;
+#else
+        (void)slot_idx; (void)dst_ptrs; (void)dst_lens; (void)n_segs; (void)out_trailing;
+        return false;
+#endif
+    }
+
+    bool delete_slot(std::int32_t slot_idx = -1) noexcept {
+#if !defined(_WIN32)
+        std::lock_guard<std::mutex> lk(mtx_);
+        if (!ensure_connected_locked()) return false;
+        DualRpcReqHeader req{};
+        req.magic  = kDualReqMagic;
+        req.cmd    = kDualCmdVaultDelete;
+        req.seq_no = ++seq_no_;
+        req.arg0   = slot_idx;
+        DualRpcRespHeader resp{};
+        if (send_all_exact(fd_, &req, sizeof(req)) &&
+            recv_all_exact(fd_, &resp, sizeof(resp)) &&
+            resp.magic == kDualRespMagic &&
+            resp.cmd == kDualCmdVaultDelete &&
+            resp.seq_no == req.seq_no &&
+            resp.status == kDualStatusOk) {
+            return true;
+        }
+        close_locked();
+        return false;
+#else
+        (void)slot_idx;
+        return false;
 #endif
     }
 };
