@@ -50,13 +50,16 @@ class Glimmer15Phase5FusionAndSpeculativeTest(unittest.TestCase):
             self.assertTrue(hdr.is_file())
             hdr_txt = hdr.read_text(encoding="utf-8")
             spv_files = sorted((out_dir / "ps5_gdn_shaders").glob("qwen_ps5_glim_*.spv"))
-            self.assertEqual(len(spv_files), 96)
+            self.assertEqual(len(spv_files), 102)
             for req_sym in (
                 "qwen_ps5_glim_ffn_gu_iq4_xs_c1_spv",
                 "qwen_ps5_glim_ffn_gu_iq4_xs_c5_spv",
                 "qwen_ps5_glim_ffn_gu_iq4_xs_c8_spv",
                 "qwen_ps5_glim_ffn_gu_iq4_xs_c12_spv",
                 "qwen_ps5_glim_mmv_iq3_xxs_c8_spv",
+                "qwen_ps5_glim_lmh_top2_iq4_xs_c1_spv",
+                "qwen_ps5_glim_lmh_top2_iq4_xs_c5_spv",
+                "qwen_ps5_glim_lmh_top2_iq4_xs_c8_spv",
                 "qwen_ps5_glim_gemm_d_iq3_xxs_spv",
                 "qwen_ps5_glim_gemm_d_iq4_xs_spv",
                 "qwen_ps5_glim_dflash2_ops_spv",
@@ -1712,6 +1715,198 @@ class Glimmer15Phase5FusionAndSpeculativeTest(unittest.TestCase):
             self.assertEqual(rc.returncode, 0, rc.stderr)
             rr = subprocess.run([str(exe)], capture_output=True, text=True)
             self.assertEqual(rr.returncode, 0, rr.stderr)
+
+    def test_dual_bigapp_q16_q4_q4t2_wire_compression_and_early_logit_tree8_rpc(self) -> None:
+        cxx = shutil.which("clang++") or shutil.which("g++")
+        if not cxx:
+            self.skipTest("Host C++20 compiler not available")
+
+        mmv_txt = (ROOT / "native/app/ps5_glim_mmv.comp").read_text(encoding="utf-8")
+        qkvg_txt = (ROOT / "native/app/ps5_glim_qkvg.comp").read_text(encoding="utf-8")
+        fgu_txt = (ROOT / "native/app/ps5_glim_ffn_gu.comp").read_text(encoding="utf-8")
+        self.assertIn("((MAX_COLS >= 2) && !defined(FUSED_LMH_TOP2))", mmv_txt)
+        self.assertIn("(MAX_COLS >= 2)", qkvg_txt)
+        self.assertIn("(MAX_COLS >= 2)", fgu_txt)
+        self.assertIn("uvec4 a_u4[]", mmv_txt)
+        self.assertIn("uvec4 gate_u4[]", fgu_txt)
+
+        with tempfile.TemporaryDirectory() as td:
+            src = Path(td) / "dual_wire_probe.cpp"
+            exe = Path(td) / "dual_wire_probe"
+            src.write_text(
+                r'''
+                #include "glimmer15_dual_pipeline.h"
+                #include <cassert>
+                #include <cmath>
+                #include <cstring>
+                #include <thread>
+                #include <vector>
+
+                int main() {
+                    using namespace glimmer15_dual;
+
+                    // 1. Q16_0 (68 B / 32 floats) round-trip precision across wide dynamic range (including > 65504)
+                    std::vector<float> x27_in(6u * kDualEmbdDim);
+                    for (std::size_t i = 0; i < x27_in.size(); ++i) {
+                        const float scale = (i % 6656u < 32u) ? 120000.0f : 14.5f;
+                        x27_in[i] = std::sin(float(i) * 0.137f) * scale;
+                    }
+                    std::vector<std::uint8_t> q16(6u * kDualX27Q16Bytes);
+                    std::vector<float> x27_out(x27_in.size(), 0.0f);
+                    quantize_q16_0_span_f32(x27_in.data(), static_cast<std::uint32_t>(x27_in.size()), q16.data());
+                    dequantize_q16_0_span_f32(q16.data(), static_cast<std::uint32_t>(x27_out.size()), x27_out.data());
+                    for (std::size_t b = 0; b < x27_in.size(); b += 32u) {
+                        float bmax = 0.0f;
+                        for (std::size_t j = 0; j < 32u; ++j) bmax = std::max(bmax, std::fabs(x27_in[b + j]));
+                        for (std::size_t j = 0; j < 32u; ++j) {
+                            const float err = std::fabs(x27_in[b + j] - x27_out[b + j]);
+                            assert(err <= bmax * 3.5e-5f + 1.0e-6f);
+                        }
+                    }
+
+                    // 2. Q4_0 (18 B / 32 floats) 3x6656 DFlash-2 tap round-trip
+                    std::vector<float> t0(4u * kDualEmbdDim), t1(4u * kDualEmbdDim), t2(4u * kDualEmbdDim);
+                    for (std::size_t i = 0; i < t0.size(); ++i) {
+                        t0[i] = std::cos(float(i) * 0.07f) * 3.5f;
+                        t1[i] = std::sin(float(i) * 0.11f) * 7.0f;
+                        t2[i] = std::cos(float(i) * 0.19f) * 1.25f;
+                    }
+                    std::vector<std::uint8_t> q4(4u * kDualTapQ4Bytes);
+                    std::vector<float> t_deq(4u * kDualTapFloats, 0.0f);
+                    quantize_taps_3x6656_q4_0(t0.data(), t1.data(), t2.data(), 0u, 4u, q4.data());
+                    dequantize_taps_3x6656_q4_0(q4.data(), 4u, t_deq.data());
+                    for (std::uint32_t c = 0; c < 4u; ++c) {
+                        for (std::uint32_t j = 0; j < kDualEmbdDim; ++j) {
+                            assert(std::fabs(t_deq[c * kDualTapFloats + 0u * kDualEmbdDim + j] - t0[c * kDualEmbdDim + j]) < 0.65f);
+                            assert(std::fabs(t_deq[c * kDualTapFloats + 1u * kDualEmbdDim + j] - t1[c * kDualEmbdDim + j]) < 1.25f);
+                            assert(std::fabs(t_deq[c * kDualTapFloats + 2u * kDualEmbdDim + j] - t2[c * kDualEmbdDim + j]) < 0.25f);
+                        }
+                    }
+
+                    // 3. Q4T2 24-byte compact Top-2 packet round-trip
+                    std::vector<float> raw_lg(kDualVocabSize, -5.0f);
+                    raw_lg[12345] = 9.25f;
+                    raw_lg[67890] = 7.75f;
+                    float pkt6[6]{};
+                    std::int32_t bid = -1;
+                    float margin = 0.0f;
+                    assert(encode_q4t2_packet_from_logits(raw_lg.data(), kDualVocabSize, pkt6, &bid, &margin));
+                    assert(bid == 12345 && std::fabs(margin - 1.5f) < 1.0e-5f);
+                    std::int32_t dec_id = -1;
+                    float dec_m = 0.0f;
+                    assert(decode_q4am_greedy_id(pkt6, kDualVocabSize, &dec_id, &dec_m));
+                    assert(dec_id == 12345 && std::fabs(dec_m - 1.5f) < 1.0e-5f);
+
+                    // 4. Live TCP loopback of Early-Flushed Q4T2 + 2-Branch Tree-8 DualDraftBlockTail
+                    int bound_port = 0;
+                    const int lfd = bind_listen_tcp_port(0, &bound_port);
+                    assert(lfd >= 0 && bound_port > 0);
+                    std::thread tail_sim([&]() {
+                        const int cfd = ::accept(lfd, nullptr, nullptr);
+                        assert(cfd >= 0);
+                        configure_pipeline_socket(cfd);
+                        for (int iter = 0; iter < 2; ++iter) {
+                            DualRpcReqHeader req{};
+                            assert(recv_all_exact(cfd, &req, sizeof(req)));
+                            if (req.cmd == kDualCmdPingStatus) {
+                                DualTailStatusPayload st{};
+                                DualRpcRespHeader resp{ kDualRespMagic, req.cmd, kDualStatusOk, req.seq_no, sizeof(st), 0, 0, 0, 0 };
+                                assert(send_all_exact(cfd, &resp, sizeof(resp)));
+                                assert(send_all_exact(cfd, &st, sizeof(st)));
+                                continue;
+                            }
+                            assert(req.cmd == kDualCmdDecodeVerify);
+                            assert((req.flags & kDualDecodeFlagX27Q16) != 0u);
+                            assert((req.flags & kDualDecodeFlagTapsQ4) != 0u);
+                            assert((req.flags & kDualDecodeFlagCompactTop2) != 0u);
+                            assert((req.flags & kDualDecodeFlagTreeVerify) != 0u);
+                            std::vector<std::uint8_t> pay(req.payload_bytes);
+                            assert(recv_all_exact(cfd, pay.data(), pay.size()));
+                            const std::uint32_t n_cols = static_cast<std::uint32_t>(req.arg1);
+                            assert(n_cols == 5u);
+                            std::vector<float> tx_t2(n_cols * kDualQ4t2Floats, 0.0f);
+                            for (std::uint32_t k = 0; k < n_cols; ++k) {
+                                std::vector<float> lg(kDualVocabSize, -1.0f);
+                                lg[100u + k] = 4.0f;
+                                assert(encode_q4t2_packet_from_logits(lg.data(), kDualVocabSize, tx_t2.data() + k * kDualQ4t2Floats));
+                            }
+                            DualDraftBlockTail dtail{};
+                            dtail.anchor_tok = 104;
+                            dtail.n_draft = 3u | (1u << 8u) | (1u << 16u);
+                            dtail.draft_ids[0] = 201;
+                            dtail.draft_ids[1] = 202;
+                            dtail.draft_ids[2] = 203;
+                            dtail.draft_ids[3] = 299;
+
+                            DualRpcRespHeader resp{};
+                            resp.magic = kDualRespMagic;
+                            resp.cmd = req.cmd;
+                            resp.status = kDualStatusOk;
+                            resp.seq_no = req.seq_no;
+                            resp.payload_bytes = static_cast<std::uint32_t>(tx_t2.size() * sizeof(float) + sizeof(dtail));
+                            resp.res0 = 2 | 0x100;
+                            assert(send_all_exact(cfd, &resp, sizeof(resp)));
+                            assert(send_all_exact(cfd, tx_t2.data(), tx_t2.size() * sizeof(float)));
+                            ::usleep(2000);
+                            assert(send_all_exact(cfd, &dtail, sizeof(dtail)));
+                        }
+                        ::close(cfd);
+                    });
+
+                    DualPipelineConfig cfg{};
+                    cfg.role = PipelineRole::Head;
+                    cfg.peer_host = "127.0.0.1";
+                    cfg.peer_port = bound_port;
+                    cfg.dflash2_enabled = true;
+                    cfg.dflash2_block_tokens = 5u;
+                    DualPipelineClient cli;
+                    assert(cli.init(cfg));
+
+                    const std::int32_t d_in[3] = { 100, 999, 102 };
+                    std::uint32_t stride = 0u;
+                    const float * rx = cli.decode_verify_step(
+                        10, 5u, d_in, x27_in.data(),
+                        t0.data(), t1.data(), t2.data(),
+                        false, true, kDualVocabSize, &stride, true,
+                        3u, 1u, 1u, 101);
+                    assert(rx != nullptr && stride == kDualQ4t2Floats);
+                    std::int32_t g0 = -1;
+                    assert(decode_q4am_greedy_id(rx, kDualVocabSize, &g0) && g0 == 100);
+
+                    std::int32_t out_a[8]{};
+                    std::uint32_t out_na = 0u, out_sb = 0u, out_nb = 0u;
+                    std::int32_t out_b0 = -1;
+                    const std::uint32_t tot = cli.take_staged_tree_draft(
+                        104, 13, 7u, out_a, &out_na, &out_sb, &out_b0, &out_nb, true);
+                    assert(tot == 4u && out_na == 3u && out_sb == 1u && out_nb == 1u && out_b0 == 299);
+                    assert(out_a[0] == 201 && out_a[1] == 202 && out_a[2] == 203);
+
+                    cli.shutdown();
+                    tail_sim.join();
+                    ::close(lfd);
+                    return 0;
+                }
+                ''',
+                encoding="utf-8",
+            )
+            rc = subprocess.run(
+                [cxx, "-std=c++20", "-O2", "-mavx2", "-mf16c", "-pthread", f"-I{ROOT / 'native/app'}", str(src), "-o", str(exe)],
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(rc.returncode, 0, rc.stderr)
+            rr = subprocess.run([str(exe)], capture_output=True, text=True)
+            self.assertEqual(rr.returncode, 0, rr.stderr)
+
+            exe_scalar = Path(td) / "dual_wire_probe_scalar"
+            rc_s = subprocess.run(
+                [cxx, "-std=c++20", "-O2", "-mno-avx2", "-mno-f16c", "-pthread", f"-I{ROOT / 'native/app'}", str(src), "-o", str(exe_scalar)],
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(rc_s.returncode, 0, rc_s.stderr)
+            rr_s = subprocess.run([str(exe_scalar)], capture_output=True, text=True)
+            self.assertEqual(rr_s.returncode, 0, rr_s.stderr)
 
 
 if __name__ == "__main__":

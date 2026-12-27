@@ -147,7 +147,9 @@ def transform_candidate_entry(
         'extern "C" __attribute__((weak)) void qwen_glim_dflash2_reset_kv() noexcept;',
         'extern "C" __attribute__((weak)) void qwen_glim_dflash2_trim_kv(std::int32_t) noexcept;',
         'extern "C" __attribute__((weak)) bool qwen_glim_dflash2_inject_kv(std::int32_t, std::uint32_t, const float *, std::uint32_t) noexcept;',
+        'extern "C" __attribute__((weak)) bool qwen_glim_dflash2_inject_kv_tail_cols(std::int32_t, std::uint32_t, const float *, const std::uint32_t *) noexcept;',
         'extern "C" __attribute__((weak)) std::uint32_t qwen_glim_dflash2_draft_block(std::int32_t, std::int32_t, std::uint32_t, float, std::int32_t *) noexcept;',
+        'extern "C" __attribute__((weak)) std::uint32_t qwen_glim_dflash2_draft_tree8(std::int32_t, std::int32_t, std::uint32_t, float, std::int32_t *) noexcept;',
         'extern "C" __attribute__((weak)) void qwen_glim_dflash2_observe_tokens(const std::int32_t *, std::uint32_t) noexcept;',
         'extern "C" __attribute__((weak)) void qwen_glim_dflash2_stats(std::uint64_t * out9) noexcept;',
         'extern "C" __attribute__((weak)) bool glimmer15_decode_needs_full_logits() noexcept;',
@@ -2417,6 +2419,12 @@ def build_ps5_gdn_fused_spv_header(
                 ("qwen_ps5_glim_lmh_top2_iq3_xxs_c4_spv",    "ps5_glim_mmv.comp", [vk_inc, app_inc_flag, "-DDATA_A_IQ3_XXS=1", "-DFUSED_LMH_TOP2=1", "-DMAX_COLS=4"]),
                 ("qwen_ps5_glim_lmh_top2_iq3_xxs_c5_spv",    "ps5_glim_mmv.comp", [vk_inc, app_inc_flag, "-DDATA_A_IQ3_XXS=1", "-DFUSED_LMH_TOP2=1", "-DMAX_COLS=5"]),
                 ("qwen_ps5_glim_lmh_top2_iq3_xxs_c8_spv",    "ps5_glim_mmv.comp", [vk_inc, app_inc_flag, "-DDATA_A_IQ3_XXS=1", "-DFUSED_LMH_TOP2=1", "-DMAX_COLS=8"]),
+                ("qwen_ps5_glim_lmh_top2_iq4_xs_c1_spv",     "ps5_glim_mmv.comp", [vk_inc, app_inc_flag, "-DDATA_A_IQ4_XS=1",  "-DFUSED_LMH_TOP2=1", "-DMAX_COLS=1"]),
+                ("qwen_ps5_glim_lmh_top2_iq4_xs_c2_spv",     "ps5_glim_mmv.comp", [vk_inc, app_inc_flag, "-DDATA_A_IQ4_XS=1",  "-DFUSED_LMH_TOP2=1", "-DMAX_COLS=2"]),
+                ("qwen_ps5_glim_lmh_top2_iq4_xs_c3_spv",     "ps5_glim_mmv.comp", [vk_inc, app_inc_flag, "-DDATA_A_IQ4_XS=1",  "-DFUSED_LMH_TOP2=1", "-DMAX_COLS=3"]),
+                ("qwen_ps5_glim_lmh_top2_iq4_xs_c4_spv",     "ps5_glim_mmv.comp", [vk_inc, app_inc_flag, "-DDATA_A_IQ4_XS=1",  "-DFUSED_LMH_TOP2=1", "-DMAX_COLS=4"]),
+                ("qwen_ps5_glim_lmh_top2_iq4_xs_c5_spv",     "ps5_glim_mmv.comp", [vk_inc, app_inc_flag, "-DDATA_A_IQ4_XS=1",  "-DFUSED_LMH_TOP2=1", "-DMAX_COLS=5"]),
+                ("qwen_ps5_glim_lmh_top2_iq4_xs_c8_spv",     "ps5_glim_mmv.comp", [vk_inc, app_inc_flag, "-DDATA_A_IQ4_XS=1",  "-DFUSED_LMH_TOP2=1", "-DMAX_COLS=8"]),
             ])
         if (app_inc / "ps5_glim_gqa16_fa.comp").is_file():
             fused_kernels.append(

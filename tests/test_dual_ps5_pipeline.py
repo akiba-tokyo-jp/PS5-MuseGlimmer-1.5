@@ -270,21 +270,28 @@ int main() {
                 }
             } else if (req.cmd == kDualCmdDecodeVerify) {
                 const uint32_t n_cols = uint32_t(req.arg1);
-                std::vector<float> multi_pkt(size_t(n_cols) * kDualQ4amFloats);
+                const bool compact_t2 = (req.flags & kDualDecodeFlagCompactTop2) != 0u;
+                const uint32_t row_fl = compact_t2 ? kDualQ4t2Floats : kDualQ4amFloats;
+                std::vector<float> multi_pkt(size_t(n_cols) * row_fl);
                 const int32_t forced_winners[4] = { 101, 102, 777, 888 };
                 for (uint32_t c = 0; c < n_cols; ++c) {
                     std::vector<float> tmp_lg = logits;
                     tmp_lg[143210] = 1.0f;
                     tmp_lg[forced_winners[c]] = 33.0f;
-                    assert(encode_q4am_packet_from_logits(
-                        tmp_lg.data(), kDualVocabSize, multi_pkt.data() + size_t(c) * kDualQ4amFloats));
+                    if (compact_t2) {
+                        assert(encode_q4t2_packet_from_logits(
+                            tmp_lg.data(), kDualVocabSize, multi_pkt.data() + size_t(c) * row_fl));
+                    } else {
+                        assert(encode_q4am_packet_from_logits(
+                            tmp_lg.data(), kDualVocabSize, multi_pkt.data() + size_t(c) * row_fl));
+                    }
                 }
                 DualDraftBlockTail dt{};
                 dt.anchor_tok = 777;
                 dt.n_draft = 2u;
                 dt.draft_ids[0] = 501;
                 dt.draft_ids[1] = 502;
-                const size_t lg_b = size_t(n_cols) * kDualQ4amBytes;
+                const size_t lg_b = size_t(n_cols) * row_fl * sizeof(float);
                 DualRpcRespHeader resp{
                     kDualRespMagic, req.cmd, kDualStatusOk, req.seq_no,
                     uint32_t(lg_b + sizeof(dt)), /*n_acc=*/2, 0, 0, 0
@@ -324,7 +331,7 @@ int main() {
     uint32_t stride = 0u;
     const float * rx_dec = client.decode_verify_step(
         16, 4u, d1, x27.data(), s0.data(), s1.data(), s2.data(), false, true, kDualVocabSize, &stride);
-    assert(rx_dec != nullptr && stride == kDualQ4amFloats);
+    assert(rx_dec != nullptr && stride == kDualQ4t2Floats);
     int32_t w0 = -1, w1 = -1, w2 = -1;
     assert(decode_q4am_greedy_id(rx_dec + 0u * stride, kDualVocabSize, &w0) && w0 == 101);
     assert(decode_q4am_greedy_id(rx_dec + 1u * stride, kDualVocabSize, &w1) && w1 == 102);

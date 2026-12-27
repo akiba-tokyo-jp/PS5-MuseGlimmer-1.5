@@ -1381,6 +1381,15 @@ extern "C" __attribute__((visibility("default"))) bool qwen_glim_dflash2_inject_
     return qwen_glim_dflash2_inject_kv_impl(pos_base, n_tok, nullptr, 0u, col_indices, nullptr);
 }
 
+extern "C" __attribute__((visibility("default"))) bool qwen_glim_dflash2_inject_kv_tail_cols(
+    int32_t pos_base,
+    uint32_t n_tok,
+    const float * head_taps_3x6656,
+    const uint32_t * col_indices) noexcept
+{
+    return qwen_glim_dflash2_inject_kv_impl(pos_base, n_tok, head_taps_3x6656, 0u, col_indices, nullptr);
+}
+
 extern "C" __attribute__((visibility("default"))) bool qwen_glim_dflash2_inject_kv_host5(
     int32_t pos_base,
     uint32_t n_tok,

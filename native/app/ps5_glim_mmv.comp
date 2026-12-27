@@ -10,7 +10,7 @@
 #extension GL_EXT_shader_explicit_arithmetic_types_int32 : require
 #extension GL_KHR_shader_subgroup_basic : require
 #extension GL_KHR_shader_subgroup_arithmetic : require
-#if defined(MAX_COLS) && (MAX_COLS >= 8)
+#if defined(MAX_COLS) && ((MAX_COLS >= 8) || ((MAX_COLS >= 2) && !defined(FUSED_LMH_TOP2)))
 #extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
 #define GLIM_PK_FP16 1
 #define N_CP ((MAX_COLS + 1) / 2)
@@ -50,6 +50,9 @@ layout(push_constant) uniform Parameters {
 } p;
 
 layout(binding = 0) readonly  buffer ABuf   { uint  a_u32[];     };
+#if defined(DATA_A_IQ4_XS)
+layout(binding = 0) readonly  buffer ABuf4  { uvec4 a_u4[];      };
+#endif
 layout(binding = 1) readonly  buffer XBuf4  { vec4  data_b_v4[]; };
 #if defined(FUSED_LMH_TOP2)
 layout(binding = 2) writeonly buffer DstBuf { uint  data_d_u[];  };
@@ -118,6 +121,7 @@ void main() {
         return;
     }
 #else
+    const uint col_base   = 0u;
     const uint row4_group = gl_WorkGroupID.x * 4u + wave_id;
     const uint first_row  = row4_group * 4u;
     if (first_row >= p.nrows) {
@@ -196,11 +200,14 @@ void main() {
         db_arr[2] = d23.x * 0.5f * (0.5f + float(ss_arr[2] >> 28u));
         db_arr[3] = d23.y * 0.5f * (0.5f + float(ss_arr[3] >> 28u));
 #elif defined(DATA_A_IQ4_XS)
-        const uint tbase = row4_u32_base + p_idx * 272u;
+        const uint  tbase4 = row4_group * n_pairs * 68u + p_idx * 68u;
+        const uvec4 q4     = a_u4[tbase4 + lane];
+        const uvec4 dsh4   = a_u4[tbase4 + 64u + ix2];
+        const uvec4 sl4    = a_u4[tbase4 + 66u + ix2];
         [[unroll]] for (uint r = 0u; r < 4u; ++r) {
-            q_arr[r]        = a_u32[tbase + 4u * lane + r];
-            const uint dsh  = a_u32[tbase + 256u + 4u * ix2 + r];
-            const uint sl32 = a_u32[tbase + 264u + 4u * ix2 + r];
+            q_arr[r]        = q4[r];
+            const uint dsh  = dsh4[r];
+            const uint sl32 = sl4[r];
             const float d_r = unpackHalf2x16(dsh & 0xFFFFu).x;
             const uint  sh  = (dsh  >> (16u + 2u * ib32)) & 3u;
             const uint  sl  = (sl32 >> (4u * ib32)) & 0xFu;
@@ -222,7 +229,7 @@ void main() {
         b0 *= eval_sigmoid4(data_g_v4[p.g_v4_off + b_v4_idx]);
         b1 *= eval_sigmoid4(data_g_v4[p.g_v4_off + b_v4_idx + b1_off]);
 #endif
-#elif MAX_COLS == 4
+#elif !defined(GLIM_PK_FP16) && (MAX_COLS == 4)
         vec4 b0[4];
         vec4 b1[4];
         [[unroll]] for (uint c = 0u; c < 4u; ++c) {
@@ -236,7 +243,7 @@ void main() {
             b1[c] *= eval_sigmoid4(data_g_v4[gbase + b1_off]);
 #endif
         }
-#elif MAX_COLS < 8
+#elif !defined(GLIM_PK_FP16)
         vec4 b0[MAX_COLS];
         vec4 b1[MAX_COLS];
         [[unroll]] for (uint c = 0u; c < uint(MAX_COLS); ++c) {
@@ -262,21 +269,21 @@ void main() {
             vec4 b0_0 = vec4(0.0f), b1_0 = vec4(0.0f);
             vec4 b0_1 = vec4(0.0f), b1_1 = vec4(0.0f);
             if (c0 < active_cols) {
-                const uint base0 = p.x_v4_off + c0 * p.x_v4_stride + b_v4_idx;
+                const uint base0 = p.x_v4_off + (col_base + c0) * p.x_v4_stride + b_v4_idx;
                 b0_0 = data_b_v4[base0];
                 b1_0 = data_b_v4[base0 + b1_off];
 #if defined(HAS_GATE)
-                const uint gbase0 = p.g_v4_off + c0 * p.g_v4_stride + b_v4_idx;
+                const uint gbase0 = p.g_v4_off + (col_base + c0) * p.g_v4_stride + b_v4_idx;
                 b0_0 *= eval_sigmoid4(data_g_v4[gbase0]);
                 b1_0 *= eval_sigmoid4(data_g_v4[gbase0 + b1_off]);
 #endif
             }
             if (c1 < active_cols) {
-                const uint base1 = p.x_v4_off + c1 * p.x_v4_stride + b_v4_idx;
+                const uint base1 = p.x_v4_off + (col_base + c1) * p.x_v4_stride + b_v4_idx;
                 b0_1 = data_b_v4[base1];
                 b1_1 = data_b_v4[base1 + b1_off];
 #if defined(HAS_GATE)
-                const uint gbase1 = p.g_v4_off + c1 * p.g_v4_stride + b_v4_idx;
+                const uint gbase1 = p.g_v4_off + (col_base + c1) * p.g_v4_stride + b_v4_idx;
                 b0_1 *= eval_sigmoid4(data_g_v4[gbase1]);
                 b1_1 *= eval_sigmoid4(data_g_v4[gbase1 + b1_off]);
 #endif

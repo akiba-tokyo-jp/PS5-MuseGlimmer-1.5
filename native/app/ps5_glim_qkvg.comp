@@ -10,7 +10,7 @@
 #extension GL_EXT_shader_explicit_arithmetic_types_int32 : require
 #extension GL_KHR_shader_subgroup_basic : require
 #extension GL_KHR_shader_subgroup_arithmetic : require
-#if defined(MAX_COLS) && (MAX_COLS >= 8)
+#if defined(MAX_COLS) && (MAX_COLS >= 2)
 #extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
 #define GLIM_PK_FP16 1
 #define N_CP ((MAX_COLS + 1) / 2)
@@ -45,6 +45,12 @@ layout(binding = 1) readonly  buffer WqBuf  { uint  wq_u32[];    };
 layout(binding = 2) readonly  buffer WkBuf  { uint  wk_u32[];    };
 layout(binding = 3) readonly  buffer WvBuf  { uint  wv_u32[];    };
 layout(binding = 4) readonly  buffer WgBuf  { uint  wg_u32[];    };
+#if defined(DATA_A_IQ4_XS)
+layout(binding = 1) readonly  buffer WqBuf4 { uvec4 wq_u4[];     };
+layout(binding = 2) readonly  buffer WkBuf4 { uvec4 wk_u4[];     };
+layout(binding = 3) readonly  buffer WvBuf4 { uvec4 wv_u4[];     };
+layout(binding = 4) readonly  buffer WgBuf4 { uvec4 wg_u4[];     };
+#endif
 layout(binding = 5) writeonly buffer DstBuf { float data_d[];    };
 #if defined(GLIM_IQ3_XXS)
 layout(binding = 6) readonly  buffer LutBuf4 { uvec4 lut4[];     };
@@ -91,7 +97,8 @@ void main() {
         return;
     }
 #else
-    const uint v_row   = (gl_WorkGroupID.x * 4u + wave_id) * 4u;
+    const uint col_base = 0u;
+    const uint v_row    = (gl_WorkGroupID.x * 4u + wave_id) * 4u;
     if (v_row >= 8704u) {
         return;
     }
@@ -193,38 +200,30 @@ void main() {
         db_arr[2] = d23.x * 0.5f * (0.5f + float(ss_arr[2] >> 28u));
         db_arr[3] = d23.y * 0.5f * (0.5f + float(ss_arr[3] >> 28u));
 #elif defined(DATA_A_IQ4_XS)
-        const uint tbase = row4_u32_base + p_idx * 272u;
-        uint dsh_arr[4];
-        uint sl_arr[4];
+        const uint tbase4 = row4_group * n_pairs * 68u + p_idx * 68u;
+        uvec4 q4, dsh4, sl4;
         if (mat_sel == 0u) {
-            [[unroll]] for (uint r = 0u; r < 4u; ++r) {
-                q_arr[r]   = wq_u32[tbase + 4u * lane + r];
-                dsh_arr[r] = wq_u32[tbase + 256u + 4u * ix2 + r];
-                sl_arr[r]  = wq_u32[tbase + 264u + 4u * ix2 + r];
-            }
+            q4   = wq_u4[tbase4 + lane];
+            dsh4 = wq_u4[tbase4 + 64u + ix2];
+            sl4  = wq_u4[tbase4 + 66u + ix2];
         } else if (mat_sel == 1u) {
-            [[unroll]] for (uint r = 0u; r < 4u; ++r) {
-                q_arr[r]   = wk_u32[tbase + 4u * lane + r];
-                dsh_arr[r] = wk_u32[tbase + 256u + 4u * ix2 + r];
-                sl_arr[r]  = wk_u32[tbase + 264u + 4u * ix2 + r];
-            }
+            q4   = wk_u4[tbase4 + lane];
+            dsh4 = wk_u4[tbase4 + 64u + ix2];
+            sl4  = wk_u4[tbase4 + 66u + ix2];
         } else if (mat_sel == 2u) {
-            [[unroll]] for (uint r = 0u; r < 4u; ++r) {
-                q_arr[r]   = wv_u32[tbase + 4u * lane + r];
-                dsh_arr[r] = wv_u32[tbase + 256u + 4u * ix2 + r];
-                sl_arr[r]  = wv_u32[tbase + 264u + 4u * ix2 + r];
-            }
+            q4   = wv_u4[tbase4 + lane];
+            dsh4 = wv_u4[tbase4 + 64u + ix2];
+            sl4  = wv_u4[tbase4 + 66u + ix2];
         } else {
-            [[unroll]] for (uint r = 0u; r < 4u; ++r) {
-                q_arr[r]   = wg_u32[tbase + 4u * lane + r];
-                dsh_arr[r] = wg_u32[tbase + 256u + 4u * ix2 + r];
-                sl_arr[r]  = wg_u32[tbase + 264u + 4u * ix2 + r];
-            }
+            q4   = wg_u4[tbase4 + lane];
+            dsh4 = wg_u4[tbase4 + 64u + ix2];
+            sl4  = wg_u4[tbase4 + 66u + ix2];
         }
         [[unroll]] for (uint r = 0u; r < 4u; ++r) {
-            const float d_r = unpackHalf2x16(dsh_arr[r] & 0xFFFFu).x;
-            const uint  sh  = (dsh_arr[r] >> (16u + 2u * ib32)) & 3u;
-            const uint  sl  = (sl_arr[r]  >> (4u * ib32)) & 0xFu;
+            q_arr[r] = q4[r];
+            const float d_r = unpackHalf2x16(dsh4[r] & 0xFFFFu).x;
+            const uint  sh  = (dsh4[r] >> (16u + 2u * ib32)) & 3u;
+            const uint  sl  = (sl4[r]  >> (4u * ib32)) & 0xFu;
             db_arr[r] = d_r * float(int(sl | (sh << 4u)) - 32);
         }
 #endif
@@ -239,7 +238,7 @@ void main() {
 #if MAX_COLS == 1
         const vec4 b0 = data_b_v4[p.x_v4_off + b_v4_idx];
         const vec4 b1 = data_b_v4[p.x_v4_off + b_v4_idx + b1_off];
-#elif MAX_COLS == 4
+#elif !defined(GLIM_PK_FP16) && (MAX_COLS == 4)
         vec4 b0[4];
         vec4 b1[4];
         [[unroll]] for (uint c = 0u; c < 4u; ++c) {
@@ -248,7 +247,7 @@ void main() {
             b0[c] = data_b_v4[base];
             b1[c] = data_b_v4[base + b1_off];
         }
-#elif MAX_COLS < 8
+#elif !defined(GLIM_PK_FP16)
         vec4 b0[MAX_COLS];
         vec4 b1[MAX_COLS];
         [[unroll]] for (uint c = 0u; c < uint(MAX_COLS); ++c) {
@@ -269,12 +268,12 @@ void main() {
             vec4 b0_0 = vec4(0.0f), b1_0 = vec4(0.0f);
             vec4 b0_1 = vec4(0.0f), b1_1 = vec4(0.0f);
             if (c0 < active_cols) {
-                const uint base0 = p.x_v4_off + c0 * p.x_v4_stride + b_v4_idx;
+                const uint base0 = p.x_v4_off + (col_base + c0) * p.x_v4_stride + b_v4_idx;
                 b0_0 = data_b_v4[base0];
                 b1_0 = data_b_v4[base0 + b1_off];
             }
             if (c1 < active_cols) {
-                const uint base1 = p.x_v4_off + c1 * p.x_v4_stride + b_v4_idx;
+                const uint base1 = p.x_v4_off + (col_base + c1) * p.x_v4_stride + b_v4_idx;
                 b0_1 = data_b_v4[base1];
                 b1_1 = data_b_v4[base1 + b1_off];
             }

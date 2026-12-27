@@ -451,6 +451,12 @@ struct QwenGdnFusedPipelines {
     vk_pipeline glim_lmh_top2_iq3_xxs_c4;
     vk_pipeline glim_lmh_top2_iq3_xxs_c5;
     vk_pipeline glim_lmh_top2_iq3_xxs_c8;
+    vk_pipeline glim_lmh_top2_iq4_xs_c1;
+    vk_pipeline glim_lmh_top2_iq4_xs_c2;
+    vk_pipeline glim_lmh_top2_iq4_xs_c3;
+    vk_pipeline glim_lmh_top2_iq4_xs_c4;
+    vk_pipeline glim_lmh_top2_iq4_xs_c5;
+    vk_pipeline glim_lmh_top2_iq4_xs_c8;
     vk_pipeline glim_gqa16_fa;
 #endif
 };
@@ -1354,6 +1360,30 @@ static void qwen_ensure_gdn_pipelines(ggml_backend_vk_context * ctx) {
             dev, "qwen_ps5_glim_lmh_top2_iq3_xxs_c8",
             qwen_ps5_glim_lmh_top2_iq3_xxs_c8_spv, qwen_ps5_glim_lmh_top2_iq3_xxs_c8_spv_bytes,
             4, sizeof(QwenGlimMatVecPushConstants), {16u, 1u, 1u}, true, sg);
+        g_qwen_gdn_pipes.glim_lmh_top2_iq4_xs_c1 = qwen_create_raw_spv_pipeline(
+            dev, "qwen_ps5_glim_lmh_top2_iq4_xs_c1",
+            qwen_ps5_glim_lmh_top2_iq4_xs_c1_spv, qwen_ps5_glim_lmh_top2_iq4_xs_c1_spv_bytes,
+            3, sizeof(QwenGlimMatVecPushConstants), {16u, 1u, 1u}, true, sg);
+        g_qwen_gdn_pipes.glim_lmh_top2_iq4_xs_c2 = qwen_create_raw_spv_pipeline(
+            dev, "qwen_ps5_glim_lmh_top2_iq4_xs_c2",
+            qwen_ps5_glim_lmh_top2_iq4_xs_c2_spv, qwen_ps5_glim_lmh_top2_iq4_xs_c2_spv_bytes,
+            3, sizeof(QwenGlimMatVecPushConstants), {16u, 1u, 1u}, true, sg);
+        g_qwen_gdn_pipes.glim_lmh_top2_iq4_xs_c3 = qwen_create_raw_spv_pipeline(
+            dev, "qwen_ps5_glim_lmh_top2_iq4_xs_c3",
+            qwen_ps5_glim_lmh_top2_iq4_xs_c3_spv, qwen_ps5_glim_lmh_top2_iq4_xs_c3_spv_bytes,
+            3, sizeof(QwenGlimMatVecPushConstants), {16u, 1u, 1u}, true, sg);
+        g_qwen_gdn_pipes.glim_lmh_top2_iq4_xs_c4 = qwen_create_raw_spv_pipeline(
+            dev, "qwen_ps5_glim_lmh_top2_iq4_xs_c4",
+            qwen_ps5_glim_lmh_top2_iq4_xs_c4_spv, qwen_ps5_glim_lmh_top2_iq4_xs_c4_spv_bytes,
+            3, sizeof(QwenGlimMatVecPushConstants), {16u, 1u, 1u}, true, sg);
+        g_qwen_gdn_pipes.glim_lmh_top2_iq4_xs_c5 = qwen_create_raw_spv_pipeline(
+            dev, "qwen_ps5_glim_lmh_top2_iq4_xs_c5",
+            qwen_ps5_glim_lmh_top2_iq4_xs_c5_spv, qwen_ps5_glim_lmh_top2_iq4_xs_c5_spv_bytes,
+            3, sizeof(QwenGlimMatVecPushConstants), {16u, 1u, 1u}, true, sg);
+        g_qwen_gdn_pipes.glim_lmh_top2_iq4_xs_c8 = qwen_create_raw_spv_pipeline(
+            dev, "qwen_ps5_glim_lmh_top2_iq4_xs_c8",
+            qwen_ps5_glim_lmh_top2_iq4_xs_c8_spv, qwen_ps5_glim_lmh_top2_iq4_xs_c8_spv_bytes,
+            3, sizeof(QwenGlimMatVecPushConstants), {16u, 1u, 1u}, true, sg);
         g_qwen_gdn_pipes.glim_gqa16_fa = qwen_create_raw_spv_pipeline(
             dev, "qwen_ps5_glim_gqa16_fa",
             qwen_ps5_glim_gqa16_fa_spv, qwen_ps5_glim_gqa16_fa_spv_bytes,
@@ -2582,12 +2612,31 @@ void __wrap__Z15ggml_vk_mul_matP23ggml_backend_vk_contextRNSt3__110shared_ptrI17
                                                                                                                         : (can_single_c8 ? &g_qwen_gdn_pipes.glim_mmv_iq3_xxs_c8 : &g_qwen_gdn_pipes.glim_mmv_iq3_xxs_c5))));
                     }
                 } else {
-                    pipe_ptr = (n_cols == 1u) ? &g_qwen_gdn_pipes.glim_mmv_iq4_xs_c1
-                                              : ((n_cols == 2u) ? &g_qwen_gdn_pipes.glim_mmv_iq4_xs_c2
-                                                                : ((n_cols == 3u) ? &g_qwen_gdn_pipes.glim_mmv_iq4_xs_c3
-                                                                                  : ((n_cols == 4u || can_multi_c4) ? &g_qwen_gdn_pipes.glim_mmv_iq4_xs_c4
-                                                                                                                    : ((n_cols == 5u) ? &g_qwen_gdn_pipes.glim_mmv_iq4_xs_c5
-                                                                                                                                      : (can_single_c8 ? &g_qwen_gdn_pipes.glim_mmv_iq4_xs_c8 : &g_qwen_gdn_pipes.glim_mmv_iq4_xs_c12)))));
+                    const ggml_tensor * next_am =
+                        (cgraph && node_idx + 1 < cgraph->n_nodes) ? cgraph->nodes[node_idx + 1] : nullptr;
+                    const bool fuse_lmh_top2 =
+                        (!can_multi_c4 && !can_single_c12 && n_cols <= 8u && d_mis == 0u &&
+                         t_a->ne[0] == 6656 && t_a->ne[1] == 202048 &&
+                         next_am && next_am->op == GGML_OP_UPSCALE && next_am->src[0] == dst &&
+                         std::strncmp(next_am->name, "qwen_argmax_m", 13) == 0 &&
+                         static_cast<uint32_t>(dst->nb[1] / sizeof(float)) >= ((static_cast<uint32_t>(t_a->ne[1]) + 15u) >> 4u) * 4u);
+                    if (fuse_lmh_top2) {
+                        g_qwen_lmh_top2_tensor = dst;
+                        pipe_ptr = (n_cols == 1u) ? &g_qwen_gdn_pipes.glim_lmh_top2_iq4_xs_c1
+                                                  : ((n_cols == 2u) ? &g_qwen_gdn_pipes.glim_lmh_top2_iq4_xs_c2
+                                                                    : ((n_cols == 3u) ? &g_qwen_gdn_pipes.glim_lmh_top2_iq4_xs_c3
+                                                                                      : ((n_cols == 4u) ? &g_qwen_gdn_pipes.glim_lmh_top2_iq4_xs_c4
+                                                                                                        : (can_single_c8 ? &g_qwen_gdn_pipes.glim_lmh_top2_iq4_xs_c8
+                                                                                                                         : &g_qwen_gdn_pipes.glim_lmh_top2_iq4_xs_c5))));
+                    } else {
+                        g_qwen_lmh_top2_tensor = nullptr;
+                        pipe_ptr = (n_cols == 1u) ? &g_qwen_gdn_pipes.glim_mmv_iq4_xs_c1
+                                                  : ((n_cols == 2u) ? &g_qwen_gdn_pipes.glim_mmv_iq4_xs_c2
+                                                                    : ((n_cols == 3u) ? &g_qwen_gdn_pipes.glim_mmv_iq4_xs_c3
+                                                                                      : ((n_cols == 4u || can_multi_c4) ? &g_qwen_gdn_pipes.glim_mmv_iq4_xs_c4
+                                                                                                                        : ((n_cols == 5u) ? &g_qwen_gdn_pipes.glim_mmv_iq4_xs_c5
+                                                                                                                                          : (can_single_c8 ? &g_qwen_gdn_pipes.glim_mmv_iq4_xs_c8 : &g_qwen_gdn_pipes.glim_mmv_iq4_xs_c12)))));
+                    }
                 }
                 if (n_cols >= 2u) {
                     g_qwen_glim_c3_dispatches.fetch_add(1, std::memory_order_relaxed);
