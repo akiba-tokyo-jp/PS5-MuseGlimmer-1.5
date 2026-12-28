@@ -1,38 +1,51 @@
-# Project status
+# Project Status
 
-Status date: **2026-12-21**. Both **offline host verification (`39 / 39` tests across 8 suites, `PS5_operations = 0`)** and **live PlayStation 5 hardware qualification of cumulative Stage A/B/C + Plan 1/2/4 + 1-Layer GPU-Resident HASS-Distilled `GlimmerEagle1L` (`"MGEAG1L1"`, `127.49 MiB` `SOA4` payload / `132.88 MiB` total Direct RAM, exception-safe dedicated persistent `VkCommandPool` / `vk_context` at `1.13–1.26 ms/step`, `ps5_glim_eagle_lmh_sl.comp` `8,192`-group + session-dynamic shortlist LM head, generation-tagged `SWA-1024` `FP16` KV ring, `_c2`/`_c3` Wave64 verification pipelines across 53 custom Glimmer SPIR-V shaders `5.1–23.9 KiB <= 32 KiB`, full-`64K` `qwen_context_iswa_prune_swa_before` Unified-KV `Tree-5` branching, `1024`-node prefill submit coalescing, and 0-WC-read L1/L2-cached `kq_mask` row staging) (`Title PPSA99195`, `:8088`, `n_ctx = 65,536`, `n_ubatch = 512`, `profile_b_resident`)** — including committed `Bench 7` (`21,190`-token cold prefill `139.47 tok/s` + `21,278`-token `224`-tok novel prose delta `22.63 tok/s`), committed `Bench 8` (12-run same-build Mode `A` Off ×2 / `B` Suffix / `C` Suffix+Eagle token-parity & speed audit), and committed `Bench 9` (headless **OpenCode** CLI `10.9K` parallel `Grep`/`3x Read` + `21,867–21,976`-token `--continue` turns: `0` errors, `21,820–21,908`-token `0.13 ms` live GPU KV reuse, **`638.1 ms` TTFT & `29.57 tok/s` JSON / `21.78 tok/s` JA prose decode at `22K` context**) — are **complete**.
+Status date: **2026-12-28**. Both **offline host verification (`44 / 44` tests across 9 suites, `PS5_operations = 0`)** and **live PlayStation 5 hardware qualification (`Title PPSA99195`, `:8088`)** are complete for both supported configurations:
 
-Committed console execution and deployment flags in [`config/development.json`](../config/development.json) remain disabled (`false`), and zero CI / GitHub Actions workflows exist. The sanitized, IP-free/path-free live console benchmark receipt is recorded in [`docs/qualification-profile-b-resident.json`](qualification-profile-b-resident.json).
+1. **Main Configuration — Dual-PS5 Full 4.25-Bit (`IQ4_XS`, `28L + 24L`, `n_ctx = 131,072` `128K`, 5-Layer `DFlash-2` Dynamic `CTree-5`)**: [`docs/qualification-dual-ps5-iq4xs.json`](qualification-dual-ps5-iq4xs.json)
+2. **Standalone Configuration — Single-PS5 2-Bit Hybrid (`profile_b_resident`, `n_ctx = 65,536` `64K`, 1-Layer `GlimmerEagle1L`)**: [`docs/qualification-profile-b-resident.json`](qualification-profile-b-resident.json)
 
-## Qualified PS5 configuration & artifacts
+Committed console execution and deployment flags in [`config/development.json`](../config/development.json) remain disabled (`false`), and automated CI / GitHub Actions remain disabled.
 
-| Area | Qualified build / live hardware contract |
-| --- | --- |
-| Target title / isolation | Dedicated PS5 Home Screen title **`PPSA99195`** (`PS5 Muse Glimmer 1.5 (30B)`), port **`8088`**, runtime `/app0/glimmer15-runtime`, default **`context_tokens = 65,536` (`64K`)**, completely isolated from `PPSA99194` (`:8087`) and `PPSA99191` (`:8086`) |
-| Model & imatrix pins | `meta-models/Muse-Glimmer-1.5-30B` (`4bc2b4050e6e7ea0d989131dbe55d7eb5b1a72aa`, Apache-2.0) + `unsloth/Muse-Glimmer-1.5-30B-GGUF` (`ed6648bec6218743a833b54606b4ab8a6fce0d87`, `imatrix_unsloth.gguf_file`, `13,422,912 B`, `sha256: 154313c14878098a17c43e6a2b014847cb95671c6fe892865c07a0944ca92138`) |
-| Packed Profile B splits | 4 GGUF v3 splits totaling **`9,982,204,992 B` (`9.2967 GiB`)** (`731` tensors: `730` GDDR6 Direct-RAM resident trunk tensors = `8,540,197,120 B` + `1` NVMe `Q8_0` `token_embd.weight` = `1,428,883,456 B`) |
-| Runtime lineage | `akiba-tokyo-jp/PS5-Qwen4` (`5e237873a4201d13484e282cd5aff0d0af4ea354`) & `akiba-tokyo-jp/PS5-Qwen-Flash-Next` (`33121b844490304ec308f8e9d62b0cdb009335ec`) |
-| Driver pin | `akiba-tokyo-jp/PS5-Vulkan-Inference` (`9c4bcc0e56b4473007485488831e12e3cc5ac7d3`, `cumulative-compute-gl2-cache-fastwait`, 673 lossless RADV driver tables audited, `f5f3af5d64acb451f3eafafa42ae934eb93975bb4d7e75fb33bac4c2c6c83f01`) |
-| Signed SELF (`profile_b_resident`) | `eboot-glimmer15_iq_hybrid_q8kv_swa2048_ub512_wave64.bin` (`19,438,730 B`, `sha256: 772805aa3ced9f04c05b5374fdcd6d9f89f1160d1837ecb00a123ba97b155305`, `self_inspect_ok = true`, 38 base + 53 custom Glimmer fused/GEMM/Eagle shaders `5.1–23.9 KiB <= 32 KiB` SQC I-cache) |
-| GPU-Resident `GlimmerEagle1L` draft head | Optional `"MGEAG1L1"` `glimmer15-eagle1l.bin` (`133,684,224 B` = `4,096 B` header + `127.49 MiB` 22-tensor `SOA4` `IQ3_XXS`/`IQ2_XS`/`F32` payload; `139,332,608 B` = **`132.88 MiB`** total Direct RAM incl. tap/KV/work buffers; exception-safe dedicated persistent `VkCommandPool`, **`1.13–1.26 ms/step`**, `46.20%–58.21%` novel-token acceptance) |
-| Resident GPU trunk (5 banks + `SOA4` + `LutBuf4`) | `730` tensors = **`8,540,197,120 B` (`7.9537 GiB`)** across 5 Direct-RAM banks (`<= 1.987 GiB` each) + `16 KiB` persistent GPU `IQ2/IQ3` LUT buffer; `417` quantized matrices (`8,534,579,456 B`) transposed in-place into 16B-aligned `SOA4` Wave64 tiles in **`599.6 ms` (`14.23 GiB/s`, `0 B` extra VRAM)** |
-| SSD `token_embd.weight` | `1` tensor (`Q8_0`, `[6656, 202048]`, `7,072 B/row`) = **`1,428,883,456 B` (`1.3308 GiB`)**, `"MGEMQ801"`, backed by `28.2 MiB` Flexible-RAM `ImmutableRowCache` (`96.25%` measured live hit rate: `44,269 / 45,994`) |
-| 3:1 ISWA `K=Q8_0, V=Q4_0` KV cache | `39` SWA layers (`W = 2048`, `2,560` ring slots = `41,533,440 B` fixed) + `13` Global layers (`5,408 B/tok`) = **`395,952,128 B` (`377.61 MiB`) at `64K`** (`-116.19 MiB` vs symmetric `Q8_0` `493.80 MiB`; `208.61 MiB` at `32K`) |
-| Live PS5 memory headroom (`64K`, `ub512`, `Eagle1L`) | **`1,128.50 MiB` raw free Direct RAM (`1,148.50 MiB` effective `>= 1,024 MiB` floor; `1,128.50–1,144.50 MiB` effective across `22,144`-token OpenCode multi-tool serving while holding `110.0 MiB` of shared prefixes in Direct RAM)** and **`394.00 MiB` (`320.00 MiB` at `22.1K` OpenCode) free Flexible RAM (`>= 264 MiB` floor)** |
+---
 
-## Measured PlayStation 5 throughput (`n_ctx = 65,536` (`64K`), `n_ubatch = 512`, `kv_type = q8_0_q4_0`, `GlimmerEagle1L` active, `temperature = 0.0`)
+## Configuration Summary
 
-| Benchmark suite (`docs/qualification-profile-b-resident.json`) | Prompt / output tokens | Measured throughput | Highlights |
-| --- | :---: | :---: | --- |
-| Cold prompt prefill (`PF512`, `Bench 3`) | `1,388` prompt / `92` gen | **`164.73 tok/s` prefill** | Unsplit `512+512+364` `SOA4` GEMM (`8,425.7 ms`) + `1024`-node submit coalescing (`vk_node_cap_splits -50%`), `27.20 tok/s` decode, needle (`1323`) |
-| Cold prompt prefill (`PF2K`, `Bench 3`) | `4,998` prompt / `117` gen | **`162.30 tok/s` prefill** | `30,795.7 ms` prefill, `23.34 tok/s` decode, exact needle (`2309`) |
-| Cold prompt prefill (`PF4K`, `Bench 3`) | `10,183` prompt / `95` gen | **`152.54 tok/s` prefill** | `66,755.0 ms` prefill, **`27.79 tok/s` decode at `10.2K` context**, exact needle (`3737`) |
-| Cold `21.2K` prefill & `21.3K` live-KV prose delta (`Bench 7`) | `21,190` / `21,278` prompt (`21,188` reused) / `224` gen | **`139.47 tok/s` prefill / `22.63 tok/s` decode** | Needle `metric_339 = 6763` verified; `0.163 ms` `21,188`-tok live KV trim (`1,140.6 ms` TTFT), **`+7.8%` novel prose decode vs `21.00 tok/s` pre-WC-fix** (`1,148.5 MiB` eff. Direct RAM) |
-| OpenCode CLI `10.9K` parallel `Grep`/`3x Read` & `21.9K–22.0K` `--continue` (`Bench 9`) | `10,921` / `21,867` / `21,976` prompt (`21,820–21,908` reused) | **`24.73` / `29.57` (JSON) / `21.78 tok/s` (JA prose)** | **`638.1 ms` TTFT (`634.0 ms` prefill) & `29.57 tok/s` (`+40.8%` vs `21.00 tok/s` pre-WC-fix; `25.88 tok/s` `+23.2%` prior run)** on `21.9K` `--continue` JSON; `73.43%` hybrid hit (`409/557`) on `10.9K` parallel tools; `58.21%` (`39/67`) Eagle hit on `22.0K` `168`-tok JA prose |
-| Japanese SSE streaming Turn 1 (`Bench 2a` & `Bench 8`) | `278` prompt / `320` gen | **`29.84 tok/s` decode** | **`+21.7%` vs same-build `_c1` (`24.38 tok/s`)**; `1,957.7 ms` prefill (`2,043.6 ms` SSE TTFT) |
-| Japanese multi-turn Turn 2 (`Bench 2b` live & `Bench 8` fixed-history) | `560` prompt (`276` reused) / `163` (`170–192`) gen | **`27.09 tok/s` live** (`25.69 tok/s` fixed-history) | Live `Bench 2b` `27.09 tok/s` (`-0.8%` vs pre-Eagle `6af1e2b` `27.31 tok/s` where Turn-1 length differed; `0.27 ms` live KV trim); **identical `560`-tok Turn-2 history in `Bench 8`: `24.27` (`A` Off) -> `25.15` (`B` Suffix) -> `25.69 tok/s` (`C` Suffix+Eagle, `+5.9%` vs `A`)** |
-| English technical analysis sustained decode (`Bench 1` & `Bench 8`) | `243` prompt / `640` gen | **`24.90 – 25.07 tok/s` decode** | **`+3.1%` vs same-build `_c1` (`24.31 tok/s`) & `+3.9%` vs Suffix-only (`24.14 tok/s`)** (`130 / 265` hybrid accepts = `57/76` Suffix + `73/189` Eagle), `0 B/token` SSD trunk reads |
-| Same-build Mode `A` (Off ×2) / `B` (Suffix) / `C` (Suffix+Eagle) parity (`Bench 8`) | `640` EN / `320` JA / `170–192` JA-T2 | **`A1 == A2` `100%` exact match** | Col-0 `_c2/_c3/_c5` agrees with `_c1` within `0.003–0.016` nats (`flash_attn` `FP16` `split_k = 18` vs `9/6/3`); `B`/`C` diverge solely at near-ties (`<= 0.18` nats, e.g. `0.0136` nats after **`186` exact JA tokens** in `A1` vs `C`) |
-| Native ATEM `to=self` reasoning (`Bench 4`, `enable_thinking: true`) | `226` prompt / `896` gen | **`27.37 tok/s` decode** | **`+5.7%` vs pre-Eagle `6af1e2b` (`25.90 tok/s`) & `+21.4%` vs Stage C (`22.54 tok/s`)**, dedicated `reasoning_content` channel separation |
-| Hybrid Suffix `Tree-5` + `Eagle1L` JSON patch (`Bench 5`) | `539` prompt / `360` gen | **`47.79` (`Bench 5`) / `58.80 tok/s` (peak `_c5`)** | `97.33%` suffix acceptance (`255 / 262`); `64K` SWA pruning keeps Unified-KV `Tree-5` active past `2,554` tok |
-| ATEM + GBNF agent tool call & synthesis (`Bench 6a` / `Bench 6b`) | `615` / `781` prompt (`684` reused) | **`30.02` / `23.80 tok/s` decode** | **`> 30 tok/s` GBNF Turn 1** (`query_ps5_runtime_telemetry`); **`925.4 ms` `97`-tok Turn 2 prefill** (`684 / 781` live GPU KV reused) |
+| Area | Dual-PS5 Full 4.25-Bit (Main) | Single-PS5 2-Bit Hybrid (Standalone) |
+| --- | --- | --- |
+| **Title / Isolation** | `PPSA99195` (`:8088` HTTP/SSE + `:8089` LAN RPC) | `PPSA99195` (`:8088` HTTP/SSE), isolated from `PPSA99194` / `PPSA99191` |
+| **Model & Assistant Pins** | `meta-models/Muse-Glimmer-1.5-30B` (`4bc2b405...`) + `Muse-Glimmer-1.5-30B-assistant` (`DFlash-2`) | `meta-models/Muse-Glimmer-1.5-30B` (`4bc2b405...`) + Unsloth `imatrix` (`ed6648be...`) |
+| **Weight Quantization** | **100% `IQ4_XS` (`4.25 bpw`)** across all 52 layers + `output.weight` (`13.12 GiB`) | Asymmetric `IQ4_XS` / `IQ3_XXS` / `IQ2_S` / `IQ2_XS` (`7.95 GiB` GPU trunk) |
+| **Context Window & KV** | **`131,072` (`128K`)**, 3:1 ISWA `K=Q8_0, V=Q4_0` | **`65,536` (`64K`)**, 3:1 ISWA `K=Q8_0, V=Q4_0` (`377.6 MiB`) |
+| **Speculative Drafter** | Official **5-Layer `DFlash-2`** (`1.80 GiB`, `7.53 ms`, Dynamic `CTree-5`) + Suffix | Distilled **1-Layer `GlimmerEagle1L`** (`132.9 MiB`, `1.1–1.3 ms`) + Suffix `Tree-5` |
+| **`token_embd.weight`** | Full `1.33 GiB` Direct-RAM mirror on Head (`0 B` SSD reads) + `886 MiB` Tail mirror | `1.33 GiB` `Q8_0` on NVMe `O_DIRECT` + `28.2 MiB` Flexible-RAM row cache |
+
+---
+
+## Matched Hardware Benchmarks
+
+### 1. Dual-PS5 Full 4.25-Bit (`IQ4_XS` · `128K` Context · 5-Layer `DFlash-2`)
+
+| Benchmark Category | Measured Performance | Conditions & Receipt Details ([`qualification-dual-ps5-iq4xs.json`](qualification-dual-ps5-iq4xs.json)) |
+| --- | :---: | --- |
+| **1. Startup & GDDR6 Model Load** | **Head `8.37 s` / Tail `8.07 s`** | `6.70 GiB` Head + `6.41 GiB` Tail `IQ4_XS` weights + `1.80 GiB` 5-layer `DFlash-2` |
+| **2. Live Free Memory Headroom** | **Head `2,168 MiB` / Tail `1,167 MiB`** | Free Direct RAM (Free Flexible RAM: Head `421 MiB` / Tail `392 MiB`; floors `>= 1,024 / 264 MiB`) |
+| **3. Cold Prompt Prefill** | **`247.9 tok/s`** | `2,921`-token 20-tool OpenCode initial prompt (`11.78 s`) |
+| **4. Japanese Technical Prose Decode** | **`42.52 tok/s`** | Streaming SSE (`42.71 tok/s` client SSE, `256` tokens) |
+| **5. English Technical Analysis Decode** | **`34.70 tok/s`** | Streaming SSE (`34.82 tok/s` client SSE, `256` tokens) |
+| **6. C++20 Coding & Structured JSON** | **`36.22 – 39.73 tok/s`** (peak **`51.9 tok/s`**) | `256–1,536`-tok C++20 `36.2–39.7 tok/s`; OpenCode short C++20/JSON `49.5–51.9 tok/s` |
+| **7. Non-Speculative Baseline (`M = 1`)** | **`25.54 tok/s`** | Pure 4.25-bit GPU decode (`28.08 tok/s` Suffix-only -> `36.3–42.5 tok/s` w/ DFlash-2) |
+| **8. OpenCode Agent Multi-Turn / Switch** | **`0.78 s` TTFT · `40.93 tok/s`** | 5-workspace switch (`2,880`-tok Direct-RAM restore in `32.2 ms`; cold Turn 1 `31.29 tok/s`) |
+
+### 2. Single-PS5 2-Bit Hybrid (`Profile B` · `64K` Context · 1-Layer `Eagle1L`)
+
+| Benchmark Category | Measured Performance | Conditions & Receipt Details ([`qualification-profile-b-resident.json`](qualification-profile-b-resident.json)) |
+| --- | :---: | --- |
+| **1. Startup & GDDR6 Model Load** | **`10.30 s`** (`+0.60 s` `SOA4` transpose) | `7.95 GiB` 5-bank GPU trunk + `132.9 MiB` 1-layer `GlimmerEagle1L` |
+| **2. Live Free Memory Headroom** | **`1,149 MiB`** | Effective free Direct RAM (`394 MiB` free Flexible RAM; floors `>= 1,024 / 264 MiB`) |
+| **3. Cold Prompt Prefill** | **`164.7 – 139.5 tok/s`** | `164.7 tok/s` (`1.4K`) / `152.5 tok/s` (`10.2K`) / `139.5 tok/s` (`21.2K`) |
+| **4. Japanese Technical Prose Decode** | **`29.84 tok/s`** (Turn 2 **`27.09 tok/s`**) | Streaming SSE (Turn 1 `320` tokens / Turn 2 continuation) |
+| **5. English Technical Analysis Decode** | **`25.07 tok/s`** | Streaming SSE (`640`-token sustained generation: `24.90–25.07 tok/s`) |
+| **6. C++ / Reasoning & Structured JSON** | **`27.37 tok/s`** (JSON **`47.79 tok/s`**) | `896`-tok `to=self` reasoning `27.37 tok/s` / JSON patch `47.79 tok/s` (`58.8 tok/s` peak) |
+| **7. Non-Speculative Baseline (`M = 1`)** | **`24.31 – 24.38 tok/s`** | Pure 2-bit Hybrid GPU decode (`25.15 tok/s` Suffix-only -> `25.7–29.8 tok/s` w/ Eagle1L) |
+| **8. OpenCode Agent Multi-Turn / Switch** | **`0.64 s` TTFT · `29.57 tok/s`** | `21.9K`-tok session continuation (`0.13 ms` Live-KV trim; cold chat `25.0–26.3 tok/s`) |

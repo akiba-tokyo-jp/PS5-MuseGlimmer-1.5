@@ -1,41 +1,27 @@
-# Dependencies and licenses
+# Dependencies and Licenses
 
-[Project-authored source](../LICENSE) uses the MIT license. That does not
-relicense models, separately supplied SDKs, driver dependencies or imported code.
-Preserve original third-party notices when redistributing source or derivatives.
+[Project-authored source](../LICENSE) uses the MIT license. That does not relicense models, separately supplied SDKs, driver dependencies, or imported code. Preserve original third-party notices when redistributing source or derivatives.
 
-## Pinned external inputs
+## Pinned External Inputs
 
-| Input | Source / terms |
+| Input | Source / Terms |
 | --- | --- |
-| Qwen3.8-Flash-Next | [Model repository](https://huggingface.co/Qwen/Qwen3.8-Flash-Next); Qwen Community License 1.0 recorded in the lock file |
-| llama.cpp / GGML | [Upstream](https://github.com/ggml-org/llama.cpp); MIT |
-| PS5-Vulkan-Inference | [Selected source](https://github.com/akiba-tokyo-jp/PS5-Vulkan-Inference); its own component licenses and integration contract |
-| PS5 Vulkan/Mesa lineage | [Driver notice](../third_party/notices/native-driver.md) |
+| `meta-models/Muse-Glimmer-1.5-30B` & `Muse-Glimmer-1.5-30B-assistant` | [Hugging Face](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B); Apache-2.0 |
+| `llama.cpp` / GGML | [Upstream](https://github.com/ggml-org/llama.cpp); MIT |
+| `PS5-Vulkan-Inference` | [Upstream](https://github.com/akiba-tokyo-jp/PS5-Vulkan-Inference); component licenses and integration contract |
+| PS5 Vulkan / Mesa lineage | [Driver notice](../third_party/notices/native-driver.md) |
 
-The [dependency lock](../native/qwen_flash_next/dependencies.lock.json) records
-model/engine/driver revisions and source identities. It pins original model
-preparation; later weight/routing experiments are separately described in
-[current status](project-status.md). Model data is not bundled here.
+[`native/glimmer15/dependencies.lock.json`](../native/glimmer15/dependencies.lock.json) records pinned model, engine, and driver revisions. Model weights are not bundled in this repository.
 
-## Included notices and references
+## Included Notices and References
 
-* [Strata](../third_party/notices/strata/LICENSE): cache, source and execution design references.
+* [Strata](../third_party/notices/strata/LICENSE): cache, source, and execution design references.
 * [Project Maya](../third_party/notices/project-maya/LICENSE): cache-policy references.
-* [GGML quantization](../third_party/notices/ggml-quantization/NOTICE.md) and
-  [license](../third_party/notices/ggml-quantization/LICENSE).
-* [Native boilerplate](../third_party/notices/native-boilerplate/NOTICE.md) and
-  [license](../third_party/notices/native-boilerplate/LICENSE).
+* [GGML quantization](../third_party/notices/ggml-quantization/NOTICE.md) and [license](../third_party/notices/ggml-quantization/LICENSE).
+* [Native boilerplate](../third_party/notices/native-boilerplate/NOTICE.md) and [license](../third_party/notices/native-boilerplate/LICENSE).
 * [SHA-256 helper](../third_party/notices/sha256.md).
 * [LZ4](../native/thirdparty/lz4/LICENSE) and [zlib](../native/thirdparty/zlib/README.md).
 
-A reference or source review does not imply that upstream endorses this project
-or that a CUDA feature is a qualified PS5 Vulkan implementation.
+## Distribution Boundary
 
-## Distribution boundary
-
-This tree distributes research source, tests, documentation and small public
-metadata. It does not include model weights, native executables, proprietary
-SDK material or private device captures. The driver/toolchain/model must be
-obtained separately with the access and terms each requires. Source publication
-is not a binary release or a claim of a portable complete build environment.
+This repository distributes research source code, tests, documentation, and small public configuration files. It does not distribute model weights, native executables, proprietary SDK material, or private device captures.

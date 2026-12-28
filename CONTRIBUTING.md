@@ -18,14 +18,7 @@ GitHub Actions and automated CI workflows are strictly disabled.
 Run offline host checks with Python 3.11+ (zero console traffic):
 
 ```bash
-python3 -B -m unittest -v \
-  tests/test_development_policy.py \
-  tests/test_driver_inputs.py \
-  tests/test_glimmer15_contracts.py \
-  tests/test_glimmer15_phase1.py \
-  tests/test_glimmer15_phase2_shaders.py \
-  tests/test_glimmer15_phase3_atem_and_cache.py \
-  tests/test_glimmer15_phase4_self_and_server.py
+python3 -B -m unittest discover -s tests -v
 ```
 
 Host compilation, SPIR-V validation, geometry audits, and local stub server

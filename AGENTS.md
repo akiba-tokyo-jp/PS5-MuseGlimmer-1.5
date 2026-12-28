@@ -8,7 +8,7 @@ technical identifiers and third-party legal notices.
 ## Current baseline and lineage
 
 Read [current status](docs/project-status.md), [architecture](docs/architecture.md),
-and [migration plan](docs/migration-plan.md) before modifying runtime or build files.
+and [getting started](docs/getting-started.md) before modifying runtime or build files.
 
 `main` targets dedicated PS5 Title `PPSA99195` (`PS5 Muse Glimmer 1.5 (30B)`,
 default port `8088`, model `muse-glimmer-1.5-30b` from
