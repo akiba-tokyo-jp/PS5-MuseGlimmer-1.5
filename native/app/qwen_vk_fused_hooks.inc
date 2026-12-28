@@ -2972,8 +2972,13 @@ void __wrap__Z18ggml_vk_flash_attnP23ggml_backend_vk_contextRNSt3__110shared_ptr
     const ggml_tensor * mask, const ggml_tensor * sinks, ggml_tensor * dst)
 {
     qwen_relax_decode_submit_node_cap(ctx);
+#if defined(GLIMMER15_NATIVE_TITLE)
+    constexpr int64_t kPrefillFaChunkQ = 128;
+#else
+    constexpr int64_t kPrefillFaChunkQ = 32;
+#endif
     if (ctx && q && k && v && mask && dst &&
-        q->ne[1] > 32 && q->ne[1] <= 2048 && q->ne[3] == 1 &&
+        q->ne[1] > kPrefillFaChunkQ && q->ne[1] <= 2048 && q->ne[3] == 1 &&
         mask->ne[1] == q->ne[1] && mask->ne[2] == 1 && mask->ne[3] == 1 &&
         dst->ne[2] == q->ne[1] && dst->ne[3] == 1)
     {
@@ -2987,8 +2992,8 @@ void __wrap__Z18ggml_vk_flash_attnP23ggml_backend_vk_contextRNSt3__110shared_ptr
         ggml_tensor d_view = *dst;
         d_view.view_src = dst->view_src ? dst->view_src : dst;
 
-        for (int64_t off = 0; off < n_q; off += 32) {
-            const int64_t chunk = std::min<int64_t>(32, n_q - off);
+        for (int64_t off = 0; off < n_q; off += kPrefillFaChunkQ) {
+            const int64_t chunk = std::min<int64_t>(kPrefillFaChunkQ, n_q - off);
             q_view.ne[1]     = chunk;
             q_view.view_offs = q->view_offs + static_cast<size_t>(off) * q->nb[1];
             q_view.data      = static_cast<uint8_t *>(q_view.view_src->data) + q_view.view_offs;

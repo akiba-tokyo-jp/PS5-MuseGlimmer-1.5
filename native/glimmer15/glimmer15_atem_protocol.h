@@ -610,4 +610,119 @@ inline std::string build_atem_tool_gbnf_grammar(
     return g;
 }
 
+// Build an ATEM-aware GBNF grammar for OpenAI `response_format` (`json_object` or `json_schema`).
+// Enforces exact schema required/optional properties and scalar/array/object value types while seamlessly
+// handling both `direct_user_prefill` (raw JSON body) and standard ATEM `to=self` -> `to=user<|message|>` framing.
+inline std::string build_atem_response_format_gbnf_grammar(
+    const Json & response_format,
+    bool direct_user_prefill,
+    bool allow_analysis)
+{
+    if (!response_format.is_object() || !response_format.contains("type") || !response_format["type"].is_string()) {
+        return "";
+    }
+    const std::string rf_type = response_format["type"].get<std::string>();
+    if (rf_type != "json_object" && rf_type != "json_schema") {
+        return "";
+    }
+
+    std::string g;
+    g += "ws ::= [ \\t\\n]*\n";
+    g += "not-eom ::= [^<] | \"<\" [^|] | \"<|\" [^e] | \"<|e\" [^o] | \"<|eo\" [^mt]\n";
+    g += "analysis ::= \" to=self<|message|>\" not-eom* \"<|eom|>\" \"<|start|>assistant\"\n";
+    g += "json-bool ::= \"true\" | \"false\"\n";
+    g += "json-int ::= \"-\"? ([0-9] | [1-9] [0-9]*)\n";
+    g += "json-num ::= json-int (\".\" [0-9]+)? ([eE] [-+]? [0-9]+)?\n";
+    g += "json-str ::= \"\\\"\" ([^\"\\\\\\x7F\\x00-\\x1F] | \"\\\\\" ([\"\\\\/bfnrt] | \"u\" [0-9a-fA-F]{4}))* \"\\\"\"\n";
+    g += "json-val ::= json-str | json-num | json-bool | \"null\" | json-arr | json-obj\n";
+    g += "json-arr ::= \"[\" ws (json-val (ws \",\" ws json-val)*)? ws \"]\"\n";
+    g += "json-kv ::= json-str ws \":\" ws json-val\n";
+    g += "json-obj ::= \"{\" ws (json-kv (ws \",\" ws json-kv)*)? ws \"}\"\n";
+
+    std::size_t rule_seq = 0u;
+    std::function<std::string(const Json &, unsigned)> emit_schema_rule =
+        [&](const Json & sch, unsigned depth) -> std::string {
+            if (!sch.is_object() || depth > 8u) return "json-val";
+            if (sch.contains("enum") && sch["enum"].is_array() && !sch["enum"].empty()) {
+                std::string erule = "sch-" + std::to_string(rule_seq++);
+                std::string alts;
+                for (const auto & ev : sch["enum"]) {
+                    std::string lit = ev.is_string()
+                        ? gbnf_escape_literal("\"" + ev.get<std::string>() + "\"")
+                        : gbnf_escape_literal(ev.dump());
+                    if (!alts.empty()) alts += " | ";
+                    alts += lit;
+                }
+                g += erule + " ::= " + alts + "\n";
+                return erule;
+            }
+            const std::string st = (sch.contains("type") && sch["type"].is_string())
+                ? sch["type"].get<std::string>()
+                : "";
+            if (st == "string")  return "json-str";
+            if (st == "boolean") return "json-bool";
+            if (st == "integer") return "json-int";
+            if (st == "number")  return "json-num";
+            if (st == "null")    return "\"null\"";
+            if (st == "array") {
+                if (sch.contains("items") && sch["items"].is_object()) {
+                    const std::string ir = emit_schema_rule(sch["items"], depth + 1u);
+                    const std::string arule = "sch-" + std::to_string(rule_seq++);
+                    g += arule + " ::= \"[\" ws (" + ir + " (ws \",\" ws " + ir + ")*)? ws \"]\"\n";
+                    return arule;
+                }
+                return "json-arr";
+            }
+            if (st == "object" || (sch.contains("properties") && sch["properties"].is_object())) {
+                if (!sch.contains("properties") || !sch["properties"].is_object() || sch["properties"].empty()) {
+                    return "json-obj";
+                }
+                const auto & props = sch["properties"];
+                std::vector<std::string> ordered_keys;
+                if (sch.contains("required") && sch["required"].is_array()) {
+                    for (const auto & rk : sch["required"]) {
+                        if (rk.is_string() && props.contains(rk.get<std::string>())) {
+                            ordered_keys.push_back(rk.get<std::string>());
+                        }
+                    }
+                }
+                if (ordered_keys.empty()) {
+                    for (auto it = props.begin(); it != props.end(); ++it) {
+                        ordered_keys.push_back(it.key());
+                    }
+                }
+                if (ordered_keys.empty()) return "json-obj";
+                const std::string orule = "sch-" + std::to_string(rule_seq++);
+                std::string seq_expr = "\"{\" ws ";
+                for (std::size_t ki = 0u; ki < ordered_keys.size(); ++ki) {
+                    const std::string & kname = ordered_keys[ki];
+                    const std::string vr = emit_schema_rule(props.at(kname), depth + 1u);
+                    if (ki > 0u) seq_expr += " ws \",\" ws ";
+                    seq_expr += gbnf_escape_literal("\"" + kname + "\"") + " ws \":\" ws " + vr;
+                }
+                seq_expr += " ws \"}\"";
+                g += orule + " ::= " + seq_expr + "\n";
+                return orule;
+            }
+            return "json-val";
+        };
+
+    std::string target_json_rule = "json-obj";
+    if (rf_type == "json_schema" && response_format.contains("json_schema") && response_format["json_schema"].is_object()) {
+        const auto & jso = response_format["json_schema"];
+        if (jso.contains("schema") && jso["schema"].is_object()) {
+            target_json_rule = emit_schema_rule(jso["schema"], 0u);
+        }
+    }
+
+    if (direct_user_prefill) {
+        g += "root ::= ws " + target_json_rule + " ws\n";
+    } else if (allow_analysis) {
+        g += "root ::= analysis? \" to=user<|message|>\" ws " + target_json_rule + " ws\n";
+    } else {
+        g += "root ::= \" to=user<|message|>\" ws " + target_json_rule + " ws\n";
+    }
+    return g;
+}
+
 } // namespace glimmer15

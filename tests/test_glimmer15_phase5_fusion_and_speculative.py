@@ -168,12 +168,50 @@ class Glimmer15Phase5FusionAndSpeculativeTest(unittest.TestCase):
         hooks_text = (ROOT / "native/app/qwen_vk_fused_hooks.inc").read_text(encoding="utf-8")
         self.assertIn("class GlimmerSessionSuffixDrafter", optim_text)
         self.assertIn("verify_toks[5]", optim_text)
-        # Ensure arbitrary-length flash_attn 32-token sub-chunker handles unaligned N > 32 (no % 32 gate!)
+        # Ensure arbitrary-length flash_attn sub-chunker (128-tok on GLIMMER15_NATIVE_TITLE, 32-tok fallback) handles unaligned N (no % 32 gate!)
         fa_idx = hooks_text.rindex("void __wrap__Z18ggml_vk_flash_attn")
         fa_body = hooks_text[fa_idx : fa_idx + 1800]
-        self.assertNotIn("#if !defined(GLIMMER15_NATIVE_TITLE)", fa_body)
+        self.assertIn("constexpr int64_t kPrefillFaChunkQ = 128;", fa_body)
         self.assertNotIn("(q->ne[1] % 32) == 0", fa_body)
-        self.assertIn("std::min<int64_t>(32, n_q - off)", fa_body)
+        self.assertIn("std::min<int64_t>(kPrefillFaChunkQ, n_q - off)", fa_body)
+
+    def test_wave2_plans_1_to_9_contracts_and_response_format_gbnf(self) -> None:
+        optim_text = (ROOT / "native/app/qwen_api_optim.h").read_text(encoding="utf-8")
+        tail_text = (ROOT / "native/app/qwen_api_tail.inc").read_text(encoding="utf-8")
+        df2_text = (ROOT / "native/app/glimmer15_dflash2_vulkan.inc").read_text(encoding="utf-8")
+        dual_text = (ROOT / "native/app/glimmer15_dual_pipeline.h").read_text(encoding="utf-8")
+        srv_text = (ROOT / "native/app/openai_server.h").read_text(encoding="utf-8")
+        atem_text = (ROOT / "native/glimmer15/glimmer15_atem_protocol.h").read_text(encoding="utf-8")
+        base_build_text = (ROOT / "tools/build_openai_api_server.py").read_text(encoding="utf-8")
+
+        # Plan 1 & 2: DFlash-2 aged-lfu dynamic shortlist, 0-step shortlist LMH, Sequoia root_wide_rescue, spec SACK overlap
+        self.assertIn("sl_obs_tick", df2_text)
+        self.assertIn("sl_dyn_freq", df2_text)
+        self.assertIn("root_wide_rescue", df2_text)
+        self.assertIn("min_path_mgn >= 0.85f", tail_text)
+        self.assertIn("promote_c6_streak", optim_text)
+
+        # Plan 3 & 6: GBNF speculative tree verification + in-band FCOL full-logits fallback + response_format GBNF + auto effort
+        self.assertIn("kDualStochFetchColMagic", dual_text)
+        self.assertIn("kDualStochFetchColMagic", tail_text)
+        self.assertIn("build_atem_response_format_gbnf_grammar", atem_text)
+        self.assertIn("build_atem_response_format_gbnf_grammar", srv_text)
+        self.assertIn('default_reasoning_effort', srv_text)
+
+        # Plan 7: Console-verified split integrity stamp cache outside /model/
+        self.assertIn("verify_model_file_cached", optim_text)
+        self.assertIn("/verified-splits", optim_text)
+        self.assertIn("qwen_api_opt::verify_model_file_cached(model_file(startup.model_receipt,", base_build_text)
+
+        # Plan 8 & 9: Symmetric 32-slot 8 GiB aged-lfu SSD cache + 2048-tok DFlash-2 snap + 640 MiB 128K ceiling + default strict det
+        self.assertIn("kDf2SnapWindowTokens = 2048", df2_text)
+        self.assertIn("kTailMaxSsdPrefixSlots     = 32u", tail_text)
+        self.assertIn("kTailMaxSsdTotalBytes      = (8192ull << 20)", tail_text)
+        self.assertIn("touch_ssd_entry_aged_lfu", optim_text)
+        self.assertIn("touch_tail_ssd_aged_lfu", tail_text)
+        self.assertIn("bool ps5_strict_determinism = true;", srv_text)
+        self.assertIn('{"runtime", std::move(rt)}', tail_text)
+        self.assertIn('"avg_dtail_wait_us"', tail_text)
 
     def test_64k_live_kv_continuation_swa_ring_and_flexible_prefix_contracts(self) -> None:
         optim_text = (ROOT / "native/app/qwen_api_optim.h").read_text(encoding="utf-8")
@@ -915,7 +953,7 @@ class Glimmer15Phase5FusionAndSpeculativeTest(unittest.TestCase):
         # Plan C & D: Cached KQ mask row staging (0 WC reads), 32-q FA Direct-RAM protection, prefill 1024-node cap, persistent Eagle cmd_pool
         self.assertIn("tl_kq_row_cache_bytes", glim_build_text)
         self.assertIn("patched_kv_obj = vocab_work_dir / \"llama-kv-cache.cpp.o\"", glim_build_text)
-        self.assertIn("std::min<int64_t>(32, n_q - off)", hooks_text)
+        self.assertIn("std::min<int64_t>(kPrefillFaChunkQ, n_q - off)", hooks_text)
         self.assertIn("ctx->device->max_nodes_per_submit = 1024u;", hooks_text)
         self.assertIn("g_glim_eagle.cmd_pool.init(dev, dev->compute_queue.get());", eagle_text)
         self.assertIn("ggml_vk_command_pool_cleanup(dev, eg.cmd_pool);", eagle_text)

@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 #pragma once
 #include "direct_gpu_bundle_io.h"
+#include "model_integrity.h"
 #include "ple_precast_fusion.h"
 #include "qwen4_mtp_vocab_mask.h"
 #include "vk_prefill_pipeline.h"
@@ -21,6 +22,7 @@
 #include <cstdio>
 #include <cstring>
 #include <deque>
+#include <fstream>
 #include <functional>
 #include <limits>
 #include <random>
@@ -212,6 +214,123 @@ inline void enable_single_submit_decode_tail() noexcept {
         qwen_checkpoint_trial_select(2u);
     }
 #endif
+}
+
+// Wave 2 Plan 7: Persistent Console-Verified GGUF Split Integrity Stamp Cache (`/app0/glimmer15-runtime/verified-splits`).
+// First boot runs full streaming SHA-256 over every byte (`qwen_app::verify_model_file`) and records an atomic stamp bound to
+// `(path, bytes, expected_sha256, st_ino, st_mtime, st_ctime, 3x64KiB head/mid/tail spot_sha256)` outside `/model/` (preserving
+// `/model` directory timestamps). Subsequent boots validate metadata + 192 KiB spot-SHA in < 2 ms, cutting boot 142 s -> ~10 s!
+inline void verify_model_file_cached(
+    const std::string & path,
+    std::uint64_t bytes,
+    const std::string & expected,
+    const std::function<void(std::uint64_t)> & progress,
+    unsigned timeout_seconds = 7200)
+{
+#if !defined(_WIN32)
+    const auto mpos = path.rfind("/model/");
+    if (mpos != std::string::npos && mpos > 0u && bytes > 0u &&
+        expected.size() == 64u && expected.find_first_not_of("0123456789abcdef") == std::string::npos) {
+        const std::string cache_dir  = path.substr(0u, mpos) + "/verified-splits";
+        const std::string stamp_path = cache_dir + "/" + expected + ".stamp";
+        auto compute_spot_sha = [&](std::string & out_spot) noexcept -> bool {
+            const int fd = ::open(path.c_str(), O_RDONLY);
+            if (fd < 0) return false;
+            constexpr std::size_t kWin = 65536u;
+            const std::uint64_t offs[3] = {
+                0ull,
+                (bytes > kWin) ? ((bytes / 2ull) & ~std::uint64_t(4095ull)) : 0ull,
+                (bytes > kWin) ? (bytes - kWin) : 0ull,
+            };
+            std::string buf;
+            buf.reserve(3u * kWin);
+            char chunk[kWin];
+            bool ok = true;
+            for (int wi = 0; wi < 3; ++wi) {
+                const std::size_t want = static_cast<std::size_t>(std::min<std::uint64_t>(kWin, bytes - offs[wi]));
+                std::size_t got_tot = 0u;
+                while (got_tot < want) {
+                    const ssize_t r = ::pread(fd, chunk + got_tot, want - got_tot, static_cast<off_t>(offs[wi] + got_tot));
+                    if (r <= 0) { ok = false; break; }
+                    got_tot += static_cast<std::size_t>(r);
+                }
+                if (!ok) break;
+                buf.append(chunk, want);
+            }
+            ::close(fd);
+            if (!ok || buf.empty()) return false;
+            try {
+                out_spot = qwen_app::sha256_metadata_bytes(buf);
+                return out_spot.size() == 64u;
+            } catch (...) {
+                return false;
+            }
+        };
+        auto format_stamp_prefix = [&](const char * ver, const struct stat & st) -> std::string {
+            return std::string(ver) + "|" + path + "|" + std::to_string(bytes) + "|" + expected + "|" +
+                   std::to_string(static_cast<std::uint64_t>(st.st_ino)) + "|" +
+                   std::to_string(static_cast<std::int64_t>(st.st_mtime)) + "|";
+        };
+        auto format_stamp = [&](const struct stat & st, const std::string & spot_sha) -> std::string {
+            return format_stamp_prefix("v2", st) + spot_sha;
+        };
+
+        struct stat st_before{};
+        std::string spot_sha;
+        if (::stat(path.c_str(), &st_before) == 0 &&
+            st_before.st_size >= 0 &&
+            static_cast<std::uint64_t>(st_before.st_size) == bytes &&
+            compute_spot_sha(spot_sha)) {
+            const std::string want_v2 = format_stamp(st_before, spot_sha);
+            const std::string v1_pfx  = format_stamp_prefix("v1", st_before);
+            const std::string v1_sfx  = "|" + spot_sha;
+            {
+                std::ifstream sf(stamp_path);
+                std::string got_stamp;
+                if (sf && std::getline(sf, got_stamp)) {
+                    if (!got_stamp.empty() && got_stamp.back() == '\r') got_stamp.pop_back();
+                    const bool match_v2 = (got_stamp == want_v2);
+                    const bool match_v1 = (!match_v2 &&
+                                           got_stamp.size() > v1_pfx.size() + v1_sfx.size() &&
+                                           got_stamp.compare(0u, v1_pfx.size(), v1_pfx) == 0 &&
+                                           got_stamp.compare(got_stamp.size() - v1_sfx.size(), v1_sfx.size(), v1_sfx) == 0);
+                    if (match_v2 || match_v1) {
+                        if (progress) {
+                            progress(0u);
+                            progress(bytes);
+                        }
+                        return;
+                    }
+                }
+            }
+        }
+
+        qwen_app::verify_model_file(path, bytes, expected, progress, timeout_seconds);
+
+        struct stat st_after{};
+        std::string spot_after;
+        if (::stat(path.c_str(), &st_after) == 0 &&
+            st_after.st_size >= 0 &&
+            static_cast<std::uint64_t>(st_after.st_size) == bytes &&
+            compute_spot_sha(spot_after)) {
+            (void)::mkdir(cache_dir.c_str(), 0777);
+            const std::string tmp_path = stamp_path + ".tmp." + std::to_string(static_cast<long long>(::getpid()));
+            {
+                std::ofstream out_f(tmp_path, std::ios::binary | std::ios::trunc);
+                if (out_f) {
+                    const std::string line = format_stamp(st_after, spot_after) + "\n";
+                    out_f.write(line.data(), static_cast<std::streamsize>(line.size()));
+                    out_f.flush();
+                }
+            }
+            if (::rename(tmp_path.c_str(), stamp_path.c_str()) != 0) {
+                (void)::unlink(tmp_path.c_str());
+            }
+        }
+        return;
+    }
+#endif
+    qwen_app::verify_model_file(path, bytes, expected, progress, timeout_seconds);
 }
 
 struct DecodeAsyncGuard {
@@ -2605,7 +2724,9 @@ struct PrefixCacheHelper {
             const std::size_t swa_base_mib    = kv_q8 ? (kv_v_q4_ ? 46ull : 60ull) : 104ull;
             const std::size_t global_kv_mib   =
                 (std::size_t(n_ctx) * bytes_per_k_tok + 1023ull) / 1024ull;
-            const std::size_t slot0_mib = std::max<std::size_t>(256ull, (swa_base_mib + global_kv_mib + 1ull) & ~std::size_t(1ull));
+            const std::size_t slot0_mib = std::max<std::size_t>(
+                (n_ctx > 32768u) ? 640ull : 256ull,
+                (swa_base_mib + global_kv_mib + 1ull) & ~std::size_t(1ull));
             slots_[0].state_buf.set_large_sizing(slot0_mib << 20, 2u << 20);
             slots_[1].state_buf.set_large_sizing(256u << 20, 2u << 20);
             slots_[2].state_buf.set_large_sizing(64u << 20, 2u << 20);
@@ -2746,6 +2867,7 @@ struct PrefixCacheHelper {
         bool in_remote_vault = false;
         bool on_local_ssd = false;
         std::uint8_t kind = 0;
+        std::uint32_t use_count = 1u;
         std::uint64_t last_used = 0;
         llama_pos min_pos = -1;
         llama_pos max_pos = -1;
@@ -2762,7 +2884,20 @@ struct PrefixCacheHelper {
     std::string ssd_dir_;
     std::uint32_t ssd_n_ctx_ = 0;
     std::uint32_t ssd_canon_chunk_ = 128;
+    std::uint64_t ssd_age_tick_ = 0;
     std::array<SsdIndexEntry, kMaxSsdSlots> ssd_index_{};
+
+    void touch_ssd_entry_aged_lfu(SsdIndexEntry & e, std::uint64_t tick) noexcept {
+        e.last_used = tick;
+        if (e.use_count < 65535u) ++e.use_count;
+        if ((++ssd_age_tick_ & 31ull) == 0ull) {
+            for (auto & se : ssd_index_) {
+                if (se.valid && se.use_count > 1u) {
+                    se.use_count = (se.use_count + 1u) >> 1u;
+                }
+            }
+        }
+    }
 
     static void set_engine_prefill_tokens(LlamaEngine & engine, std::uint32_t width) noexcept {
         if (width >= 1) engine.prefill_tokens_ = width;
@@ -3047,7 +3182,7 @@ struct PrefixCacheHelper {
             if (!rs.open(p.c_str())) continue;
             SsdPrefixFileHeader hdr{};
 #if defined(GLIMMER15_NATIVE_TITLE)
-            constexpr std::uint64_t kMaxSsdStateHdrBytes = (224ull << 20);
+            constexpr std::uint64_t kMaxSsdStateHdrBytes = (640ull << 20);
 #else
             constexpr std::uint64_t kMaxSsdStateHdrBytes = (160ull << 20);
 #endif
@@ -3165,7 +3300,7 @@ struct PrefixCacheHelper {
 
     bool save_slot_to_ssd(qwen_api_opt::PrefixSlot & slot, int avoid_ssd_idx = -1) noexcept {
 #if defined(GLIMMER15_NATIVE_TITLE)
-        constexpr std::size_t kMaxSsdPersistStateBytes = 224ull << 20;
+        constexpr std::size_t kMaxSsdPersistStateBytes = 640ull << 20;
 #else
         constexpr std::size_t kMaxSsdPersistStateBytes = 160ull << 20;
 #endif
@@ -3192,7 +3327,7 @@ struct PrefixCacheHelper {
                     (ssd_index_[i].has_logits || !slot.has_logits) &&
                     (ssd_index_[i].canonical_32 || !slot.canonical_32) &&
                     (ssd_index_[i].has_mtp || !slot_has_mtp)) {
-                    ssd_index_[i].last_used = slot.last_used;
+                    touch_ssd_entry_aged_lfu(ssd_index_[i], slot.last_used);
                     slot.ssd_persisted = true;
                     return true;
                 }
@@ -3213,17 +3348,20 @@ struct PrefixCacheHelper {
             }
         }
         if (target_idx >= kMaxSsdSlots) {
-            std::size_t lru_i = kMaxSsdSlots;
+            std::size_t vic_i = kMaxSsdSlots;
             for (std::size_t i = 0; i < kMaxSsdSlots; ++i) {
                 if (static_cast<int>(i) == avoid_ssd_idx) continue;
-                if (lru_i >= kMaxSsdSlots || ssd_index_[i].last_used < ssd_index_[lru_i].last_used) {
-                    lru_i = i;
+                if (vic_i >= kMaxSsdSlots ||
+                    ssd_index_[i].use_count < ssd_index_[vic_i].use_count ||
+                    (ssd_index_[i].use_count == ssd_index_[vic_i].use_count &&
+                     ssd_index_[i].last_used < ssd_index_[vic_i].last_used)) {
+                    vic_i = i;
                 }
             }
-            if (lru_i >= kMaxSsdSlots) {
+            if (vic_i >= kMaxSsdSlots) {
                 return false;
             }
-            target_idx = lru_i;
+            target_idx = vic_i;
         }
 
         const std::size_t lg_bytes = slot.has_logits ? (slot.logits_count * sizeof(float)) : 0u;
@@ -3327,6 +3465,7 @@ struct PrefixCacheHelper {
         e.has_mtp = write_mtp;
         e.in_remote_vault = saved_to_vault;
         e.on_local_ssd = saved_to_local || had_local_ssd;
+        e.use_count = had_local_ssd ? std::min<std::uint32_t>(65535u, e.use_count + 1u) : 1u;
         e.last_used = hdr.last_used;
         e.min_pos = hdr.min_pos;
         e.max_pos = hdr.max_pos;
@@ -3532,7 +3671,7 @@ struct PrefixCacheHelper {
         slot.max_pos = e.max_pos;
         slot.last_used = ++lru_tick_;
         slot.valid = true;
-        e.last_used = slot.last_used;
+        touch_ssd_entry_aged_lfu(e, slot.last_used);
         ++stats.ssd_hits;
         stats.last_ssd_load_ms = double(profile_elapsed_ns(t0)) / 1e6;
         return &slot;
@@ -4799,26 +4938,26 @@ struct PrefixCacheHelper {
                 }
                 std::size_t raw_count = std::min<std::size_t>(engine.prefill_tokens_, step_limit);
 #if defined(GLIMMER15_NATIVE_TITLE) && QWEN_HAS_GLIMMER15_DUAL_PIPELINE && defined(__ELF__)
-                // Stage 3A (Plan 7B): Async Dual-GPU Pipelined Micro-Chunking!
-                // Instead of leaving Tail GPU 100% idle for the entire 96..512-token Head pass, kick off a fast 64-tok
-                // (short/delta prompt) or 128-tok (long prompt) leading chunk so Head & Tail GPUs run in parallel!
+                // Wave 2 Plan 5A: Two-Ended Pipeline Ramp-Up + 512-Token Body + 256-Token Async-Tap Tail + Ramp-Down!
+                // - Short prompts (<= 320 new tok): balanced 64-tok pipeline stages (`64 + 64 + 58`) minimize Tail drain TTFT.
+                // - Long prompts (> 320 new tok):
+                //     * Leading 128-tok chunk (`i == cur_pos`) kicks off Tail GPU in ~230 ms.
+                //     * Non-tap body (`i + 2048 <= prompt_len`) runs full 512-tok 128x128 20.55-TFLOPS batches (2x fewer submits & RPCs).
+                //     * SWA-2048 tap window (`rem_all <= 2304`) runs 256-tok batches so Tail's background `async_deq_taps` worker hides 100% of Q4_0 tap dequant.
+                //     * Final <= 384-tok drain ramps down in 128-tok stages so un-overlapped Tail drain is <= 128 tok!
                 if (dual_head_ != nullptr) {
-                    const std::size_t rem_all = prompt_len - i;
+                    const std::size_t total_new = prompt_len - cur_pos;
+                    const std::size_t rem_all   = prompt_len - i;
                     std::size_t dual_pf_cap = engine.prefill_tokens_;
-                    if (i == cur_pos) {
-                        if (rem_all >= 96u && rem_all <= 320u) {
-                            dual_pf_cap = 64u;
-                        } else if (rem_all > 320u) {
-                            dual_pf_cap = 128u;
-                        }
-                    } else {
-                        dual_pf_cap = (rem_all <= 224u) ? 64u : engine.prefill_tokens_;
+                    if (total_new <= 320u) {
+                        dual_pf_cap = 64u;
+                    } else if (i == cur_pos || rem_all <= 384u) {
+                        dual_pf_cap = 128u;
+                    } else if (rem_all <= 2304u) {
+                        dual_pf_cap = 256u;
                     }
-                    if (raw_count > dual_pf_cap) {
-                        // Avoid leaving a tiny < 24-token sliver right before a snap_pos / prompt_len boundary
-                        if (step_limit > dual_pf_cap + 24u) {
-                            raw_count = dual_pf_cap;
-                        }
+                    if (raw_count > dual_pf_cap && step_limit >= dual_pf_cap + 32u) {
+                        raw_count = dual_pf_cap;
                     }
                 }
 #endif
@@ -5285,7 +5424,9 @@ struct PrefixCacheHelper {
 
 #if defined(GLIMMER15_NATIVE_TITLE)
         glimmer15::GlimmerSamplerAndLoopController sampler_ctrl;
-        sampler_ctrl.reset(sampling, n_vocab, request_seq);
+        const std::uint64_t eff_req_seq =
+            (sampling.temperature <= 0.0f) ? static_cast<std::uint64_t>(engine.prompt_.size()) : request_seq;
+        sampler_ctrl.reset(sampling, n_vocab, eff_req_seq);
         if (sampling.loop_breaker && (!prior_assistant_replies.empty() || direct_user_prefill)) {
             auto tok_plain = [&](const std::string & s, std::size_t max_toks) -> std::vector<std::int32_t> {
                 std::vector<std::int32_t> out;
@@ -5895,8 +6036,7 @@ struct PrefixCacheHelper {
                         sync_full_logits_mode();
                         const bool use_stoch_spec =
                             !cur_full_logits_mode &&
-                            (gram_guard.raw_grammar == nullptr) &&
-                            sampler_ctrl.is_sampling_or_escape_active();
+                            (sampler_ctrl.is_sampling_or_escape_active() || gram_guard.raw_grammar != nullptr);
                         const bool spec_allowed_now = cur_full_logits_mode
                             ? false
                             : (use_stoch_spec
@@ -5905,13 +6045,21 @@ struct PrefixCacheHelper {
                         const std::uint32_t rem_out = max_out - generated;
                         const std::uint32_t rem_ctx = static_cast<std::uint32_t>(n_ctx_live - std::uint32_t(cur_pos));
 
-                        // Strict N_CP=2 parity: B=4 (4 cols inside DFlash-2) + mv=3 (4 cols inside 52L verify)!
-                        // At temperature >= 0.5, raise p_min slightly (0.48 -> 0.53) so CTree-4 prioritizes sibling Branch B/C slots!
-                        std::uint32_t auto_bt = 4u;
-                        std::uint32_t auto_mv = 3u;
+                        // Plan 2 (Sequoia Hardware-Cost-Aware N_CP=2 / N_CP=3 Auto-Topology):
+                        // - Default N_CP=2 parity: B=4 (4 cols inside DFlash-2) + mv=3 (4 cols inside 52L verify).
+                        // - High-confidence streaks (`acc_ema >= 0.78 && yield_ema >= 2.35 && temp < 0.25`): promote to N_CP=3
+                        //   parity (`B=6, mv=5`, `_c6`), while Tail's Sequoia tree builder still caps at 3 drafts unless
+                        //   column 5 clears `reach_p * p1 >= 0.42`!
+                        // - At temperature >= 0.5, raise p_min slightly (0.48 -> 0.53) so CTree-4 prioritizes sibling Branch B/C slots!
+                        const bool promote_c6_streak =
+                            (sampling.temperature < 0.25f) &&
+                            (dual_df_acc_ema >= 0.80f) &&
+                            (dual_df_yield_ema >= 2.42f);
+                        std::uint32_t auto_bt = promote_c6_streak ? 6u : 4u;
+                        std::uint32_t auto_mv = promote_c6_streak ? 5u : 3u;
                         float         auto_pm = (sampling.temperature >= 0.50f)
                             ? 0.53f
-                            : ((dual_df_acc_ema < 0.52f) ? 0.52f : 0.48f);
+                            : ((dual_df_acc_ema < 0.52f) ? 0.51f : 0.47f);
                         const std::uint32_t cur_bt_d = (ov_bt_fixed_d >= 2u && ov_bt_fixed_d <= 16u) ? ov_bt_fixed_d : auto_bt;
                         const std::uint32_t cur_mv_d = (ov_mv_cap_d >= 1u && ov_mv_cap_d <= 7u) ? ov_mv_cap_d : auto_mv;
                         const float         cur_pm_d = (dflash2_p_min_override >= 0.0f && dflash2_p_min_override <= 0.95f)
@@ -5953,7 +6101,7 @@ struct PrefixCacheHelper {
 
                         const bool can_use_df_draft =
                             (max_draft_dual >= 1u && spec_mode >= 2u && dual_head->dflash2_enabled() &&
-                             !cur_full_logits_mode && gram_guard.chain == nullptr);
+                             !cur_full_logits_mode);
                         const bool suffix_eligible_now =
                             (max_draft_dual >= 1u && spec_mode >= 1u && allow_suffix_cfg &&
                              (!gram_guard.chain || pending_tok != kGlimmerEomTokenId));
@@ -6101,7 +6249,6 @@ struct PrefixCacheHelper {
                         const bool want_df_now =
                             dual_head->dflash2_enabled() &&
                             (spec_mode >= 2u) &&
-                            (gram_guard.chain == nullptr) &&
                             !cur_full_logits_mode &&
                             (spec_allowed_now || (forced_batch_step && sampler_ctrl.escape_steps_left() == 0u));
                         const bool want_compact_sample =
@@ -6116,29 +6263,28 @@ struct PrefixCacheHelper {
 
                         std::int32_t step_pen_ids[glimmer15_dual::kDualMaxPenIds]{};
                         std::uint32_t n_step_pen = 0u;
-                        if (want_compact_sample && sampler_ctrl.has_active_penalties()) {
-                            const auto & act_p = sampler_ctrl.active_penalty_ids();
-                            for (std::size_t pi = 0u; pi < act_p.size() && n_step_pen < 256u; ++pi) {
-                                step_pen_ids[n_step_pen++] = act_p[pi];
-                            }
-                            for (std::uint32_t j = 0u; j < m_a && n_step_pen < glimmer15_dual::kDualMaxPenIds; ++j) {
-                                step_pen_ids[n_step_pen++] = draft_buf[j];
-                            }
-                            if (use_tree_step) {
-                                for (std::uint32_t jb = 0u; jb < m_b && n_step_pen < glimmer15_dual::kDualMaxPenIds; ++jb) {
-                                    step_pen_ids[n_step_pen++] = b_tok[jb];
+                        if (want_compact_sample) {
+                            if (sampler_ctrl.has_active_penalties()) {
+                                const auto & act_p = sampler_ctrl.active_penalty_ids();
+                                for (std::size_t pi = 0u; pi < act_p.size() && n_step_pen < 256u; ++pi) {
+                                    step_pen_ids[n_step_pen++] = act_p[pi];
                                 }
-                                if (m_c > 0u && n_step_pen < glimmer15_dual::kDualMaxPenIds) {
-                                    step_pen_ids[n_step_pen++] = c_tok0;
-                                }
+                            } else if (sampling.repeat_penalty != 1.0f || sampling.frequency_penalty != 0.0f ||
+                                       sampling.presence_penalty != 0.0f) {
+                                step_pen_ids[n_step_pen++] = static_cast<std::int32_t>(pending_tok);
                             }
-                        } else if (want_compact_sample &&
-                                   (sampling.repeat_penalty != 1.0f || sampling.frequency_penalty != 0.0f ||
-                                    sampling.presence_penalty != 0.0f)) {
-                            // First step before any prior active_ids_: include pending_tok & current batch drafts for col 1..N!
-                            step_pen_ids[n_step_pen++] = static_cast<std::int32_t>(pending_tok);
-                            for (std::uint32_t j = 0u; j < m_a && n_step_pen < glimmer15_dual::kDualMaxPenIds; ++j) {
-                                step_pen_ids[n_step_pen++] = draft_buf[j];
+                            if (n_cols > 1u) {
+                                for (std::uint32_t j = 0u; j < m_a && n_step_pen < glimmer15_dual::kDualMaxPenIds; ++j) {
+                                    step_pen_ids[n_step_pen++] = draft_buf[j];
+                                }
+                                if (use_tree_step) {
+                                    for (std::uint32_t jb = 0u; jb < m_b && n_step_pen < glimmer15_dual::kDualMaxPenIds; ++jb) {
+                                        step_pen_ids[n_step_pen++] = b_tok[jb];
+                                    }
+                                    if (m_c > 0u && n_step_pen < glimmer15_dual::kDualMaxPenIds) {
+                                        step_pen_ids[n_step_pen++] = c_tok0;
+                                    }
+                                }
                             }
                         }
 
@@ -6344,25 +6490,48 @@ struct PrefixCacheHelper {
                         };
 
                         if (use_stoch_spec) {
-                            // Stage 2 (Plan 6): Lossless Multi-Round Stochastic Tree Speculative Rejection (EAGLE-2 / SpecHub)!
-                            auto sample_tree_step = [&](const float * lg_row, const std::int32_t * props, std::size_t n_p) {
+                            // Stage 2 (Plan 6) + Wave 2 Plan 3 (XGrammar-Style Grammar-Constrained Speculative Tree Rejection):
+                            // Supports both stochastic sampling AND strict GBNF tool/JSON-schema constraints over Q4SK + CTree-4/6,
+                            // with zero-recompute `fetch_last_full_logits(col)` fallback whenever all Top-512 candidates are GBNF-masked!
+                            auto sample_tree_step = [&](const float * lg_row, std::int32_t dual_col_idx, const std::int32_t * props, std::size_t n_p) {
                                 if (sampler_ctrl.has_forced_token()) {
                                     const std::int32_t ft = sampler_ctrl.peek_forced_token();
-                                    sampler_ctrl.pop_forced_token();
-                                    glimmer15::GlimmerTreeRejectResult fr{};
-                                    fr.token_id = ft;
-                                    for (std::size_t si = 0u; si < n_p; ++si) {
-                                        if (props[si] == ft) { fr.accepted_slot = static_cast<int>(si); break; }
+                                    bool ok_forced = true;
+                                    if (gram_guard.raw_grammar) {
+                                        llama_token_data td_one{ static_cast<llama_token>(ft), 0.0f, 0.0f };
+                                        llama_token_data_array arr_one{ &td_one, 1u, -1, false };
+                                        llama_sampler_apply(gram_guard.raw_grammar, &arr_one);
+                                        ok_forced = std::isfinite(td_one.logit);
                                     }
-                                    return fr;
+                                    if (ok_forced) {
+                                        sampler_ctrl.pop_forced_token();
+                                        accept_both_grammars(static_cast<llama_token>(ft));
+                                        glimmer15::GlimmerTreeRejectResult fr{};
+                                        fr.token_id = ft;
+                                        for (std::size_t si = 0u; si < n_p; ++si) {
+                                            if (props[si] == ft) { fr.accepted_slot = static_cast<int>(si); break; }
+                                        }
+                                        return fr;
+                                    }
+                                    sampler_ctrl.clear_forced_tokens();
                                 }
-                                return sampler_ctrl.sample_tree_node_lossless(lg_row, n_vocab, props, n_p, nullptr);
+                                auto gf = gram_guard.raw_grammar
+                                    ? std::function<void(glimmer15::GlimmerCandidate *, std::size_t)>(grammar_filter_cb)
+                                    : nullptr;
+                                auto sr = sampler_ctrl.sample_tree_node_lossless(lg_row, n_vocab, props, n_p, gf);
+                                if (sr.all_grammar_masked && dual_head != nullptr) {
+                                    const float * full_lg = dual_head->fetch_last_full_logits(
+                                        dual_col_idx, static_cast<std::uint32_t>(n_vocab));
+                                    sr = sampler_ctrl.sample_tree_node_lossless(full_lg, n_vocab, props, n_p, gf);
+                                }
+                                accept_both_grammars(static_cast<llama_token>(sr.token_id));
+                                return sr;
                             };
 
                             for (std::uint32_t k = 0u; k <= m_a; ++k) {
                                 const float * lg_k = rx_logits + std::size_t(k) * rx_stride;
                                 if (k == m_a) {
-                                    const auto sr_end = sample_tree_step(lg_k, nullptr, 0u);
+                                    const auto sr_end = sample_tree_step(lg_k, static_cast<std::int32_t>(k), nullptr, 0u);
                                     n_committed_kv = 1u + n_acc;
                                     next_pending = static_cast<llama_token>(sr_end.token_id);
                                     if (!emit_and_track(next_pending, sr_end.margin, lin_cols, (m_a > 0u) ? 3u : 0u)) {
@@ -6388,7 +6557,7 @@ struct PrefixCacheHelper {
                                     slot_c = static_cast<int>(n_p);
                                     props[n_p++] = c_tok0;
                                 }
-                                const auto sr = sample_tree_step(lg_k, props, n_p);
+                                const auto sr = sample_tree_step(lg_k, static_cast<std::int32_t>(k), props, n_p);
                                 const llama_token tgt_k = static_cast<llama_token>(sr.token_id);
 
                                 if (sr.accepted_slot == 0) {
@@ -6436,7 +6605,7 @@ struct PrefixCacheHelper {
                                             if (drafted_by_dflash2) ++pld_stats->dflash2_drafts;
                                             else ++pld_stats->ngram_drafts;
                                         }
-                                        const auto sr_b0 = sample_tree_step(lg_b0, &b_tok[1], 1u);
+                                        const auto sr_b0 = sample_tree_step(lg_b0, static_cast<std::int32_t>(1u + m_a), &b_tok[1], 1u);
                                         const llama_token tgt_b0 = static_cast<llama_token>(sr_b0.token_id);
                                         if (sr_b0.accepted_slot == 0) {
                                             ++n_acc;
@@ -6457,7 +6626,7 @@ struct PrefixCacheHelper {
                                                 break;
                                             }
                                             const float * lg_b1 = rx_logits + std::size_t(1u + m_a + 1u) * rx_stride;
-                                            const auto sr_b1 = sample_tree_step(lg_b1, nullptr, 0u);
+                                            const auto sr_b1 = sample_tree_step(lg_b1, static_cast<std::int32_t>(1u + m_a + 1u), nullptr, 0u);
                                             next_pending = static_cast<llama_token>(sr_b1.token_id);
                                             n_committed_kv = 1u + n_acc;
                                             if (!emit_and_track(next_pending, sr_b1.margin, lin_cols, 3u)) {
@@ -6475,7 +6644,7 @@ struct PrefixCacheHelper {
                                         if (abort_spec_batch) dual_head->clear_staged_draft();
                                         break;
                                     }
-                                    const auto sr_b0_only = sample_tree_step(lg_b0, nullptr, 0u);
+                                    const auto sr_b0_only = sample_tree_step(lg_b0, static_cast<std::int32_t>(1u + m_a), nullptr, 0u);
                                     next_pending = static_cast<llama_token>(sr_b0_only.token_id);
                                     n_committed_kv = 1u + n_acc;
                                     if (!emit_and_track(next_pending, sr_b0_only.margin, lin_cols, 3u)) {
@@ -6504,7 +6673,7 @@ struct PrefixCacheHelper {
                                         break;
                                     }
                                     const float * lg_c0 = rx_logits + std::size_t(1u + m_a + m_b) * rx_stride;
-                                    const auto sr_c0 = sample_tree_step(lg_c0, nullptr, 0u);
+                                    const auto sr_c0 = sample_tree_step(lg_c0, static_cast<std::int32_t>(1u + m_a + m_b), nullptr, 0u);
                                     next_pending = static_cast<llama_token>(sr_c0.token_id);
                                     n_committed_kv = 1u + n_acc;
                                     if (!emit_and_track(next_pending, sr_c0.margin, lin_cols, 3u)) {
@@ -6734,8 +6903,8 @@ struct PrefixCacheHelper {
                         cur_pos += static_cast<llama_pos>(n_committed_kv);
                         engine.position_ = cur_pos;
 
-                        if (drafted_by_dflash2 && m_a > 0u) {
-                            const float step_acc_rate = std::min<float>(1.0f, float(n_acc) / float(m_a));
+                        if (drafted_by_dflash2 && (m_a + m_b + m_c) > 0u) {
+                            const float step_acc_rate = std::min<float>(1.0f, float(n_acc) / float(std::max<std::uint32_t>(1u, m_a)));
                             dual_df_acc_ema   = 0.85f * dual_df_acc_ema   + 0.15f * step_acc_rate;
                             dual_df_yield_ema = 0.85f * dual_df_yield_ema + 0.15f * float(n_acc);
                         } else if (!drafted_by_dflash2 && m_a > 0u) {

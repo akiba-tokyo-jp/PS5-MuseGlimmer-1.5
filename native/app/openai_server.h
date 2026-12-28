@@ -117,7 +117,7 @@ struct ApiRequest {
     float ps5_dflash2_p_min = -1.0f; // < 0 = server default, [0.0, 0.95] = per-request DFlash-2 confidence cutoff override
     bool ps5_reset_session = false;
     bool ps5_return_token_trace = false;
-    bool ps5_strict_determinism = false;
+    bool ps5_strict_determinism = true;
     glimmer15::GlimmerSamplingParams sampling{};
     std::vector<std::string> prior_assistant_replies;
     std::string latest_user_content;
@@ -504,7 +504,8 @@ inline void serve_openai_api(
     const std::function<Json()> & status_extra,
     const std::function<bool()> & is_faulted = {},
     std::atomic<bool> * stop_requested = nullptr,
-    const std::function<void()> & on_idle = {}) {
+    const std::function<void()> & on_idle = {},
+    const std::string & default_reasoning_effort = "") {
 
     const auto check_faulted = [&]() -> bool {
         return is_faulted ? is_faulted() : false;
@@ -850,11 +851,13 @@ inline void serve_openai_api(
                     return;
                 }
                 bool enable_thinking = false;
+                bool explicit_enable_thinking = false;
                 if (body.contains("enable_thinking") && !body["enable_thinking"].is_null()) {
                     if (!body["enable_thinking"].is_boolean()) {
                         throw std::invalid_argument("enable_thinking must be a boolean");
                     }
                     enable_thinking = body["enable_thinking"].get<bool>();
+                    explicit_enable_thinking = true;
                 }
                 if (body.contains("chat_template_kwargs") && !body["chat_template_kwargs"].is_null()) {
                     if (!body["chat_template_kwargs"].is_object()) {
@@ -866,6 +869,7 @@ inline void serve_openai_api(
                             throw std::invalid_argument("chat_template_kwargs.enable_thinking must be a boolean");
                         }
                         enable_thinking = kw["enable_thinking"].get<bool>();
+                        explicit_enable_thinking = true;
                     }
                 }
                 const auto raw_norm_msgs = normalize_messages(body.at("messages"));
@@ -899,7 +903,9 @@ inline void serve_openai_api(
                 }
                 std::string reasoning_strength = enable_thinking
                     ? (job->req.max_tokens <= 512u ? "medium" : "high")
-                    : "low";
+                    : ((explicit_enable_thinking && !enable_thinking)
+                        ? "none"
+                        : (!default_reasoning_effort.empty() ? default_reasoning_effort : "low"));
                 if (body.contains("reasoning_effort") && body["reasoning_effort"].is_string()) {
                     reasoning_strength = body["reasoning_effort"].get<std::string>();
                 } else if (body.contains("reasoning_strength") && body["reasoning_strength"].is_string()) {
@@ -907,6 +913,22 @@ inline void serve_openai_api(
                 } else if (body.contains("reasoning") && body["reasoning"].is_object() &&
                            body["reasoning"].contains("effort") && body["reasoning"]["effort"].is_string()) {
                     reasoning_strength = body["reasoning"]["effort"].get<std::string>();
+                }
+                if (reasoning_strength == "auto") {
+                    // Wave 2 Plan 6: Adaptive "auto" reasoning router — instant `to=user` Visible TTFT (~0.85s)
+                    // on concise everyday chat, while keeping `to=self` private reasoning for code/math/debug prompts!
+                    const std::string & uq = job->req.latest_user_content;
+                    auto has_kw = [&](const char * needle) noexcept {
+                        return uq.find(needle) != std::string::npos;
+                    };
+                    const bool needs_deep_thought =
+                        (uq.size() > 220u) ||
+                        has_kw("```") || has_kw("int ") || has_kw("def ") || has_kw("class ") ||
+                        has_kw("function") || has_kw("C++") || has_kw("Python") || has_kw("Rust") ||
+                        has_kw("shader") || has_kw("Vulkan") || has_kw("SQL") || has_kw("JSON") ||
+                        has_kw("証明") || has_kw("計算") || has_kw("実装") || has_kw("コード") ||
+                        has_kw("バグ") || has_kw("デバッグ") || has_kw("設計") || has_kw("比較");
+                    reasoning_strength = needs_deep_thought ? "low" : "none";
                 }
                 Json req_tools = Json::array();
                 std::string forced_tool_name;
@@ -1003,6 +1025,10 @@ inline void serve_openai_api(
                                 gbnf_tools, tool_choice_required, allow_analysis);
                         }
                     }
+                } else if (is_atem && body.contains("response_format") && body["response_format"].is_object()) {
+                    const bool allow_rf_analysis = !direct_user_prefill && enable_thinking;
+                    job->req.gbnf_grammar = glimmer15::build_atem_response_format_gbnf_grammar(
+                        body["response_format"], direct_user_prefill, allow_rf_analysis);
                 }
 #endif
                 job->req.rendered_prompt = render_for_msgs(msgs);

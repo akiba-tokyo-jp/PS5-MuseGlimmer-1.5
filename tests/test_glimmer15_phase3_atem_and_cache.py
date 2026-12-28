@@ -142,6 +142,30 @@ class Glimmer15Phase3AtemAndCacheTest(unittest.TestCase):
                     const std::string gbnf_direct_tool = build_atem_tool_gbnf_grammar(tools, true, false);
                     assert(gbnf_direct_tool.find("root ::= tool-turn") != std::string::npos);
 
+                    // 4b. Wave 2 Plan 6: ATEM response_format json_object and json_schema GBNF generator
+                    Json rf_obj = {{"type", "json_object"}};
+                    const std::string g_obj = build_atem_response_format_gbnf_grammar(rf_obj, true, false);
+                    assert(g_obj.find("root ::= ws json-obj ws") != std::string::npos);
+
+                    Json rf_sch = {
+                        {"type", "json_schema"},
+                        {"json_schema", {
+                            {"name", "report"},
+                            {"schema", {
+                                {"type", "object"},
+                                {"properties", {
+                                    {"arch", {{"type", "string"}}},
+                                    {"tps", {{"type", "number"}}}
+                                }},
+                                {"required", Json::array({"arch", "tps"})}
+                            }}
+                        }}
+                    };
+                    const std::string g_sch = build_atem_response_format_gbnf_grammar(rf_sch, false, true);
+                    assert(g_sch.find("to=user<|message|>") != std::string::npos);
+                    assert(g_sch.find("\\\"arch\\\"") != std::string::npos);
+                    assert(g_sch.find("\\\"tps\\\"") != std::string::npos);
+
                     // 5. ImmutableRowCache 7,072 B (Q8_0) and 13,312 B (BF16) 6656-dim token_embd row hit/miss verification
                     qwen_app::ImmutableRowCache cache;
                     std::vector<unsigned char> row_q8(7072);

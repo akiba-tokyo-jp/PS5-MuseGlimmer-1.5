@@ -843,7 +843,18 @@ int main() {
             assert(send_iov_exact(cf2, iov_sk, 2));
 
             DualStochCommitAck ack{};
-            assert(recv_all_exact(cf2, &ack, sizeof(ack)) && ack.magic == kDualStochAckMagic);
+            for (;;) {
+                assert(recv_all_exact(cf2, &ack, sizeof(ack)));
+                if (ack.magic == kDualStochFetchColMagic) {
+                    assert(ack.bonus_tok == 1);
+                    std::vector<float> col1_full = full_lg;
+                    col1_full[177777] = 42.0f;
+                    assert(send_all_exact(cf2, col1_full.data(), col1_full.size() * sizeof(float)));
+                    continue;
+                }
+                assert(ack.magic == kDualStochAckMagic);
+                break;
+            }
             saw_ack_commit.store(ack.n_committed_kv, std::memory_order_release);
             if (ack.want_next_df != 0u) {
                 DualDraftBlockTail dt{};
@@ -877,11 +888,16 @@ int main() {
             /*want_compact_sample=*/true, /*want_defer_commit=*/true, pen_list, 2u);
         assert(rx_sk != nullptr && sk_stride == kDualQ4skFloats);
         assert(cs.has_pending_stoch_ack());
+        // Wave 2 Plan 3+6: Verify in-band GBNF full-logits column fetch while stoch_ack_pending_ == true (0 socket drops!)
+        const float * col1_fb = cs.fetch_last_full_logits(1, kDualVocabSize);
+        assert(col1_fb != nullptr && std::fabs(col1_fb[177777] - 42.0f) < 1e-5f);
+        assert(cs.has_pending_stoch_ack());
         const int32_t obs2[2] = { 1000, 1001 };
         cs.commit_stoch_verify_step(1280, 2u, 0u, true, 1001, obs2, 2u);
         assert(!cs.has_pending_stoch_ack());
         int32_t next_d[16]{};
         assert(cs.take_staged_draft(1001, 1282, 15u, next_d) == 2u && next_d[0] == 701 && next_d[1] == 702);
+        assert(cs.dtail_wait_steps.load(std::memory_order_relaxed) >= 1u);
         assert(saw_strict_flag.load(std::memory_order_acquire));
         assert(saw_ack_commit.load(std::memory_order_acquire) == 2u);
         cs.shutdown();

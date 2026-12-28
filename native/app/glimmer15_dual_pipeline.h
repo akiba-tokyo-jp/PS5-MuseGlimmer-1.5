@@ -140,7 +140,8 @@ static constexpr std::uint32_t kDualMaxPenIds     = 264u; // <= 256 penalty wind
 static constexpr std::uint32_t kDualQ4skMaxPairs  = kDualQ4skMaxUnpen + kDualMaxPenIds; // 776 pairs
 static constexpr std::uint32_t kDualQ4skFloats    = 4u + 2u * kDualQ4skMaxPairs; // 1,556 floats
 static constexpr std::uint32_t kDualQ4skBytes     = kDualQ4skFloats * sizeof(float); // 6,224 B (-99.23% vs 808.2 KiB!)
-static constexpr std::uint32_t kDualStochAckMagic = 0x4B434153u; // "SACK"
+static constexpr std::uint32_t kDualStochAckMagic      = 0x4B434153u; // "SACK"
+static constexpr std::uint32_t kDualStochFetchColMagic = 0x4C4F4346u; // "FCOL" (in-band GBNF full-logits column fetch)
 static constexpr std::uint32_t kDualX27Q16Blocks  = kDualEmbdDim / 32u;              // 208 Q16_0 blocks
 static constexpr std::uint32_t kDualX27Q16Bytes   = kDualX27Q16Blocks * 68u;         // 14,144 B/token (-46.9% vs FP32!)
 static constexpr std::uint32_t kDualTapFloats     = 3u * kDualEmbdDim;               // 19,968 floats
@@ -1493,12 +1494,19 @@ class DualPipelineClient {
         dtail_pending_ = false;
         const bool discard = dtail_discard_.exchange(false, std::memory_order_acq_rel);
         if (fd_ < 0) return false;
+        const auto tw0 = std::chrono::steady_clock::now();
         DualDraftBlockTail dtail{};
         if (!recv_all_exact(fd_, &dtail, sizeof(dtail))) {
             close_locked();
             return false;
         }
+        const auto tw_us = static_cast<std::uint64_t>(
+            std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - tw0).count());
         bytes_rx.fetch_add(sizeof(dtail), std::memory_order_relaxed);
+        if (!discard) {
+            dtail_wait_steps.fetch_add(1u, std::memory_order_relaxed);
+            total_dtail_wait_us.fetch_add(tw_us, std::memory_order_relaxed);
+        }
         if (!discard && dtail_expected_pos_ >= 0) {
             unpack_dtail_into_staged(dtail, dtail_expected_pos_);
         }
@@ -1605,7 +1613,9 @@ public:
     std::atomic<std::uint64_t> total_decode_rpc_us{0};
     std::atomic<std::uint64_t> dflash2_steps{0};
     std::atomic<std::uint64_t> idle_la_hit_steps{0};
-    std::atomic<bool>          strict_fp16_det_{false};
+    std::atomic<std::uint64_t> dtail_wait_steps{0};
+    std::atomic<std::uint64_t> total_dtail_wait_us{0};
+    std::atomic<bool>          strict_fp16_det_{true};
 
     DualPipelineClient() = default;
     ~DualPipelineClient() { shutdown(); }
@@ -2117,7 +2127,7 @@ public:
         if (use_pf_q4sk)     flags |= kDualPrefillFlagCompactSample;
         if (save_live_swa)   flags |= kDualPrefillFlagSaveLiveSwa;
         if (strict_fp16_det_.load(std::memory_order_relaxed)) flags |= kDualPrefillFlagStrictFp16;
-        if (want_init_dflash && !use_pf_q4sk && cfg_.dflash2_enabled) {
+        if (want_init_dflash && !need_full_logits && cfg_.dflash2_enabled) {
             flags |= kDualPrefillFlagWantDflash;
             if (allow_tree_draft) flags |= kDualPrefillFlagTreeDraft;
         }
@@ -2557,6 +2567,26 @@ public:
     const float * fetch_last_full_logits(std::int32_t col_idx, std::uint32_t n_vocab) {
 #if !defined(_WIN32)
         std::lock_guard<std::mutex> lk(sock_mtx_);
+        const std::size_t need_b = std::size_t(n_vocab) * sizeof(float);
+        if (fallback_full_logits_.size() < n_vocab) {
+            fallback_full_logits_.resize(n_vocab);
+        }
+        if (stoch_ack_pending_) {
+            if (fd_ < 0) {
+                throw std::runtime_error("Dual-PS5 Tail socket closed during in-band GBNF full-logits fetch");
+            }
+            DualStochCommitAck freq{};
+            freq.magic     = kDualStochFetchColMagic;
+            freq.bonus_tok = (col_idx >= 0) ? col_idx : 0;
+            if (!send_all_exact(fd_, &freq, sizeof(freq)) ||
+                !recv_all_exact(fd_, fallback_full_logits_.data(), need_b)) {
+                close_locked();
+                throw std::runtime_error("Dual-PS5 in-band fetch_last_full_logits failed");
+            }
+            bytes_tx.fetch_add(sizeof(freq), std::memory_order_relaxed);
+            bytes_rx.fetch_add(need_b, std::memory_order_relaxed);
+            return fallback_full_logits_.data();
+        }
         if (!drain_pending_dtail_locked()) close_locked();
         if (!ensure_connected_locked()) {
             throw std::runtime_error("Dual-PS5 Tail disconnected during GBNF full-logits fallback");
@@ -2567,10 +2597,6 @@ public:
         req.seq_no = ++seq_no_;
         req.arg0   = col_idx;
         DualRpcRespHeader resp{};
-        const std::size_t need_b = std::size_t(n_vocab) * sizeof(float);
-        if (fallback_full_logits_.size() < n_vocab) {
-            fallback_full_logits_.resize(n_vocab);
-        }
         if (!send_all_exact(fd_, &req, sizeof(req)) ||
             !recv_all_exact(fd_, &resp, sizeof(resp)) ||
             resp.magic != kDualRespMagic ||

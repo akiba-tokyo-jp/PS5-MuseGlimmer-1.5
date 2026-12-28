@@ -1332,6 +1332,11 @@ def transform_glimmer15_candidate_entry(
             '        const Json worker_proof=policy.value("native_resident_worker_qualification",Json::object());',
             "glimmer15_optional_buffer_and_worker_proofs",
         ),
+        (
+            '            qwen_app::verify_model_file(model_file(startup.model_receipt,file.at("path").get<std::string>()),',
+            '            qwen_api_opt::verify_model_file_cached(model_file(startup.model_receipt,file.at("path").get<std::string>()),',
+            "glimmer15_cached_split_integrity_stamp",
+        ),
     ):
         if old_s in out:
             out = _require_replace(out, old_s, new_s, lbl)

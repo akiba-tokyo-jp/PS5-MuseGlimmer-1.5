@@ -521,7 +521,7 @@ void main() {
         }
 
         const uint k_v4 = (k32 << 3u) + b_k4;
-        [[dont_unroll]] for (uint s = 0u; s < 8u; ++s) {
+        for (uint s = 0u; s < 8u; ++s) {
             const uint col  = b_col0 + (s << 4u);
             const uint gcol = wg_col_base + col;
             const vec4 xv   = (gcol < p.n_cols)

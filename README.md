@@ -22,11 +22,11 @@ PC側のGPUを一切使わずに、PC上の **OpenCode** などのコーディ�
 | **統合メモリ合計** | **32 GB GDDR6**（16 GB × 2台） | **16 GB GDDR6**（16 GB × 1台） |
 | **重みの量子化精度** | 全52層＋LM Head すべて **`IQ4_XS`（4.25 bit）** | Attention・端層 `IQ4_XS` / `IQ3_XXS` ＋ 中間FFN **`IQ2_XS` / `IQ2_S`（平均 約2.5 bit）** |
 | **最大コンテキスト長** | **`131,072` トークン（`128K`）** | **`65,536` トークン（`64K`）** |
-| **先読み（投機デコード）** | 公式 **5層 `DFlash-2`**（`1.80 GiB`・`CTree-4/6`）＋ Suffix Fast-Fire（**`temperature > 0` 完全ロスレス対応**） | 蒸留 **1層 `GlimmerEagle1L`**（`133 MiB`）＋ Suffix `Tree-5` |
+| **先読み（投機デコード）** | 公式 **5層 `DFlash-2`**（`1.80 GiB`・Sequoia `CTree-4/6`）＋ Suffix Fast-Fire（**`temperature > 0` ＆ GBNF `60.1 tok/s` 完全ロスレス対応**） | 蒸留 **1層 `GlimmerEagle1L`**（`133 MiB`）＋ Suffix `Tree-5` |
 | **埋め込み層 (`token_embd`)** | Direct RAM ミラー常駐（**Head 推論時 SSD読込 `0 B`**） | NVMe `O_DIRECT` ＋ Flexible RAM キャッシュ（`28.2 MiB`） |
 | **接続方法** | 家庭内 **1GbE 有線LAN** に繋ぐだけ（特殊ケーブル不要） | PS5 1台のみ（LAN経由でPCからAPI接続） |
-| **通常会話・技術解説** | **`37.0 〜 40.3 tok/s`**（`temp = 0.6` 時も **`36.4 〜 40.0 tok/s`**） | **`25.1 〜 29.8 tok/s`** |
-| **コーディング / OpenCode** | **`40.6 〜 57.8 tok/s`**（6WS SSD復帰ピーク **`63.3 tok/s`**） | **`25.0 〜 47.8 tok/s`** |
+| **通常会話・技術解説** | **`36.5 〜 40.8 tok/s`**（`temp = 0.6` 時も **`36.0 〜 43.8 tok/s`**） | **`25.1 〜 29.8 tok/s`** |
+| **コーディング / OpenCode / GBNF** | **`40.4 〜 60.1 tok/s`**（`tool_choice="required"` **`60.1 tok/s`**・`13K` Turn 2 **`0.44 秒` / `46.7 tok/s`**） | **`25.0 〜 47.8 tok/s`** |
 
 ---
 
@@ -40,19 +40,19 @@ PC側のGPUを一切使わずに、PC上の **OpenCode** などのコーディ�
 
 | ノード | 役割 | GDDR6 Direct RAM 常駐データ | 稼働時の空きメモリ余裕 |
 | --- | --- | --- | --- |
-| **PS5 #1（Head）** | OpenAI API窓口（`:8088`）<br>＋ **前半 28層**（Layer `0–27`） | ・前半28層 **`IQ4_XS`** 重み（`6.70 GiB`）<br>・`token_embd` 全行RAMミラー（`1.33 GiB` / SSD読込 `0 B`）<br>・前半28層 `128K` KVキャッシュ ＋ 16スロット NVMe SSD Prefixキャッシュ | Direct: **`2,206 MiB`**<br>Flexible: **`420 MiB`** |
-| **PS5 #2（Tail）** | 内部RPC（`:8089`）<br>＋ **後半 24層**（Layer `28–51`）<br>＋ **5層 `DFlash-2` 先読み** | ・後半24層＋`output.weight` **`IQ4_XS`** 重み（`6.41 GiB`）<br>・公式 **5層 `DFlash-2`** ドラフトモデル（`1.80 GiB`）<br>・頻出 `token_embd` RAMミラー（`0.89 GiB` / ヒット率 `97.4%`）<br>・後半24層 `128K` KV ＋ 16スロット NVMe SSD＆`DFlash-2` KVキャッシュ | Direct: **`1,299 MiB`**<br>Flexible: **`392 MiB`** |
+| **PS5 #1（Head）** | OpenAI API窓口（`:8088`）<br>＋ **前半 28層**（Layer `0–27`） | ・前半28層 **`IQ4_XS`** 重み（`6.70 GiB`）<br>・`token_embd` 全行RAMミラー（`1.33 GiB` / SSD読込 `0 B`）<br>・前半28層 `128K` KVキャッシュ ＋ 32スロット（`8 GiB`）NVMe SSD Prefixキャッシュ | Direct: **`2,134 〜 3,644 MiB`**<br>Flexible: **`420 MiB`** |
+| **PS5 #2（Tail）** | 内部RPC（`:8089`）<br>＋ **後半 24層**（Layer `28–51`）<br>＋ **5層 `DFlash-2` 先読み** | ・後半24層＋`output.weight` **`IQ4_XS`** 重み（`6.41 GiB`）<br>・公式 **5層 `DFlash-2`** ドラフトモデル（`1.80 GiB`）<br>・頻出 `token_embd` RAMミラー（`0.89 GiB` / ヒット率 `97.4%`）<br>・後半24層 `128K` KV ＋ 32スロット NVMe SSD＆`2,048 tok` `DFlash-2` KVキャッシュ | Direct: **`1,211 〜 2,209 MiB`**<br>Flexible: **`332 〜 392 MiB`** |
 
 #### 高速化を支える4つの仕組み
 
 1. **RDNA 2 Wave64 専用シェーダ（`_c1〜_c6`・協調 `multi_c4`）＆ `1 KiB` LDS 2ニブル辞書展開**
    * 起動時に全重みをWave64メモリアクセスに最適化した `SOA4` タイルへインプレース転置し、Prefill GEMM・`DFlash-2` 短縮語彙ヘッドから多列検算（`_c2〜_c6` および `7〜16` 列協調 `multi_c4`）まで `IQ4_XS` の非線形4bit展開をLDS上の2ニブル辞書引き（`f16vec2`）と128-bit `uvec4` バースト読込で実行します。1台あたり実効 **`~365 GB/s`** の帯域を引き出し、先読みなしの純粋4.25-bit速度自体も **`26.55 tok/s`**（`"ps5_strict_determinism": true` 時は `M=1` と投機検算で **`96/96` トークン完全一致**）を達成しています。
-2. **単一サブミット融合 5層 `DFlash-2`（`6.27 ms`）＆ `temperature > 0` 完全ロスレス確率木棄却サンプリング**
-   * PS5 #2（Tail）上の5層 `DFlash-2` は KV 注入と 5層ドラフト推論・`16×16` コードブック遷移スコア計算を単一 Vulkan サブミットへ融合し、Miss時即時発火の **`Suffix Fast-Fire`**（採択率 `89〜93%`）と連携。さらに **`Q4SK` 短縮サンプリングパケット（`6,224 B`/列、通信量 `-99.23%`）** と多段ロスレス木棄却（`DualStochCommitAck` 遅延コミット）により、**`temperature > 0`・`top_p`・`repeat_penalty` 指定時も出力確率分布を一切歪めずに `40.0 tok/s`（従来比 `2.11倍`）** で生成します。
-3. **Prefill/Decode 全経路 GPU直接パッキング ＆ 非同期デュアルGPUマイクロチャンク**
-   * PS5 #1 → #2 への往路は Prefill（最大 `512` 列）から Decode まで `ps5_glim_pnp.comp` 内で GPU が直接 `Q16_0`（`-46.9%`）および列インターリーブ `Q4_0`（`-47.1%`）へ量子化パック（Head CPU量子化ゼロ・UMA読戻し `-76.2%`）し、短文 `64-tok` 先行チャンクと Tail 非同期展開スレッドで両GPUを並列稼働。復路は Greedy 時 **`24 Byte`（`Q4T2`、`-99.4%`）**、Stochastic 時 **`6.08 KiB`（`Q4SK`、`-99.23%`）** に圧縮します。
-4. **埋め込み完全RAMミラー・Head/Tail 16スロット NVMe SSD ＋ `DFlash-2` 5層KV完全同期・`s1` 思考予算制御**
-   * PS5 #1 の `1.33 GiB` `token_embd` RAMミラーで推論時SSD読込をゼロ化。さらに Head・Tail 双方の **16スロット NVMe SSD Prefixキャッシュ** と **5層 `DFlash-2` `Q8_0/Q4_0` KVスナップショット（`~2 ms` バースト保存）** を完全同期し、6〜16ワークスペース切替時も **TTFT `0.68〜0.78 秒`（`-86%`）・復帰直後 `40.6〜54.6 tok/s`** を維持。`"reasoning_effort": "none" / "low"` 指定時は `s1` ソフト思考予算制御で `to=self` 思考トークン枯渇を防ぎます。
+2. **Aged-LFU 動的語彙・Sequoia `CTree-4/6` 5層 `DFlash-2`（`6.23 ms`）＆ `temperature > 0` / GBNF 完全ロスレス木棄却**
+   * PS5 #2（Tail）上の5層 `DFlash-2` は `4,096` 動的 `Aged-LFU` 短縮語彙トーナメント・KV注入・5層ドラフト推論・`16×16` 遷移スコア計算を単一 Vulkan サブミットへ融合し、タイル境界コストに基づく Sequoia 型動的木構築（`CTree-4/6`）と **`Suffix Fast-Fire`** と連携。さらに **`Q4SK` 短縮サンプリングパケット（`6,224 B`/列、通信量 `-99.23%`）** とインバンド `FCOL` 全語彙フォールバック付き多段木棄却により、**`temperature > 0` 時 4種平均 `40.3 tok/s`** に加え、厳格な GBNF 制約下でも **`tool_choice="required"` `60.08 tok/s`（`2.50倍`）・`response_format: json_schema` `41.79 tok/s`（`1.73倍`、完全一致）** を達成しています。
+3. **Prefill `128`-Q FlashAttention・GPU直接パッキング ＆ 検証済みSplitスタンプ高速起動（`-90.9%`）**
+   * PS5 #1 → #2 への往路は `kPrefillFaChunkQ = 128` タイル化（`5K〜13K` Prefill **`271.3〜279.5 tok/s`**）と `ps5_glim_pnp.comp` GPU直接 `Q16_0` / `Q4_0` パック（Head CPU量子化ゼロ・UMA読戻し `-76.2%`）、両端 `64/128-tok` パイプラインチャンクで両GPUを並列稼働。さらに GGUF Split の `SHA-256` 検証スタンプキャッシュにより、**PS5起動から `/health` Ready までの時間を `142秒 → Head 12.96秒 / Tail 14.21秒`（約11倍高速化）** に短縮しています。
+4. **Head/Tail 対称32スロット（`8 GiB`）NVMe SSD ＋ `2,048 tok` `DFlash-2` KV完全同期 ＆ `s1` / `auto` 思考ルーティング**
+   * PS5 #1 の `1.33 GiB` `token_embd` RAMミラーで推論時SSD読込をゼロ化し、Head・Tail 双方の **32スロット（`8 GiB`）`Aged-LFU` NVMe SSD Prefixキャッシュ**（`64K〜128K` 用 `640 MiB` Flexible RAM フォールバック対応）と **`2,048 tok` 5層 `DFlash-2` KVスナップショット** を完全同期。**`13.2K tok` Turn 2 追撃は Prefill `0.44秒`（`46.7 tok/s`）**、`5.5K tok` ワークスペース切替も **`0.58秒`（`52.2 tok/s`）** で即応し、`"enable_thinking": false` や `"reasoning_effort": "auto"` 指定時は初回可視トークン到達（Visible TTFT）を **`3.57秒 → 1.20秒`（`2.98倍`高速）** へ短縮します。
 
 ---
 
@@ -86,14 +86,14 @@ PS5 1台のみで完結させたい場合は、**単体 Profile B（`profile_b_r
 
 | 計測項目 | 実測パフォーマンス | 計測条件・内訳 |
 | --- | :---: | --- |
-| **1. モデル起動・VRAMロード時間** | **Head `8.36 秒` / Tail `8.06 秒`** | 合計 `13.12 GiB` 重み（全層 `IQ4_XS`）＋ `1.80 GiB` 5層 `DFlash-2` 常駐 |
-| **2. 稼働時 空きメモリ余裕** | **Head `2,206 MiB` / Tail `1,299 MiB`** | Direct RAM 空き（6WS切替後、Flexible 空き: Head `420 MiB` / Tail `392 MiB`） |
-| **3. 未キャッシュ Prompt Prefill** | **`267 〜 272.7 tok/s`** | OpenCode 20ツール初期プロンプト（短文TTFT `1.04〜1.14 秒`、最大 `-19.6%` 短縮） |
-| **4. 日本語 技術解説（連続生成）** | **`36.95 〜 39.47 tok/s`** | SSE ストリーミング（`256 tok`、TTFT `1.33 秒`、`temp = 0.6` 時 **`36.40 tok/s`**） |
-| **5. 英語 技術解説（連続生成）** | **`38.73 〜 40.29 tok/s`** | SSE 技術解説 `38.73〜39.22 tok/s`（`reasoning_effort="none"` 時 `40.29 tok/s`・TTFT `1.04 秒`） |
-| **6. C++20 実装 / JSON コード生成** | **`41.69 〜 43.48 tok/s`**（JSON **`57.83 tok/s`**） | C++20 `256〜1,536 tok` `39.51〜43.48 tok/s` ／ `temp = 0.6` 時 4種平均 **`39.85〜40.00 tok/s`** |
-| **7. 非投機ベースライン（先読みOFF）** | **`26.55 tok/s`** | 純粋 4.25-bit GPU速度（Suffixのみ `29.56 tok/s`、`strict_determinism` 時 `96/96` 完全一致） |
-| **8. OpenCode エージェント実運用** | **TTFT `0.68 〜 0.84 秒` ・ `40.6 〜 54.6 tok/s`** | 連続ターン Live-KV `0.84 秒`（`43.9 tok/s`）／ 5〜6WS NVMe SSD＋DFlash-2復元 `0.68〜0.78 秒` |
+| **1. モデル起動・Ready到達時間** | **Head `12.96 秒` / Tail `14.21 秒`** | 検証スタンプ適用後の総起動時間（`-90.9%`、VRAMロード単体 Head `8.38 秒` / Tail `7.98 秒`） |
+| **2. 稼働時 空きメモリ余裕** | **Head `2,134〜3,644 MiB` / Tail `1,211〜2,209 MiB`** | Direct RAM 空き（待機〜多WSキャッシュ保持時、Flexible 空き: Head `420 MiB` / Tail `332〜392 MiB`） |
+| **3. 未キャッシュ Prompt Prefill** | **`271.3 〜 279.5 tok/s`** | `5K〜13.1K tok` 長文初期プロンプト（短文 Raw TTFT `1.08〜1.16 秒`、思考省略 Visible TTFT **`1.04〜1.23 秒`**） |
+| **4. 日本語 技術解説（連続生成）** | **`36.53 〜 40.74 tok/s`** | SSE ストリーミング（Qual `38.78 tok/s`、`temp = 0.6` 時 **`37.89〜43.84 tok/s`**） |
+| **5. 英語 技術解説（連続生成）** | **`38.52 〜 40.29 tok/s`** | SSE 技術解説 `38.52〜39.02 tok/s`（`reasoning_effort="none"` 時 `40.29 tok/s`・TTFT `1.04 秒`） |
+| **6. C++20 / JSON / GBNF ツール生成** | **`40.41 〜 45.67 tok/s`**（JSON **`56.53 tok/s`** / GBNF **`60.08 tok/s`**） | `13K` 長文C++ `45.67 tok/s` ／ `tool_choice="required"` **`60.08 tok/s`**（`temp=0.4` `57.06`）・`json_schema` **`41.79 tok/s`** |
+| **7. 非投機ベースライン（先読みOFF）** | **`25.75 〜 26.55 tok/s`** | 純粋 4.25-bit GPU速度（Suffixのみ `28.79〜32.59 tok/s`、`strict_determinism` 時 `96/96` 完全一致） |
+| **8. OpenCode 長文継続 / WS切替** | **TTFT `0.44 〜 0.78 秒` ・ `40.6 〜 54.6 tok/s`** | `13.2K` Turn 2 Live-KV **`0.44 秒`（`46.68 tok/s`）**／ `5.5K` WS復帰 **`0.58 秒`（`52.23 tok/s`）**／ 32スロットSSD同期 |
 
 #### 【1台構成】PS5 × 1台 2-bit ハイブリッド（`Profile B` · `64K` コンテキスト · 1層 `Eagle1L`）
 
@@ -151,7 +151,7 @@ PC版 **OpenCode**（`~/.config/opencode/opencode.jsonc`）の設定例：
 
 ### 5. オフライン検証・ディレクトリ構成・ライセンス
 
-ホストPC上でPS5実機通信を一切行わずに全9スイート（44テスト：契約・量子化設計・SPIR-Vシェーダ検証・ATEM/GBNF・Dual-PS5圧縮RPCプロトコル）を一括検証できます：
+ホストPC上でPS5実機通信を一切行わずに全9スイート（45テスト：契約・量子化設計・SPIR-Vシェーダ検証・ATEM/`json_schema` GBNF・Dual-PS5 `Q4SK`/`FCOL` 圧縮RPCプロトコル）を一括検証できます：
 
 ```bash
 python3 -B -m unittest discover -s tests -v
@@ -187,11 +187,11 @@ This repository supports two clean configurations from the same codebase:
 | **Total Unified Memory** | **32 GB GDDR6** (`16 GB × 2`) | **16 GB GDDR6** (`16 GB × 1`) |
 | **Weight Quantization** | **`IQ4_XS` (`4.25 bpw`)** across all 52 layers + LM Head | `IQ4_XS` / `IQ3_XXS` attention & edges + **`IQ2_XS` / `IQ2_S` (`~2.5 bpw` avg)** mid-FFNs |
 | **Context Window** | **`131,072` tokens (`128K`)** | **`65,536` tokens (`64K`)** |
-| **Speculative Drafter** | Official **5-Layer `DFlash-2`** (`1.80 GiB`, `CTree-4/6`) + Suffix Fast-Fire (**Lossless `temperature > 0`**) | Distilled **1-Layer `GlimmerEagle1L`** (`133 MiB`) + Suffix `Tree-5` |
+| **Speculative Drafter** | Official **5-Layer `DFlash-2`** (`1.80 GiB`, Sequoia `CTree-4/6`) + Suffix Fast-Fire (**Lossless `temp > 0` & `60.1 tok/s` GBNF**) | Distilled **1-Layer `GlimmerEagle1L`** (`133 MiB`) + Suffix `Tree-5` |
 | **Embeddings (`token_embd`)** | Direct-RAM mirror (**`0 B` Head runtime SSD reads**) | NVMe `O_DIRECT` + `28.2 MiB` Flexible-RAM row cache |
 | **Physical Wiring** | Standard home **1GbE wired LAN switch/router** | Single PS5 on LAN |
-| **Chat / Technical Prose** | **`37.0 – 40.3 tok/s`** (`36.4 – 40.0 tok/s` at `temp = 0.6`) | **`25.1 – 29.8 tok/s`** |
-| **Coding / OpenCode** | **`40.6 – 57.8 tok/s`** (`63.3 tok/s` peak on 6-WS SSD switch) | **`25.0 – 47.8 tok/s`** |
+| **Chat / Technical Prose** | **`36.5 – 40.8 tok/s`** (`36.0 – 43.8 tok/s` at `temp = 0.6`) | **`25.1 – 29.8 tok/s`** |
+| **Coding / OpenCode / GBNF** | **`40.4 – 60.1 tok/s`** (`60.1 tok/s` `tool_choice="required"`; `0.44 s` / `46.7 tok/s` `13K` Turn 2) | **`25.0 – 47.8 tok/s`** |
 
 ---
 
@@ -203,15 +203,15 @@ Keeping all 52 layers of a 30B dense model at **`4.25-bit` (`IQ4_XS`)** requires
 
 | Console | Role | GDDR6 Direct-RAM Residency | Live Free Memory Headroom |
 | --- | --- | --- | --- |
-| **PS5 #1 (Head)** | OpenAI HTTP/SSE (`:8088`)<br>+ **First 28 Layers** (`0–27`) | • Layers `0–27` **`IQ4_XS`** weights (`6.70 GiB`)<br>• Full `token_embd` RAM mirror (`1.33 GiB`, `100%` hit, `0 B` SSD I/O)<br>• 28-layer `128K` ISWA KV cache + 16-slot NVMe SSD Prefix store | Direct: **`2,206 MiB`**<br>Flexible: **`420 MiB`** |
-| **PS5 #2 (Tail)** | Binary RPC (`:8089`)<br>+ **Last 24 Layers** (`28–51`)<br>+ **5-Layer `DFlash-2`** | • Layers `28–51` + `output.weight` **`IQ4_XS`** (`6.41 GiB`)<br>• Official **5-Layer `DFlash-2`** assistant (`1.80 GiB`)<br>• Frequent-row `token_embd` RAM mirror (`0.89 GiB`, `97.4%` hit)<br>• 24-layer `128K` KV + 16-slot NVMe SSD & `DFlash-2` KV store | Direct: **`1,299 MiB`**<br>Flexible: **`392 MiB`** |
+| **PS5 #1 (Head)** | OpenAI HTTP/SSE (`:8088`)<br>+ **First 28 Layers** (`0–27`) | • Layers `0–27` **`IQ4_XS`** weights (`6.70 GiB`)<br>• Full `token_embd` RAM mirror (`1.33 GiB`, `100%` hit, `0 B` SSD I/O)<br>• 28-layer `128K` ISWA KV cache + 32-slot (`8 GiB`) NVMe SSD Prefix store | Direct: **`2,134 – 3,644 MiB`**<br>Flexible: **`420 MiB`** |
+| **PS5 #2 (Tail)** | Binary RPC (`:8089`)<br>+ **Last 24 Layers** (`28–51`)<br>+ **5-Layer `DFlash-2`** | • Layers `28–51` + `output.weight` **`IQ4_XS`** (`6.41 GiB`)<br>• Official **5-Layer `DFlash-2`** assistant (`1.80 GiB`)<br>• Frequent-row `token_embd` RAM mirror (`0.89 GiB`, `97.4%` hit)<br>• 24-layer `128K` KV + 32-slot NVMe SSD & `2,048`-tok `DFlash-2` KV store | Direct: **`1,211 – 2,209 MiB`**<br>Flexible: **`332 – 392 MiB`** |
 
 #### Four Key Performance Pillars
 
 1. **Wave64 `SOA4` Kernels (`_c1.._c6` & Cooperative `multi_c4`) + `1 KiB` LDS 2-Nibble `f16vec2` Lookup**: At startup, all quantized matrices are transposed in-place into Wave64-coalesced `SOA4` tiles (`0 B` extra VRAM). Batch Prefill GEMM, `DFlash-2` shortlist LM Head, and multi-column verification (`_c2.._c6` + `7..16`-col cooperative `multi_c4`) use a `1 KiB` on-chip LDS 2-nibble `f16vec2` lookup table and `uvec4` 128-bit burst weight loads—reaching **`26.55 tok/s` non-speculative (`M = 1`) 4.25-bit decode** and **`96/96` bit-exact token equivalence** under `"ps5_strict_determinism": true`.
-2. **Single-Submit Fused 5-Layer `DFlash-2` (`6.27 ms`) & Lossless `temperature > 0` Stochastic Tree Rejection**: Tail fuses KV ring injection, all 5 `DFlash-2` layers, and the GPU `16×16` BF16 pairwise codebook selector into one Vulkan submission, paired with `89–93%`-accurate miss-only `Suffix Fast-Fire`. For `temperature > 0`, `top_p`, and `repeat_penalty`, Tail returns **`6,224-byte` `Q4SK` Top-512+Penalized packets (`-99.23%` LAN traffic)** and synchronizes via a `48-byte` `DualStochCommitAck` deferred-commit handshake—delivering **`40.0 tok/s` (`2.11x` faster than baseline)** with zero probability distribution distortion.
-3. **Full-Path GPU Wire Packing & Async Dual-GPU Micro-Chunking**: Across both Prefill (`<= 512` cols) and Decode, `ps5_glim_pnp.comp` packs boundary activations directly to `Q16_0` (`-46.9%`) and multi-depth taps to column-interleaved `Q4_0` (`-47.1%`) on GPU (`0` Head CPU quantization, `-76.2%` UMA readback), overlapped via `64/128`-token async kickoff chunks and a persistent Tail dequantization worker (`-16%` to `-20%` short-prompt TTFT).
-4. **Synchronized 16-Slot Head/Tail NVMe SSD + `DFlash-2` KV Cache & `s1` Thought-Budget Control**: Co-persists 28L Head KV, 24L Tail KV, and 5L `DFlash-2` `Q8_0/Q4_0` KV + shortlist snapshots across up to `16` workspaces on NVMe SSD (`0.68–0.78 s` TTFT, `-86%`, `40.6–54.6 tok/s` immediately on restore), with `>= 512`-token Live-KV capture hysteresis (`0.84 s` OpenCode follow-up TTFT) and `"reasoning_effort"` soft budget-forcing.
+2. **Aged-LFU Shortlist, Sequoia `CTree-4/6` 5-Layer `DFlash-2` (`6.23 ms`) & Lossless `temp > 0` / GBNF Tree Rejection**: Tail combines a 4,096-slot `Aged-LFU` shortlist tournament, single-submit fused 5-layer `DFlash-2` + `16×16` BF16 codebook transition scorer, Sequoia hardware-cost-aware dynamic tree construction (`CTree-4/6`), and `Suffix Fast-Fire`. Over **`6,224-byte` `Q4SK` packets (`-99.23%` LAN traffic)** with `DualStochCommitAck` + in-band `FCOL` full-logits fallback, it delivers **`40.3 tok/s` 4-workload mean at `temperature = 0.6`**, **`60.08 tok/s` (`2.50x`) under strict `tool_choice="required"` GBNF**, and **`41.79 tok/s` (`1.73x`, bit-exact) under OpenAI `response_format: json_schema`**.
+3. **`128`-Q Tiled Prefill FA, Full-Path GPU Wire Packing & Verified-Split Fast Boot (`-90.9%`)**: Combines `kPrefillFaChunkQ = 128` FlashAttention tiling (`5K–13.1K` cold prefill **`271.3–279.5 tok/s`**), GPU-direct `Q16_0` / `Q4_0` boundary packing in `ps5_glim_pnp.comp` (`0` Head CPU quantization, `-76.2%` UMA readback), two-ended `64/128`-token pipeline kickoff/drain, and tamper-evident GGUF split SHA-256 stamp caching—cutting console boot-to-ready time from **`142 s -> 12.96 s` (Head) / `14.21 s` (Tail) (`11x` faster)**.
+4. **Symmetric 32-Slot (`8 GiB`) Head/Tail NVMe SSD + `2,048`-Tok `DFlash-2` KV Sync & `s1` / `auto` Thought Routing**: Co-persists 28L Head KV, 24L Tail KV (up to `640 MiB` `64K–128K` states with Flexible-RAM fallback), and `2,048`-token 5L `DFlash-2` KV + shortlist snapshots across 32 `Aged-LFU` NVMe SSD slots—achieving **`0.44 s` prefill (`46.7 tok/s`) on `13.2K`-token Turn 2 continuations**, **`0.58 s` (`52.2 tok/s`) on `5.5K` workspace switches**, and **`1.20 s` visible TTFT (`2.98x` faster)** with `"enable_thinking": false` or `"reasoning_effort": "auto"`.
 
 ---
 
@@ -240,14 +240,14 @@ All measurements were recorded on live PlayStation 5 hardware (`Title PPSA99195`
 
 | Benchmark Category | Measured Performance | Conditions & Breakdown |
 | --- | :---: | --- |
-| **1. Startup & GDDR6 Model Load** | **Head `8.36 s` / Tail `8.06 s`** | `13.12 GiB` `IQ4_XS` weights + `1.80 GiB` 5-layer `DFlash-2` resident |
-| **2. Live Free Memory Headroom** | **Head `2,206 MiB` / Tail `1,299 MiB`** | Free Direct RAM after 6-WS switch (Free Flexible RAM: Head `420 MiB` / Tail `392 MiB`) |
-| **3. Cold Prompt Prefill** | **`267 – 272.7 tok/s`** | `2,921`-tok OpenCode cold prompt; short-prompt TTFT `1.04–1.14 s` (`-19.6%`) |
-| **4. Japanese Technical Prose Decode** | **`36.95 – 39.47 tok/s`** | Streaming SSE (`256` tokens, `1.33 s` TTFT; **`36.40 tok/s`** at `temperature = 0.6`) |
-| **5. English Technical Analysis Decode** | **`38.73 – 40.29 tok/s`** | Streaming SSE `38.73–39.22 tok/s` (`40.29 tok/s` & `1.04 s` TTFT at `reasoning_effort="none"`) |
-| **6. C++20 Coding & Structured JSON** | **`41.69 – 43.48 tok/s`** (JSON **`57.83 tok/s`**) | `256–1,536`-tok C++20 `39.51–43.48 tok/s`; `temp = 0.6` 4-workload mean **`39.85–40.00 tok/s`** |
-| **7. Non-Speculative Baseline (`M = 1`)** | **`26.55 tok/s`** | Pure 4.25-bit GPU decode (`29.56 tok/s` Suffix-only; `96/96` exact w/ `strict_determinism`) |
-| **8. OpenCode Agent Multi-Turn / Switch** | **`0.68 – 0.84 s` TTFT · `40.6 – 54.6 tok/s`** | Live-KV Turn 2 `0.84 s` (`43.9 tok/s`); 5–6 WS NVMe SSD + `DFlash-2` restore `0.68–0.78 s` |
+| **1. Startup-to-Ready & Model Load** | **Head `12.96 s` / Tail `14.21 s`** | Warm boot-to-ready w/ verified-split stamps (`-90.9%`; model load Head `8.38 s` / Tail `7.98 s`) |
+| **2. Live Free Memory Headroom** | **Head `2,134–3,644 MiB` / Tail `1,211–2,209 MiB`** | Free Direct RAM (idle to multi-WS cached; Free Flexible RAM: Head `420 MiB` / Tail `332–392 MiB`) |
+| **3. Cold Prompt Prefill** | **`271.3 – 279.5 tok/s`** | `5K–13.1K` cold prompts; short-prompt raw TTFT `1.08–1.16 s`, visible TTFT **`1.04–1.23 s`** (`-66.5%`) |
+| **4. Japanese Technical Prose Decode** | **`36.53 – 40.74 tok/s`** | Streaming SSE (Qual `38.78 tok/s`; **`37.89–43.84 tok/s`** at `temperature = 0.6`) |
+| **5. English Technical Analysis Decode** | **`38.52 – 40.29 tok/s`** | Streaming SSE `38.52–39.02 tok/s` (`40.29 tok/s` & `1.04 s` TTFT at `reasoning_effort="none"`) |
+| **6. C++20 / JSON / GBNF Tool Decode** | **`40.41 – 45.67 tok/s`** (JSON **`56.53`** / GBNF **`60.08 tok/s`**) | `13K` C++ `45.67 tok/s`; `tool_choice="required"` **`60.08 tok/s`** (`57.06` at `temp=0.4`); `json_schema` **`41.79 tok/s`** |
+| **7. Non-Speculative Baseline (`M = 1`)** | **`25.75 – 26.55 tok/s`** | Pure 4.25-bit GPU decode (`28.79–32.59 tok/s` Suffix-only; `96/96` exact w/ `strict_determinism`) |
+| **8. OpenCode Multi-Turn / WS Switch** | **`0.44 – 0.78 s` TTFT · `40.6 – 54.6 tok/s`** | `13.2K` Live-KV Turn 2 **`0.44 s` (`46.68 tok/s`)**; `5.5K` WS return **`0.58 s` (`52.23 tok/s`)**; 32-slot SSD sync |
 
 #### [Single-PS5] 2-Bit Hybrid (`Profile B` · `64K` Context · 1-Layer `Eagle1L`)
 
@@ -266,7 +266,7 @@ All measurements were recorded on live PlayStation 5 hardware (`Title PPSA99195`
 
 ### 4. Offline Verification, Documentation & License
 
-Run all 9 offline host test suites (`44` tests, zero PS5 traffic):
+Run all 9 offline host test suites (`45` tests, zero PS5 traffic):
 
 ```bash
 python3 -B -m unittest discover -s tests -v
