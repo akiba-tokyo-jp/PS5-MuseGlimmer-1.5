@@ -914,6 +914,10 @@
                         dp["dtail_wait_steps"]         = dtw_steps;
                         dp["total_dtail_wait_us"]      = dtw_us;
                         dp["avg_dtail_wait_us"]        = (dtw_steps > 0u) ? (double(dtw_us) / double(dtw_steps)) : 0.0;
+                        dp["head_pf_runs"]             = glimmer15_dual_client.head_pf_runs.load(std::memory_order_relaxed);
+                        dp["head_pf_hits"]             = glimmer15_dual_client.head_pf_hits.load(std::memory_order_relaxed);
+                        dp["head_pf_chain_runs"]       = glimmer15_dual_client.head_pf_chain_runs.load(std::memory_order_relaxed);
+                        dp["head_pf_chain_hits"]       = glimmer15_dual_client.head_pf_chain_hits.load(std::memory_order_relaxed);
                         dp["tail_status_cached"]       = have_remote_tail;
                         if (have_remote_tail) {
                             dp["tail_n_ctx"]                    = remote_tail.n_ctx;
@@ -2533,39 +2537,63 @@
                                 greedy_tok0 >= 0 &&
                                 (!tail_vocab || !llama_vocab_is_eog(tail_vocab, greedy_tok0))) {
                                 dtail.anchor_tok = greedy_tok0;
-                                if (pf_tree_dft && can_tail_tree && qwen_glim_dflash2_draft_tree8 != nullptr) {
+                                if (qwen_glim_dflash2_draft_tree8 != nullptr) {
                                     const std::uint32_t eff_mv =
                                         std::min<std::uint32_t>(7u, std::max<std::uint32_t>(1u, pf_eff_bt - 1u));
+                                    const std::uint32_t pf_no_side = (!pf_tree_dft || !can_tail_tree) ? (1u << 15u) : 0u;
                                     const std::uint32_t pf_stoch_flg = pf_compact_sample ? (1u << 19u) : 0u;
-                                    std::int32_t tree18[18]{};
+                                    std::int32_t tree24[24]{};
                                     (void)qwen_glim_dflash2_draft_tree8(
                                         greedy_tok0,
                                         static_cast<std::int32_t>(prompt_end_len),
-                                        pf_eff_bt | (eff_mv << 8u) | pf_sl_flag | pf_cap_a_flag | pf_stoch_flg,
+                                        pf_eff_bt | (eff_mv << 8u) | pf_no_side | pf_sl_flag | pf_cap_a_flag | pf_stoch_flg,
                                         req_p_min,
-                                        tree18);
-                                    const std::uint32_t na = (tree18[0] > 0 && tree18[0] <= 7) ? static_cast<std::uint32_t>(tree18[0]) : 0u;
-                                    const std::uint32_t sb = (tree18[8] >= 0 && static_cast<std::uint32_t>(tree18[8]) < na) ? static_cast<std::uint32_t>(tree18[8]) : 0u;
+                                        tree24);
+                                    const std::uint32_t raw_na = (tree24[0] > 0 && tree24[0] <= 7) ? static_cast<std::uint32_t>(tree24[0]) : 0u;
+                                    std::uint32_t na = 0u;
+                                    while (na < raw_na && tree24[1u + na] >= 0 &&
+                                           (!tail_vocab || !llama_vocab_is_eog(tail_vocab, tree24[1u + na]))) {
+                                        ++na;
+                                    }
+                                    const std::uint32_t sb = (pf_no_side == 0u && tree24[8] >= 0 && static_cast<std::uint32_t>(tree24[8]) < na) ? static_cast<std::uint32_t>(tree24[8]) : 0u;
                                     std::uint32_t nb = 0u;
-                                    if (na > 0u && na < eff_mv && tree18[9] > 0 && tree18[8] >= 0 && static_cast<std::uint32_t>(tree18[8]) < na) {
-                                        const std::uint32_t lim_nb = std::min<std::uint32_t>({ 2u, static_cast<std::uint32_t>(tree18[9]), eff_mv - na });
-                                        while (nb < lim_nb && tree18[10u + nb] >= 0 &&
-                                               (!tail_vocab || !llama_vocab_is_eog(tail_vocab, tree18[10u + nb]))) {
+                                    if (pf_no_side == 0u && na > 0u && na < eff_mv && tree24[9] > 0 && tree24[8] >= 0 && static_cast<std::uint32_t>(tree24[8]) < na) {
+                                        const std::uint32_t lim_nb = std::min<std::uint32_t>({ 2u, static_cast<std::uint32_t>(tree24[9]), eff_mv - na });
+                                        while (nb < lim_nb && tree24[10u + nb] >= 0 &&
+                                               (!tail_vocab || !llama_vocab_is_eog(tail_vocab, tree24[10u + nb]))) {
                                             ++nb;
                                         }
                                     }
                                     std::uint32_t sc = 0u;
                                     std::uint32_t nc = 0u;
-                                    if (nb > 0u && (na + nb) < eff_mv && tree18[15] > 0 && tree18[14] >= 0 &&
-                                        static_cast<std::uint32_t>(tree18[14]) < na && tree18[16] >= 0 &&
-                                        (!tail_vocab || !llama_vocab_is_eog(tail_vocab, tree18[16]))) {
-                                        sc = static_cast<std::uint32_t>(tree18[14]);
+                                    if (nb > 0u && (na + nb) < eff_mv && tree24[15] > 0 && tree24[14] >= 0 &&
+                                        static_cast<std::uint32_t>(tree24[14]) < na && tree24[16] >= 0 &&
+                                        (!tail_vocab || !llama_vocab_is_eog(tail_vocab, tree24[16]))) {
+                                        sc = static_cast<std::uint32_t>(tree24[14]);
                                         nc = 1u;
                                     }
-                                    for (std::uint32_t j = 0u; j < na; ++j) dtail.draft_ids[j] = tree18[1u + j];
-                                    for (std::uint32_t jb = 0u; jb < nb; ++jb) dtail.draft_ids[na + jb] = tree18[10u + jb];
-                                    if (nc > 0u) dtail.draft_ids[na + nb] = tree18[16];
+                                    for (std::uint32_t j = 0u; j < na; ++j) dtail.draft_ids[j] = tree24[1u + j];
+                                    for (std::uint32_t jb = 0u; jb < nb; ++jb) dtail.draft_ids[na + jb] = tree24[10u + jb];
+                                    if (nc > 0u) dtail.draft_ids[na + nb] = tree24[16];
                                     dtail.n_draft = na | (sb << 8u) | (nb << 16u) | ((sc & 0xFu) << 24u) | ((nc & 0xFu) << 28u);
+                                    if (na > 0u && (static_cast<std::uint32_t>(tree24[18]) & glimmer15_dual::kDualPfMagicMask) == glimmer15_dual::kDualPfMagicTag) {
+                                        const std::uint32_t pf_hdr  = static_cast<std::uint32_t>(tree24[18]);
+                                        const std::uint32_t pf_acc  = (pf_hdr >> 8u) & 0x0Fu;
+                                        const std::uint32_t pf_cols = pf_hdr & 0xFFu;
+                                        if (pf_acc <= na && pf_cols >= 2u && pf_cols <= 4u) {
+                                            std::uint32_t vpc = 0u;
+                                            while (vpc < pf_cols && tree24[19u + vpc] >= 0 &&
+                                                   static_cast<std::uint32_t>(tree24[19u + vpc]) < tail_n_vocab &&
+                                                   (!tail_vocab || !llama_vocab_is_eog(tail_vocab, tree24[19u + vpc]))) {
+                                                dtail.draft_ids[9u + vpc] = tree24[19u + vpc];
+                                                ++vpc;
+                                            }
+                                            if (vpc >= 2u) {
+                                                dtail.draft_ids[8] = static_cast<std::int32_t>(
+                                                    glimmer15_dual::kDualPfMagicTag | ((pf_acc & 0x0Fu) << 8u) | (vpc & 0xFFu));
+                                            }
+                                        }
+                                    }
                                     pf_sent_na  = na;
                                     pf_sent_tot = na + nb + nc;
                                 } else if (qwen_glim_dflash2_draft_block) {
@@ -2578,6 +2606,13 @@
                                     pf_sent_na  = dtail.n_draft & 0xFFu;
                                     pf_sent_tot = pf_sent_na;
                                 }
+                            }
+
+                            const bool pf_stream_idle_pf =
+                                !pf_enable_idle_la && pf_sent_na >= 1u &&
+                                (qwen_glim_dflash2_run_idle_head_prefetch != nullptr);
+                            if (pf_stream_idle_pf) {
+                                dtail.draft_ids[8] = static_cast<std::int32_t>(glimmer15_dual::kDualPfStreamingTag);
                             }
 
                             glimmer15_dual::DualRpcRespHeader resp{};
@@ -2594,7 +2629,19 @@
                             };
                             if (!glimmer15_dual::send_iov_exact(cfd, iov, 3)) break;
                             tail_rpc_bytes_tx.fetch_add(sizeof(resp) + out_lg_bytes + sizeof(dtail), std::memory_order_relaxed);
-                            if (pf_enable_idle_la && pf_sent_na >= 1u && pf_sent_tot >= 1u &&
+                            if (pf_stream_idle_pf) {
+                                glimmer15_dual::DualPrefetchHintPayload pf_pkt{};
+                                qwen_glim_dflash2_run_idle_head_prefetch(
+                                    greedy_tok0,
+                                    static_cast<std::int32_t>(prompt_end_len),
+                                    dtail.n_draft,
+                                    dtail.draft_ids,
+                                    pf_sl_flag | (pf_compact_sample ? (1u << 19u) : 0u),
+                                    req_p_min,
+                                    pf_pkt.words);
+                                if (!glimmer15_dual::send_all_exact(cfd, &pf_pkt, sizeof(pf_pkt))) break;
+                                tail_rpc_bytes_tx.fetch_add(sizeof(pf_pkt), std::memory_order_relaxed);
+                            } else if (pf_enable_idle_la && pf_sent_na >= 1u && pf_sent_tot >= 1u &&
                                 qwen_glim_dflash2_run_idle_lookahead != nullptr) {
                                 qwen_glim_dflash2_run_idle_lookahead(
                                     /*need_inject_and_pass_a=*/false,
@@ -2669,7 +2716,8 @@
                             const bool meta_enable_idle_la     = (raw_meta_bt & glimmer15_dual::kDualWireBtEnableIdleLa) != 0u;
                             const bool meta_force_sl_lmh       = (raw_meta_bt & glimmer15_dual::kDualWireBtForceShortlist) != 0u;
                             const bool meta_force_full_lmh     = (raw_meta_bt & glimmer15_dual::kDualWireBtForceFullLmh) != 0u;
-                            const std::uint32_t meta_mv     = (meta.block_tokens >> 8u) & 0x7Fu;
+                            const bool meta_disable_head_pf    = (meta.block_tokens & glimmer15_dual::kDualWireMetaDisableHeadPf) != 0u;
+                            const std::uint32_t meta_mv        = (meta.block_tokens >> 8u) & 0x3Fu;
                             const bool meta_no_next_tree   = ((meta.block_tokens & (1u << 15u)) != 0u);
                             const std::uint32_t tree_na_in = (meta.block_tokens >> 16u) & 0xFu;
                             const std::uint32_t tree_sb_in = (meta.block_tokens >> 20u) & 0xFu;
@@ -2920,7 +2968,14 @@
                                 const bool use_sl_s = meta_force_sl_lmh
                                     ? true
                                     : (meta_force_full_lmh ? false : (tail_sl_cov_ema >= 0.800f));
-                                const std::uint32_t sl_flg_s = (use_sl_s ? (1u << 20u) : 0u) | (1u << 19u);
+                                const std::uint32_t no_side_flg_s = (meta_no_next_tree || !can_tail_tree) ? (1u << 15u) : 0u;
+                                const std::uint32_t sl_flg_s =
+                                    no_side_flg_s | (use_sl_s ? (1u << 20u) : 0u) | (1u << 19u);
+                                auto pick_bt_df_s = [&](std::uint32_t committed_n) noexcept -> std::uint32_t {
+                                    (void)committed_n;
+                                    return eff_bt_s; // Keep synchronous/speculative DFlash-2 strictly at fast B=4 (~6.3 ms)!
+                                };
+                                const std::uint32_t eff_bt_df_s = eff_bt_s;
 
                                 auto pack_stoch_tree18 = [&](const std::int32_t * tree18, glimmer15_dual::DualDraftBlockTail & dst_dt) noexcept {
                                     const std::uint32_t na = (tree18[0] > 0 && tree18[0] <= 7) ? static_cast<std::uint32_t>(tree18[0]) : 0u;
@@ -2929,10 +2984,10 @@
                                            (!tail_vocab || !llama_vocab_is_eog(tail_vocab, tree18[1u + valid_na]))) {
                                         ++valid_na;
                                     }
-                                    const std::uint32_t sb = (tree18[8] >= 0 && static_cast<std::uint32_t>(tree18[8]) < valid_na)
+                                    const std::uint32_t sb = (no_side_flg_s == 0u && tree18[8] >= 0 && static_cast<std::uint32_t>(tree18[8]) < valid_na)
                                         ? static_cast<std::uint32_t>(tree18[8]) : 0u;
                                     std::uint32_t nb = 0u;
-                                    if (valid_na > 0u && valid_na < eff_mv_s && tree18[9] > 0 &&
+                                    if (no_side_flg_s == 0u && valid_na > 0u && valid_na < eff_mv_s && tree18[9] > 0 &&
                                         tree18[8] >= 0 && static_cast<std::uint32_t>(tree18[8]) < valid_na) {
                                         const std::uint32_t lim_nb = std::min<std::uint32_t>({ 2u, static_cast<std::uint32_t>(tree18[9]), eff_mv_s - valid_na });
                                         while (nb < lim_nb && tree18[10u + nb] >= 0 &&
@@ -2951,6 +3006,26 @@
                                     for (std::uint32_t jb = 0u; jb < nb; ++jb) dst_dt.draft_ids[valid_na + jb] = tree18[10u + jb];
                                     if (nc > 0u) dst_dt.draft_ids[valid_na + nb] = tree18[16];
                                     dst_dt.n_draft = valid_na | (sb << 8u) | (nb << 16u) | ((sc & 0xFu) << 24u) | ((nc & 0xFu) << 28u);
+                                    dst_dt.draft_ids[8] = 0;
+                                    if (!meta_disable_head_pf && valid_na > 0u &&
+                                        (static_cast<std::uint32_t>(tree18[18]) & glimmer15_dual::kDualPfMagicMask) == glimmer15_dual::kDualPfMagicTag) {
+                                        const std::uint32_t pf_hdr  = static_cast<std::uint32_t>(tree18[18]);
+                                        const std::uint32_t pf_acc  = (pf_hdr >> 8u) & 0x0Fu;
+                                        const std::uint32_t pf_cols = pf_hdr & 0xFFu;
+                                        if (pf_acc <= valid_na && pf_cols >= 2u && pf_cols <= 4u) {
+                                            std::uint32_t vpc = 0u;
+                                            while (vpc < pf_cols && tree18[19u + vpc] >= 0 &&
+                                                   static_cast<std::uint32_t>(tree18[19u + vpc]) < tail_n_vocab &&
+                                                   (!tail_vocab || !llama_vocab_is_eog(tail_vocab, tree18[19u + vpc]))) {
+                                                dst_dt.draft_ids[9u + vpc] = tree18[19u + vpc];
+                                                ++vpc;
+                                            }
+                                            if (vpc >= 2u) {
+                                                dst_dt.draft_ids[8] = static_cast<std::int32_t>(
+                                                    glimmer15_dual::kDualPfMagicTag | ((pf_acc & 0x0Fu) << 8u) | (vpc & 0xFFu));
+                                            }
+                                        }
+                                    }
                                 };
 
                                 bool taps_pre_dequantized = async_dec_deq_taps;
@@ -3043,10 +3118,9 @@
                                             }
                                             const std::int32_t spec_end = cur_pos + static_cast<std::int32_t>(spec_n_commit);
                                             spec_dtail.anchor_tok = spec_bonus;
-                                            if (!meta_no_next_tree && can_tail_tree &&
-                                                (qwen_glim_dflash2_inject_and_draft_tree8 != nullptr || qwen_glim_dflash2_draft_tree8 != nullptr)) {
-                                                std::int32_t spec_tree18[18]{};
-                                                const std::uint32_t blk_arg = eff_bt_s | (eff_mv_s << 8u) | sl_flg_s;
+                                            if (qwen_glim_dflash2_inject_and_draft_tree8 != nullptr || qwen_glim_dflash2_draft_tree8 != nullptr) {
+                                                std::int32_t spec_tree18[24]{};
+                                                const std::uint32_t blk_arg = pick_bt_df_s(spec_n_commit) | (eff_mv_s << 8u) | sl_flg_s;
                                                 if (qwen_glim_dflash2_inject_and_draft_tree8 != nullptr) {
                                                     (void)qwen_glim_dflash2_inject_and_draft_tree8(
                                                         cur_pos, spec_n_commit, tap_f32_buf.data(), 0u, spec_cols,
@@ -3198,13 +3272,50 @@
                                 if (run_df) {
                                     ++tail_req_df_steps;
                                     const std::uint8_t actual_branch = ack_rescued_b ? 1u : (ack_rescued_c ? 2u : 0u);
+                                    const std::uint32_t in_pf_hdr_s  = static_cast<std::uint32_t>(meta.draft_ids[14]);
+                                    const bool in_pf_act_s           = ((in_pf_hdr_s & glimmer15_dual::kDualPfMagicMask) == glimmer15_dual::kDualPfMagicTag);
+                                    const std::uint32_t in_pf_acc_s  = in_pf_hdr_s & 0x0Fu;
+                                    const bool head_pf_just_hit_s    =
+                                        in_pf_act_s && (actual_branch == 0u) &&
+                                        (n_commit == 1u + in_pf_acc_s) && (ack.bonus_tok == meta.draft_ids[15]);
+                                    const std::uint32_t hit_chain_flg_s = (!meta_disable_head_pf && head_pf_just_hit_s) ? (1u << 24u) : 0u;
+                                    const std::uint32_t hit_chain_bt_s  = (!meta_disable_head_pf && head_pf_just_hit_s)
+                                        ? std::max<std::uint32_t>(eff_bt_s, use_sl_s ? 8u : 6u)
+                                        : eff_bt_s;
+                                    auto send_stoch_dtail_and_idle_pf = [&](glimmer15_dual::DualDraftBlockTail & dt_out) -> bool {
+                                        const std::uint32_t s_na = dt_out.n_draft & 0xFFu;
+                                        const bool do_stream_pf =
+                                            !meta_disable_head_pf &&
+                                            !head_pf_just_hit_s &&
+                                            (dt_out.anchor_tok >= 0) &&
+                                            (s_na >= 1u) &&
+                                            (qwen_glim_dflash2_run_idle_head_prefetch != nullptr);
+                                        if (do_stream_pf) {
+                                            dt_out.draft_ids[8] = static_cast<std::int32_t>(glimmer15_dual::kDualPfStreamingTag);
+                                        }
+                                        if (!glimmer15_dual::send_all_exact(cfd, &dt_out, sizeof(dt_out))) return false;
+                                        extra_tx += sizeof(dt_out);
+                                        if (do_stream_pf) {
+                                            glimmer15_dual::DualPrefetchHintPayload pf_pkt{};
+                                            qwen_glim_dflash2_run_idle_head_prefetch(
+                                                dt_out.anchor_tok,
+                                                committed_end,
+                                                dt_out.n_draft,
+                                                dt_out.draft_ids,
+                                                sl_flg_s,
+                                                eff_pm_s,
+                                                pf_pkt.words);
+                                            if (!glimmer15_dual::send_all_exact(cfd, &pf_pkt, sizeof(pf_pkt))) return false;
+                                            extra_tx += sizeof(pf_pkt);
+                                        }
+                                        return true;
+                                    };
                                     const bool spec_path_hit  = spec_df_ran && (n_commit == spec_n_commit) && (actual_branch == spec_branch);
                                     const bool spec_exact_hit = spec_path_hit && (ack.bonus_tok == spec_bonus);
 
                                     if (spec_exact_hit) {
                                         if (ack.want_next_df != 0u) {
-                                            if (!glimmer15_dual::send_all_exact(cfd, &spec_dtail, sizeof(spec_dtail))) break;
-                                            extra_tx = sizeof(spec_dtail);
+                                            if (!send_stoch_dtail_and_idle_pf(spec_dtail)) break;
                                         }
                                     } else if (spec_path_hit) {
                                         // Committed DFlash-2 KV ring `[cur_pos .. committed_end - 1]` is already exact! Only re-draft for `ack.bonus_tok`!
@@ -3212,10 +3323,10 @@
                                             glimmer15_dual::DualDraftBlockTail dtail_s{};
                                             if (ack.bonus_tok >= 0 && (!tail_vocab || !llama_vocab_is_eog(tail_vocab, ack.bonus_tok))) {
                                                 dtail_s.anchor_tok = ack.bonus_tok;
-                                                if (!meta_no_next_tree && can_tail_tree && qwen_glim_dflash2_draft_tree8 != nullptr) {
-                                                    std::int32_t tree18[18]{};
+                                                if (qwen_glim_dflash2_draft_tree8 != nullptr) {
+                                                    std::int32_t tree18[24]{};
                                                     (void)qwen_glim_dflash2_draft_tree8(
-                                                        ack.bonus_tok, committed_end, eff_bt_s | (eff_mv_s << 8u) | sl_flg_s, eff_pm_s, tree18);
+                                                        ack.bonus_tok, committed_end, hit_chain_bt_s | (eff_mv_s << 8u) | sl_flg_s | hit_chain_flg_s, eff_pm_s, tree18);
                                                     pack_stoch_tree18(tree18, dtail_s);
                                                 } else if (qwen_glim_dflash2_draft_block != nullptr) {
                                                     dtail_s.n_draft = qwen_glim_dflash2_draft_block(
@@ -3225,8 +3336,7 @@
                                                 dtail_s.anchor_tok = -1;
                                                 dtail_s.n_draft    = 0u;
                                             }
-                                            if (!glimmer15_dual::send_all_exact(cfd, &dtail_s, sizeof(dtail_s))) break;
-                                            extra_tx = sizeof(dtail_s);
+                                            if (!send_stoch_dtail_and_idle_pf(dtail_s)) break;
                                         }
                                     } else {
                                         if (spec_df_ran && qwen_glim_dflash2_trim_kv != nullptr) {
@@ -3257,10 +3367,9 @@
                                             glimmer15_dual::DualDraftBlockTail dtail_s{};
                                             dtail_s.anchor_tok = ack.bonus_tok;
                                             dtail_s.n_draft    = 0u;
-                                            if (!meta_no_next_tree && can_tail_tree &&
-                                                (qwen_glim_dflash2_inject_and_draft_tree8 != nullptr || qwen_glim_dflash2_draft_tree8 != nullptr)) {
-                                                std::int32_t tree18[18]{};
-                                                const std::uint32_t blk_arg = eff_bt_s | (eff_mv_s << 8u) | sl_flg_s;
+                                            if (qwen_glim_dflash2_inject_and_draft_tree8 != nullptr || qwen_glim_dflash2_draft_tree8 != nullptr) {
+                                                std::int32_t tree18[24]{};
+                                                const std::uint32_t blk_arg = hit_chain_bt_s | (eff_mv_s << 8u) | sl_flg_s | hit_chain_flg_s;
                                                 if (qwen_glim_dflash2_inject_and_draft_tree8 != nullptr) {
                                                     (void)qwen_glim_dflash2_inject_and_draft_tree8(
                                                         cur_pos, n_commit, tap_f32_buf.data(), 0u, st_cols,
@@ -3285,8 +3394,7 @@
                                                         ack.bonus_tok, committed_end, eff_bt_s | sl_flg_s, eff_pm_s, dtail_s.draft_ids);
                                                 }
                                             }
-                                            if (!glimmer15_dual::send_all_exact(cfd, &dtail_s, sizeof(dtail_s))) break;
-                                            extra_tx = sizeof(dtail_s);
+                                            if (!send_stoch_dtail_and_idle_pf(dtail_s)) break;
                                         } else {
                                             if (qwen_glim_dflash2_inject_kv_tail_cols) {
                                                 (void)qwen_glim_dflash2_inject_kv_tail_cols(cur_pos, n_commit, tap_f32_buf.data(), st_cols);
@@ -3404,10 +3512,25 @@
                             const bool meta_use_sl_lmh = meta_force_sl_lmh
                                 ? true
                                 : (meta_force_full_lmh ? false : (tail_sl_cov_ema >= 0.800f));
-                            const std::uint32_t dec_sl_flag    = meta_use_sl_lmh ? (1u << 20u) : 0u;
-                            const std::uint32_t dec_cap_a_flag = meta_enable_idle_la ? (1u << 21u) : 0u;
+                            const std::uint32_t dec_no_side_flg = (meta_no_next_tree || !can_tail_tree) ? (1u << 15u) : 0u;
+                            const std::uint32_t dec_sl_flag     = meta_use_sl_lmh ? (1u << 20u) : 0u;
+                            const std::uint32_t dec_cap_a_flag  = meta_enable_idle_la ? (1u << 21u) : 0u;
+                            const std::uint32_t in_pf_hdr       = static_cast<std::uint32_t>(meta.draft_ids[14]);
+                            const bool in_pf_active             = ((in_pf_hdr & glimmer15_dual::kDualPfMagicMask) == glimmer15_dual::kDualPfMagicTag);
+                            const std::int32_t in_pf_acc        = static_cast<std::int32_t>(in_pf_hdr & 0x0Fu);
+                            const bool head_pf_just_hit         =
+                                in_pf_active && !tail_rescued_b && !tail_rescued_c &&
+                                (tail_n_acc == in_pf_acc) && (bonus_tok == meta.draft_ids[15]);
+                            // Keep synchronous DFlash-2 strictly at `eff_bt` (`B = 4`, `_c4` 2-WG/WGP, `6.40 ms` = ZERO critical-path overhead!)
+                            // on all normal steps (using Tail's ~25.5 ms idle GPU window for 4-col unmasked Pass-B!),
+                            // and ONLY expand to `B = 7` (`multi_c4`, `K = 6`) when `head_pf_just_hit == true` (Head just saved 25.5 ms
+                            // and has 0 ms idle window, keeping back-to-back 70 tok/s chains unbroken even when `sent_ma == 3`!).
+                            const std::uint32_t dec_pf_flag     = (!meta_disable_head_pf && head_pf_just_hit) ? (1u << 24u) : 0u;
+                            const std::uint32_t eff_bt_df       = (!meta_disable_head_pf && head_pf_just_hit)
+                                ? std::max<std::uint32_t>(eff_bt, meta_use_sl_lmh ? 8u : 6u)
+                                : eff_bt;
 
-                            auto pack_tree18_into_dtail = [&](const std::int32_t * tree18, std::uint32_t * out_na, std::uint32_t * out_tot) noexcept {
+                            auto pack_tree18_into_dtail = [&](const std::int32_t * tree18, std::uint32_t * out_na, std::uint32_t * out_tot, bool has_pf24 = false) noexcept {
                                 const std::uint32_t na = (tree18[0] > 0 && tree18[0] <= 7) ? static_cast<std::uint32_t>(tree18[0]) : 0u;
                                 uint32_t valid_na = 0u;
                                 while (valid_na < na && tree18[1u + valid_na] >= 0 &&
@@ -3440,6 +3563,26 @@
                                 for (std::uint32_t jb = 0u; jb < nb; ++jb) dtail.draft_ids[valid_na + jb] = tree18[10u + jb];
                                 if (nc > 0u) dtail.draft_ids[valid_na + nb] = tree18[16];
                                 dtail.n_draft = valid_na | (sb << 8u) | (nb << 16u) | ((sc & 0xFu) << 24u) | ((nc & 0xFu) << 28u);
+                                dtail.draft_ids[8] = 0;
+                                if (has_pf24 && !meta_disable_head_pf && valid_na > 0u &&
+                                    (static_cast<std::uint32_t>(tree18[18]) & glimmer15_dual::kDualPfMagicMask) == glimmer15_dual::kDualPfMagicTag) {
+                                    const std::uint32_t pf_hdr  = static_cast<std::uint32_t>(tree18[18]);
+                                    const std::uint32_t pf_acc  = (pf_hdr >> 8u) & 0x0Fu;
+                                    const std::uint32_t pf_cols = pf_hdr & 0xFFu;
+                                    if (pf_acc <= valid_na && pf_cols >= 2u && pf_cols <= 4u) {
+                                        std::uint32_t vpc = 0u;
+                                        while (vpc < pf_cols && tree18[19u + vpc] >= 0 &&
+                                               static_cast<std::uint32_t>(tree18[19u + vpc]) < tail_n_vocab &&
+                                               (!tail_vocab || !llama_vocab_is_eog(tail_vocab, tree18[19u + vpc]))) {
+                                            dtail.draft_ids[9u + vpc] = tree18[19u + vpc];
+                                            ++vpc;
+                                        }
+                                        if (vpc >= 2u) {
+                                            dtail.draft_ids[8] = static_cast<std::int32_t>(
+                                                glimmer15_dual::kDualPfMagicTag | ((pf_acc & 0x0Fu) << 8u) | (vpc & 0xFFu));
+                                        }
+                                    }
+                                }
                                 if (out_na)  *out_na  = valid_na;
                                 if (out_tot) *out_tot = valid_na + nb + nc;
                             };
@@ -3589,10 +3732,9 @@
                                         }
                                     } else if (can_draft_bonus) {
                                         dtail.anchor_tok = bonus_tok;
-                                        if (!meta_no_next_tree && can_tail_tree &&
-                                            (qwen_glim_dflash2_inject_and_draft_tree8 != nullptr || qwen_glim_dflash2_draft_tree8 != nullptr)) {
-                                            std::int32_t tree18[18]{};
-                                            const std::uint32_t blk_arg = eff_bt | (eff_mv << 8u) | dec_sl_flag | dec_cap_a_flag;
+                                        if (qwen_glim_dflash2_inject_and_draft_tree8 != nullptr || qwen_glim_dflash2_draft_tree8 != nullptr) {
+                                            std::int32_t tree18[24]{};
+                                            const std::uint32_t blk_arg = eff_bt_df | (eff_mv << 8u) | dec_no_side_flg | dec_sl_flag | dec_cap_a_flag | dec_pf_flag;
                                             if (qwen_glim_dflash2_inject_and_draft_tree8 != nullptr) {
                                                 (void)qwen_glim_dflash2_inject_and_draft_tree8(
                                                     cur_pos, n_commit, tap_f32_buf.data(), 0u, committed_cols,
@@ -3608,7 +3750,7 @@
                                                 (void)qwen_glim_dflash2_draft_tree8(
                                                     bonus_tok, committed_end, blk_arg, eff_pm, tree18);
                                             }
-                                            pack_tree18_into_dtail(tree18, &sent_na, &sent_tot);
+                                            pack_tree18_into_dtail(tree18, &sent_na, &sent_tot, /*has_pf24=*/true);
                                         } else {
                                             if (qwen_glim_dflash2_inject_kv_tail_cols) {
                                                 (void)qwen_glim_dflash2_inject_kv_tail_cols(
@@ -3639,15 +3781,38 @@
                                 (void)llama_memory_seq_rm(tail_mem, 2, -1, -1);
                             }
 
+                            std::size_t idle_pf_tx_bytes = 0u;
                             if (!idle_la_hit) {
+                                const bool stream_idle_pf =
+                                    !meta_enable_idle_la &&
+                                    !meta_disable_head_pf &&
+                                    !head_pf_just_hit &&
+                                    can_draft_bonus &&
+                                    (sent_na >= 1u) &&
+                                    (qwen_glim_dflash2_run_idle_head_prefetch != nullptr);
+                                if (stream_idle_pf) {
+                                    dtail.draft_ids[8] = static_cast<std::int32_t>(glimmer15_dual::kDualPfStreamingTag);
+                                }
                                 pack_tx_h51_q4();
                                 struct iovec iov_dt[2] = {
                                     { &dtail, sizeof(dtail) },
                                     { tx_h51_q4.data(), tx_h51_bytes }
                                 };
                                 if (!glimmer15_dual::send_iov_exact(cfd, iov_dt, (tx_h51_bytes > 0u) ? 2 : 1)) break;
-                                // Pass A was already captured synchronously above; now run Pass B + Pass C inside Head's ~28.5 ms 28-layer GPU window!
-                                if (meta_enable_idle_la && can_draft_bonus &&
+                                if (stream_idle_pf) {
+                                    glimmer15_dual::DualPrefetchHintPayload pf_pkt{};
+                                    const std::int32_t committed_end_pf = cur_pos + 1 + tail_n_acc;
+                                    qwen_glim_dflash2_run_idle_head_prefetch(
+                                        bonus_tok,
+                                        committed_end_pf,
+                                        dtail.n_draft,
+                                        dtail.draft_ids,
+                                        dec_sl_flag,
+                                        eff_pm,
+                                        pf_pkt.words);
+                                    if (!glimmer15_dual::send_all_exact(cfd, &pf_pkt, sizeof(pf_pkt))) break;
+                                    idle_pf_tx_bytes = sizeof(pf_pkt);
+                                } else if (meta_enable_idle_la && can_draft_bonus &&
                                     sent_na >= 1u && (1u + sent_tot) >= 2u &&
                                     qwen_glim_dflash2_run_idle_lookahead != nullptr) {
                                     const std::int32_t committed_end = cur_pos + 1 + tail_n_acc;
@@ -3663,7 +3828,7 @@
                                         eff_pm);
                                 }
                             }
-                            tail_rpc_bytes_tx.fetch_add(sizeof(resp) + out_lg_bytes + sizeof(dtail) + tx_h51_bytes, std::memory_order_relaxed);
+                            tail_rpc_bytes_tx.fetch_add(sizeof(resp) + out_lg_bytes + sizeof(dtail) + tx_h51_bytes + idle_pf_tx_bytes, std::memory_order_relaxed);
                             continue;
                         }
 

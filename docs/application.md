@@ -2,7 +2,7 @@
 
 The PS5 runtime serves an OpenAI-compatible HTTP/SSE API and browser telemetry UI on port **`8088`** (`model = "muse-glimmer-1.5-30b"`):
 
-* `GET /health` & `GET /api/status` — Live readiness, Head & Tail `runtime` (`startup_timings`, GDDR6 Direct/Flexible memory reserves, `token_embd` RAM mirror / `ImmutableRowCache` hit counters, Wave64 shader dispatch counters, Dual-PS5 RPC `dtail_wait_steps` / `avg_dtail_wait_us`, `DFlash-2` / `Eagle1L` speculative metrics, and 32-slot Prefix KV cache telemetry).
+* `GET /health` & `GET /api/status` — Live readiness, Head & Tail `runtime` (`startup_timings`, GDDR6 Direct/Flexible memory reserves, `token_embd` RAM mirror / `ImmutableRowCache` hit counters, Wave64 shader dispatch counters, Dual-PS5 RPC `dtail_wait_steps` / `avg_dtail_wait_us`, Head 28L Speculative Pipeline Prefetch counters `head_pf_runs` / `head_pf_hits` / `head_pf_chain_runs` / `head_pf_chain_hits`, `DFlash-2` / `Eagle1L` speculative metrics, and 32-slot Prefix KV cache telemetry).
 * `GET /v1/models` — Advertises `muse-glimmer-1.5-30b` (`131,072` tokens in Dual-PS5 `128K` mode; `65,536` tokens in Single-PS5 `64K` mode).
 * `POST /v1/chat/completions` — Batch JSON and streaming SSE (`stream: true`) chat completions supporting:
   * **OpenAI `tools` & `tool_choice` (`"auto"`, `"none"`, `"required"`, or named function)**: Rendered into Muse Glimmer 1.5's native ATEM schema block and accelerated at **`57–60 tok/s`** via speculative `DFlash-2` + `Q4SK` / `FCOL` GBNF tree rejection.

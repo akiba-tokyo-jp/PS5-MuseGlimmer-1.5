@@ -262,6 +262,10 @@ int main() {
                     dt.draft_ids[0] = 101;
                     dt.draft_ids[1] = 102;
                     dt.draft_ids[2] = 103;
+                    dt.draft_ids[8] = int32_t(kDualPfMagicTag | (2u << 8u) | 3u);
+                    dt.draft_ids[9] = 777;
+                    dt.draft_ids[10] = 501;
+                    dt.draft_ids[11] = 999;
                     DualRpcRespHeader resp{
                         kDualRespMagic, req.cmd, kDualStatusOk, req.seq_no,
                         uint32_t(kDualQ4amBytes + sizeof(dt)), 0, 0, 0, 0
@@ -292,6 +296,9 @@ int main() {
                 dt.n_draft = 2u;
                 dt.draft_ids[0] = 501;
                 dt.draft_ids[1] = 502;
+                dt.draft_ids[8] = int32_t(kDualPfMagicTag | (2u << 8u) | 2u);
+                dt.draft_ids[9] = 601;
+                dt.draft_ids[10] = 602;
                 const size_t lg_b = size_t(n_cols) * row_fl * sizeof(float);
                 DualRpcRespHeader resp{
                     kDualRespMagic, req.cmd, kDualStatusOk, req.seq_no,
@@ -328,6 +335,11 @@ int main() {
     int32_t d1[16]{};
     const uint32_t nd1 = client.take_staged_draft(143210, 16, 15u, d1);
     assert(nd1 == 3u && d1[0] == 101 && d1[1] == 102 && d1[2] == 103);
+    uint32_t pf1_acc = 0u, pf1_cols = 0u;
+    int32_t pf1_toks[4]{};
+    assert(client.consume_last_prefetch_hint(&pf1_acc, &pf1_cols, pf1_toks));
+    assert(pf1_acc == 2u && pf1_cols == 3u && pf1_toks[0] == 777 && pf1_toks[1] == 501 && pf1_toks[2] == 999);
+    assert(!client.consume_last_prefetch_hint(&pf1_acc, &pf1_cols, pf1_toks));
 
     uint32_t stride = 0u;
     const float * rx_dec = client.decode_verify_step(
@@ -338,10 +350,23 @@ int main() {
     assert(decode_q4am_greedy_id(rx_dec + 1u * stride, kDualVocabSize, &w1) && w1 == 102);
     assert(decode_q4am_greedy_id(rx_dec + 2u * stride, kDualVocabSize, &w2) && w2 == 777);
 
-    int32_t d2[16]{};
-    const uint32_t nd2 = client.take_staged_draft(777, 19, 15u, d2);
-    assert(nd2 == 2u && d2[0] == 501 && d2[1] == 502);
-    assert(client.kv_finish_request(19, true));
+    // Simulate Prefetch HIT on Step 2 at pos=19 (`anchor=777`, precomputed drafts `[501, 999]` vs teacher-injected `[501, 502]` -> chain divergence at `common_k=1`!)
+    int32_t sent_pf_d[2] = { 501, 999 };
+    bool chain_cb_ok = false;
+    uint32_t chain_acc = 99u, chain_cols = 0u;
+    int32_t chain_toks[4]{};
+    const float * rx_dec2 = client.decode_verify_step(
+        19, 3u, sent_pf_d, x27.data(), s0.data(), s1.data(), s2.data(), false, true, kDualVocabSize, &stride,
+        true, 0u, 0u, 0u, -1, 0u, -1.0f, true, -1, 0u, 0u, -1,
+        nullptr, nullptr, false, false, nullptr, 0u,
+        [&]() {
+            chain_cb_ok = client.consume_drained_dtail_for_chain_unlocked(
+                777, 19, 2u, sent_pf_d, &chain_acc, &chain_cols, chain_toks);
+        },
+        /*preserve_pending_dtail=*/true);
+    assert(rx_dec2 != nullptr && chain_cb_ok);
+    assert(chain_acc == 1u && chain_cols == 3u && chain_toks[0] == 502 && chain_toks[1] == 601 && chain_toks[2] == 602);
+    assert(client.kv_finish_request(22, true));
 
     client.shutdown();
     mock_tail.join();
