@@ -1058,7 +1058,7 @@ def transform_glimmer15_candidate_entry(
     out = _require_replace(
         out,
         "                    if (v >= 256 && v <= 4096) configured_n_ctx = v;",
-        "                    if (v >= 256 && v <= 262144) configured_n_ctx = v;",
+        "                    if (v >= 256 && v <= 1048576) configured_n_ctx = v;",
         "glimmer15_configurable_context_tokens_64k",
     )
     out = _require_replace(

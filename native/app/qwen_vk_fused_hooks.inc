@@ -2964,6 +2964,164 @@ static bool qwen_glim_try_dispatch_gqa16_fa(
     }
     return true;
 }
+
+namespace {
+static std::atomic<bool>     g_qwen_glim_quest_q_armed{false};
+static std::atomic<uint32_t> g_qwen_glim_quest_q_max_toks{32u};
+static std::atomic<uint32_t> g_qwen_glim_quest_q_captured_toks{0u};
+static std::atomic<uint32_t> g_qwen_glim_quest_q_layer_mask{0u};
+static vk_buffer             g_qwen_glim_quest_q_buf;
+static constexpr uint32_t    kQwenGlimQuestMaxLayers = 8u;
+static constexpr uint32_t    kQwenGlimQuestMaxToks   = 64u;
+static constexpr size_t      kQwenGlimQuestTokBytes  = 32ull * 128ull * sizeof(float); // 16,384 B
+static constexpr size_t      kQwenGlimQuestLayerStride = size_t(kQwenGlimQuestMaxToks) * kQwenGlimQuestTokBytes; // 1 MiB
+} // namespace
+
+static void qwen_glim_maybe_capture_quest_q(
+    ggml_backend_vk_context * ctx,
+    vk_context & subctx,
+    const ggml_tensor * q,
+    const ggml_tensor * k) noexcept
+{
+    if (!g_qwen_glim_quest_q_armed.load(std::memory_order_relaxed)) {
+        return;
+    }
+    if (!ctx || !ctx->device || !subctx || !subctx->s || !subctx->s->buffer || !q || !k) {
+        return;
+    }
+    if (q->type != GGML_TYPE_F32 || q->ne[0] != 128 || q->ne[2] != 32 || q->ne[1] < 1 || q->ne[3] != 1) {
+        return;
+    }
+    const ggml_tensor * k_root = k->view_src ? k->view_src : k;
+    if (!k_root || std::strncmp(k_root->name, "cache_k_l", 9) != 0) {
+        return; // Ignore SWA layers ("cache_swa_k_l...")
+    }
+    const int il = std::atoi(k_root->name + 9);
+    if (il < 0) return;
+    const uint32_t g_slot = static_cast<uint32_t>(il) / 4u;
+    if (g_slot >= kQwenGlimQuestMaxLayers) return;
+
+    constexpr size_t kTotalQuestBufBytes = size_t(kQwenGlimQuestMaxLayers) * kQwenGlimQuestLayerStride; // 8 MiB
+    if (!g_qwen_glim_quest_q_buf || g_qwen_glim_quest_q_buf->size < kTotalQuestBufBytes) {
+        if (g_qwen_glim_quest_q_buf) {
+            ggml_vk_destroy_buffer(g_qwen_glim_quest_q_buf);
+        }
+        g_qwen_glim_quest_q_buf = ggml_vk_create_buffer_check(
+            ctx->device,
+            kTotalQuestBufBytes,
+            vk::MemoryPropertyFlagBits::eDeviceLocal | vk::MemoryPropertyFlagBits::eHostVisible | vk::MemoryPropertyFlagBits::eHostCoherent,
+            vk::MemoryPropertyFlagBits::eHostVisible | vk::MemoryPropertyFlagBits::eHostCoherent);
+        if (!g_qwen_glim_quest_q_buf || !g_qwen_glim_quest_q_buf->ptr) {
+            return;
+        }
+    }
+
+    const uint32_t n_tok   = static_cast<uint32_t>(q->ne[1]);
+    const uint32_t req_max = std::max<uint32_t>(1u, std::min<uint32_t>(
+        g_qwen_glim_quest_q_max_toks.load(std::memory_order_relaxed), kQwenGlimQuestMaxToks));
+    const uint32_t take    = std::min<uint32_t>(n_tok, req_max);
+    const uint32_t t_start = n_tok - take;
+
+    const vk_subbuffer b_q = _Z24ggml_vk_tensor_subbufferPK23ggml_backend_vk_contextPK11ggml_tensorb(ctx, q, true);
+    if (!b_q.buffer) return;
+    const uint32_t q_mis = get_misalign_bytes(ctx, q);
+    const size_t dst_base = size_t(g_slot) * kQwenGlimQuestLayerStride;
+
+    vk::CommandBuffer & cmd = subctx->s->buffer->buf;
+    vk::BufferMemoryBarrier b_pre(
+        vk::AccessFlagBits::eShaderWrite,
+        vk::AccessFlagBits::eTransferRead,
+        VK_QUEUE_FAMILY_IGNORED,
+        VK_QUEUE_FAMILY_IGNORED,
+        b_q.buffer->buffer,
+        0u,
+        VK_WHOLE_SIZE);
+    cmd.pipelineBarrier(
+        vk::PipelineStageFlagBits::eComputeShader,
+        vk::PipelineStageFlagBits::eTransfer,
+        {}, {}, { b_pre }, {});
+
+    if (q->nb[2] == 128ull * sizeof(float) && q->nb[1] == kQwenGlimQuestTokBytes) {
+        const size_t src_off = b_q.offset + size_t(q_mis) + size_t(t_start) * kQwenGlimQuestTokBytes;
+        const size_t copy_sz = size_t(take) * kQwenGlimQuestTokBytes;
+        if (src_off + copy_sz > b_q.buffer->size || dst_base + copy_sz > g_qwen_glim_quest_q_buf->size) {
+            return;
+        }
+        vk::BufferCopy bc(src_off, dst_base, copy_sz);
+        cmd.copyBuffer(b_q.buffer->buffer, g_qwen_glim_quest_q_buf->buffer, { bc });
+    } else {
+        std::vector<vk::BufferCopy> regions;
+        regions.reserve(size_t(take) * 32u);
+        for (uint32_t ti = 0u; ti < take; ++ti) {
+            for (uint32_t h = 0u; h < 32u; ++h) {
+                const size_t s_off = b_q.offset + size_t(q_mis) +
+                                     size_t(t_start + ti) * q->nb[1] + size_t(h) * q->nb[2];
+                const size_t d_off = dst_base + size_t(ti) * kQwenGlimQuestTokBytes + size_t(h) * 128ull * sizeof(float);
+                if (s_off + 512u <= b_q.buffer->size && d_off + 512u <= g_qwen_glim_quest_q_buf->size) {
+                    regions.emplace_back(s_off, d_off, 512u);
+                }
+            }
+        }
+        if (regions.empty()) return;
+        cmd.copyBuffer(b_q.buffer->buffer, g_qwen_glim_quest_q_buf->buffer, regions);
+    }
+
+    vk::BufferMemoryBarrier b_post(
+        vk::AccessFlagBits::eTransferWrite,
+        vk::AccessFlagBits::eHostRead,
+        VK_QUEUE_FAMILY_IGNORED,
+        VK_QUEUE_FAMILY_IGNORED,
+        g_qwen_glim_quest_q_buf->buffer,
+        dst_base,
+        size_t(take) * kQwenGlimQuestTokBytes);
+    cmd.pipelineBarrier(
+        vk::PipelineStageFlagBits::eTransfer,
+        vk::PipelineStageFlagBits::eHost,
+        {}, {}, { b_post }, {});
+
+    g_qwen_glim_quest_q_captured_toks.store(take, std::memory_order_release);
+    g_qwen_glim_quest_q_layer_mask.fetch_or(1u << g_slot, std::memory_order_acq_rel);
+}
+
+extern "C" __attribute__((visibility("default"))) void qwen_glim_quest_q_arm(
+    bool enable, uint32_t max_q_toks) noexcept
+{
+    if (enable) {
+        const uint32_t clamped = std::max<uint32_t>(1u, std::min<uint32_t>(max_q_toks, kQwenGlimQuestMaxToks));
+        g_qwen_glim_quest_q_max_toks.store(clamped, std::memory_order_relaxed);
+        g_qwen_glim_quest_q_captured_toks.store(0u, std::memory_order_relaxed);
+        g_qwen_glim_quest_q_layer_mask.store(0u, std::memory_order_relaxed);
+    }
+    g_qwen_glim_quest_q_armed.store(enable, std::memory_order_release);
+}
+
+extern "C" __attribute__((visibility("default"))) uint32_t qwen_glim_quest_q_read(
+    float * dst_f32, uint32_t max_layers, uint32_t * out_n_layers) noexcept
+{
+    if (out_n_layers) *out_n_layers = 0u;
+    if (!dst_f32 || max_layers == 0u || !g_qwen_glim_quest_q_buf || !g_qwen_glim_quest_q_buf->ptr) {
+        return 0u;
+    }
+    const uint32_t take = g_qwen_glim_quest_q_captured_toks.load(std::memory_order_acquire);
+    const uint32_t mask = g_qwen_glim_quest_q_layer_mask.load(std::memory_order_acquire);
+    if (take == 0u || mask == 0u || take > kQwenGlimQuestMaxToks) {
+        return 0u;
+    }
+    const uint8_t * base = static_cast<const uint8_t *>(g_qwen_glim_quest_q_buf->ptr);
+    const size_t copy_bytes_per_layer = size_t(take) * kQwenGlimQuestTokBytes;
+    uint32_t n_copied_layers = 0u;
+    const uint32_t lim = std::min<uint32_t>(max_layers, kQwenGlimQuestMaxLayers);
+    for (uint32_t l = 0u; l < lim; ++l) {
+        if ((mask & (1u << l)) == 0u) break;
+        std::memcpy(
+            reinterpret_cast<uint8_t *>(dst_f32) + size_t(l) * copy_bytes_per_layer,
+            base + size_t(l) * kQwenGlimQuestLayerStride,
+            copy_bytes_per_layer);
+        ++n_copied_layers;
+    }
+    if (out_n_layers) *out_n_layers = n_copied_layers;
+    return (n_copied_layers > 0u) ? take : 0u;
+}
 #endif
 
 void __wrap__Z18ggml_vk_flash_attnP23ggml_backend_vk_contextRNSt3__110shared_ptrI17vk_context_structEEPK11ggml_tensorS8_S8_S8_S8_PS6_(
@@ -2973,6 +3131,7 @@ void __wrap__Z18ggml_vk_flash_attnP23ggml_backend_vk_contextRNSt3__110shared_ptr
 {
     qwen_relax_decode_submit_node_cap(ctx);
 #if defined(GLIMMER15_NATIVE_TITLE)
+    qwen_glim_maybe_capture_quest_q(ctx, subctx, q, k);
     constexpr int64_t kPrefillFaChunkQ = 128;
 #else
     constexpr int64_t kPrefillFaChunkQ = 32;

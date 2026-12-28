@@ -1414,7 +1414,7 @@ skip:
 
                 if (!alibi) {
                     if (!prev) {
-                        if (p0 + (int32_t) (n_swa + 32) >= seq_pos_min[seq_id]) {
+                        if (!swa || p0 + (int32_t) (n_swa + 32) >= seq_pos_min[seq_id]) {
                             idxs.push_back(j);
                         }
                     }
@@ -1460,11 +1460,260 @@ skip:
     kv_src_patched = base._require_replace(
         kv_src_raw, kv_old_block, kv_new_block, "glimmer15_kv_cache_kq_mask_cached_row_staging"
     )
+    kv_hdr_raw = (llama_src / "src/llama-kv-cache.h").read_text(encoding="utf-8")
+    kv_hdr_patched = base._require_replace(
+        kv_hdr_raw,
+        "    void get_prev_tokens(const llama_ubatch & ubatch, uint32_t n, std::vector<llama_token> & res) const;\n\nprivate:\n    const llama_model & model;",
+        "    void get_prev_tokens(const llama_ubatch & ubatch, uint32_t n, std::vector<llama_token> & res) const;\n"
+        "    friend struct GlimmerKvBaseAccessor;\n\nprivate:\n    const llama_model & model;",
+        "glimmer15_kv_cache_hdr_friend_accessor",
+    )
+    stale_kv_hdr = vocab_work_dir / "llama-kv-cache.h"
+    if stale_kv_hdr.exists():
+        stale_kv_hdr.unlink()
+    (vocab_work_dir / "glimmer15_llama_kv_cache.private.h").write_text(kv_hdr_patched, encoding="utf-8", newline="\n")
+    kv_src_patched = base._require_replace(
+        kv_src_patched,
+        '#include "llama-kv-cache.h"',
+        '#include "glimmer15_llama_kv_cache.private.h"',
+        "glimmer15_kv_cache_use_private_hdr",
+    )
+    kv_1m_helpers = """
+
+struct GlimmerKvBaseAccessor {
+    static constexpr uint32_t kPageCells = 64u;
+    static constexpr uint32_t kFrontierBaseFrame = 240u;
+
+    static bool get_geometry(
+        llama_kv_cache * kv,
+        uint32_t * out_cells,
+        uint32_t * out_layers,
+        uint32_t * out_k_row_b,
+        uint32_t * out_v_row_b) noexcept
+    {
+        if (!kv || kv->v_trans || kv->n_stream != 1u || kv->layers.empty()) return false;
+        const auto & ly0 = kv->layers[0];
+        if (!ly0.k || !ly0.v) return false;
+        if (out_cells)   *out_cells   = kv->get_size();
+        if (out_layers)  *out_layers  = static_cast<uint32_t>(kv->layers.size());
+        if (out_k_row_b) *out_k_row_b = static_cast<uint32_t>(ly0.k->nb[1]);
+        if (out_v_row_b) *out_v_row_b = static_cast<uint32_t>(ly0.v->nb[1]);
+        return true;
+    }
+
+    static int32_t scan_frames(
+        llama_kv_cache * kv,
+        int32_t * out_pos0,
+        uint8_t * out_cnt) noexcept
+    {
+        if (!kv || !out_pos0 || !out_cnt || kv->n_stream != 1u) return -1;
+        const auto & cells = kv->v_cells[0];
+        const uint32_t total_cells = cells.size();
+        const uint32_t n_frames = total_cells / kPageCells;
+        for (uint32_t f = 0u; f < n_frames; ++f) {
+            const uint32_t c0 = f * kPageCells;
+            uint8_t valid = 0u;
+            int32_t first_pos = -1;
+            bool contiguous = true;
+            for (uint32_t t = 0u; t < kPageCells; ++t) {
+                const uint32_t ci = c0 + t;
+                if (cells.is_empty(ci) || !cells.seq_has(ci, 0)) {
+                    for (uint32_t t2 = t + 1u; t2 < kPageCells; ++t2) {
+                        if (!cells.is_empty(c0 + t2) && cells.seq_has(c0 + t2, 0)) {
+                            contiguous = false;
+                            break;
+                        }
+                    }
+                    break;
+                }
+                const int32_t p = cells.pos_get(ci);
+                if (t == 0u) {
+                    first_pos = p;
+                } else if (p != first_pos + static_cast<int32_t>(t)) {
+                    contiguous = false;
+                }
+                ++valid;
+            }
+            out_pos0[f] = contiguous ? first_pos : -2;
+            out_cnt[f]  = contiguous ? valid : 0u;
+        }
+        return static_cast<int32_t>(n_frames);
+    }
+
+    static bool read_frame(
+        llama_kv_cache * kv,
+        uint32_t frame_idx,
+        void * dst,
+        size_t nbytes) noexcept
+    {
+        if (!kv || !dst || kv->v_trans || kv->n_stream != 1u || kv->layers.empty()) return false;
+        const uint32_t c0 = frame_idx * kPageCells;
+        if (c0 + kPageCells > kv->get_size()) return false;
+        const size_t k_row = kv->layers[0].k->nb[1];
+        const size_t v_row = kv->layers[0].v->nb[1];
+        const size_t k_blk = size_t(kPageCells) * k_row;
+        const size_t v_blk = size_t(kPageCells) * v_row;
+        const size_t need  = kv->layers.size() * (k_blk + v_blk);
+        if (nbytes < need) return false;
+        auto * out_p = static_cast<uint8_t *>(dst);
+        for (size_t li = 0u; li < kv->layers.size(); ++li) {
+            const auto & ly = kv->layers[li];
+            ggml_backend_tensor_get(ly.k, out_p, size_t(c0) * k_row, k_blk);
+            out_p += k_blk;
+            ggml_backend_tensor_get(ly.v, out_p, size_t(c0) * v_row, v_blk);
+            out_p += v_blk;
+        }
+        return true;
+    }
+
+    static bool write_frame(
+        llama_kv_cache * kv,
+        uint32_t frame_idx,
+        int32_t logical_pos0,
+        uint32_t n_valid,
+        const void * src,
+        size_t nbytes) noexcept
+    {
+        if (!kv || !src || kv->v_trans || kv->n_stream != 1u || kv->layers.empty()) return false;
+        if (logical_pos0 < 0 || n_valid == 0u || n_valid > kPageCells) return false;
+        auto & cells = kv->v_cells[0];
+        const uint32_t c0 = frame_idx * kPageCells;
+        if (c0 + kPageCells > cells.size()) return false;
+        const size_t k_row = kv->layers[0].k->nb[1];
+        const size_t v_row = kv->layers[0].v->nb[1];
+        const size_t k_blk = size_t(kPageCells) * k_row;
+        const size_t v_blk = size_t(kPageCells) * v_row;
+        const size_t need  = kv->layers.size() * (k_blk + v_blk);
+        if (nbytes < need) return false;
+
+        for (uint32_t t = 0u; t < kPageCells; ++t) {
+            const uint32_t ci = c0 + t;
+            if (!cells.is_empty(ci)) {
+                cells.rm(ci);
+            }
+        }
+        const auto * in_p = static_cast<const uint8_t *>(src);
+        for (size_t li = 0u; li < kv->layers.size(); ++li) {
+            const auto & ly = kv->layers[li];
+            ggml_backend_tensor_set(ly.k, in_p, size_t(c0) * k_row, size_t(n_valid) * k_row);
+            in_p += k_blk;
+            ggml_backend_tensor_set(ly.v, in_p, size_t(c0) * v_row, size_t(n_valid) * v_row);
+            in_p += v_blk;
+        }
+        for (uint32_t t = 0u; t < n_valid; ++t) {
+            const uint32_t ci = c0 + t;
+            cells.pos_set(ci, static_cast<llama_pos>(logical_pos0 + static_cast<int32_t>(t)));
+            cells.seq_add(ci, 0);
+        }
+        return true;
+    }
+
+    static bool evict_frame(
+        llama_kv_cache * kv,
+        uint32_t frame_idx,
+        bool set_head_to_frame) noexcept
+    {
+        if (!kv || kv->n_stream != 1u) return false;
+        auto & cells = kv->v_cells[0];
+        const uint32_t c0 = frame_idx * kPageCells;
+        if (c0 + kPageCells > cells.size()) return false;
+        for (uint32_t t = 0u; t < kPageCells; ++t) {
+            const uint32_t ci = c0 + t;
+            if (!cells.is_empty(ci)) {
+                cells.rm(ci);
+            }
+        }
+        if (set_head_to_frame) {
+            kv->v_heads[0] = c0;
+        }
+        return true;
+    }
+
+    static bool compact_frontier_tail(
+        llama_kv_cache * kv,
+        uint32_t src_frame,
+        uint32_t n_partial,
+        int32_t logical_pos0) noexcept
+    {
+        if (!kv || kv->v_trans || kv->n_stream != 1u || kv->layers.empty()) return false;
+        if (n_partial == 0u || n_partial >= kPageCells || logical_pos0 < 0) return false;
+        auto & cells = kv->v_cells[0];
+        const uint32_t src_c0 = src_frame * kPageCells;
+        const uint32_t dst_c0 = kFrontierBaseFrame * kPageCells;
+        if (src_c0 + kPageCells > cells.size() || dst_c0 + kPageCells > cells.size()) return false;
+
+        if (src_frame != kFrontierBaseFrame) {
+            const size_t k_row = kv->layers[0].k->nb[1];
+            const size_t v_row = kv->layers[0].v->nb[1];
+            const size_t k_cpy = size_t(n_partial) * k_row;
+            const size_t v_cpy = size_t(n_partial) * v_row;
+            std::vector<uint8_t> tmp(std::max(k_cpy, v_cpy));
+            for (size_t li = 0u; li < kv->layers.size(); ++li) {
+                const auto & ly = kv->layers[li];
+                ggml_backend_tensor_get(ly.k, tmp.data(), size_t(src_c0) * k_row, k_cpy);
+                ggml_backend_tensor_set(ly.k, tmp.data(), size_t(dst_c0) * k_row, k_cpy);
+                ggml_backend_tensor_get(ly.v, tmp.data(), size_t(src_c0) * v_row, v_cpy);
+                ggml_backend_tensor_set(ly.v, tmp.data(), size_t(dst_c0) * v_row, v_cpy);
+            }
+            for (uint32_t t = 0u; t < kPageCells; ++t) {
+                if (!cells.is_empty(src_c0 + t)) cells.rm(src_c0 + t);
+                if (!cells.is_empty(dst_c0 + t)) cells.rm(dst_c0 + t);
+            }
+            for (uint32_t t = 0u; t < n_partial; ++t) {
+                cells.pos_set(dst_c0 + t, static_cast<llama_pos>(logical_pos0 + static_cast<int32_t>(t)));
+                cells.seq_add(dst_c0 + t, 0);
+            }
+        } else {
+            for (uint32_t t = n_partial; t < kPageCells; ++t) {
+                if (!cells.is_empty(dst_c0 + t)) cells.rm(dst_c0 + t);
+            }
+        }
+        kv->v_heads[0] = dst_c0 + n_partial;
+        return true;
+    }
+};
+
+extern "C" __attribute__((visibility("default"))) bool qwen_kv_raw_get_geometry(
+    llama_kv_cache * kv, uint32_t * out_cells, uint32_t * out_layers, uint32_t * out_k_row_b, uint32_t * out_v_row_b) noexcept
+{
+    return GlimmerKvBaseAccessor::get_geometry(kv, out_cells, out_layers, out_k_row_b, out_v_row_b);
+}
+
+extern "C" __attribute__((visibility("default"))) int32_t qwen_kv_raw_scan_frames(
+    llama_kv_cache * kv, int32_t * out_pos0, uint8_t * out_cnt) noexcept
+{
+    return GlimmerKvBaseAccessor::scan_frames(kv, out_pos0, out_cnt);
+}
+
+extern "C" __attribute__((visibility("default"))) bool qwen_kv_raw_read_frame(
+    llama_kv_cache * kv, uint32_t frame_idx, void * dst, size_t nbytes) noexcept
+{
+    return GlimmerKvBaseAccessor::read_frame(kv, frame_idx, dst, nbytes);
+}
+
+extern "C" __attribute__((visibility("default"))) bool qwen_kv_raw_write_frame(
+    llama_kv_cache * kv, uint32_t frame_idx, int32_t logical_pos0, uint32_t n_valid, const void * src, size_t nbytes) noexcept
+{
+    return GlimmerKvBaseAccessor::write_frame(kv, frame_idx, logical_pos0, n_valid, src, nbytes);
+}
+
+extern "C" __attribute__((visibility("default"))) bool qwen_kv_raw_evict_frame(
+    llama_kv_cache * kv, uint32_t frame_idx, bool set_head_to_frame) noexcept
+{
+    return GlimmerKvBaseAccessor::evict_frame(kv, frame_idx, set_head_to_frame);
+}
+
+extern "C" __attribute__((visibility("default"))) bool qwen_kv_raw_compact_frontier_tail(
+    llama_kv_cache * kv, uint32_t src_frame, uint32_t n_partial, int32_t logical_pos0) noexcept
+{
+    return GlimmerKvBaseAccessor::compact_frontier_tail(kv, src_frame, n_partial, logical_pos0);
+}
+"""
     patched_kv_cpp = vocab_work_dir / "glimmer15_llama_kv_cache.private.cpp"
-    patched_kv_cpp.write_text(kv_src_patched, encoding="utf-8", newline="\n")
+    patched_kv_cpp.write_text(kv_src_patched + kv_1m_helpers, encoding="utf-8", newline="\n")
     patched_kv_obj = vocab_work_dir / "llama-kv-cache.cpp.o"
     res_kv = subprocess.run(
-        [*cc_llama_unit_base, "-c", str(patched_kv_cpp), "-o", str(patched_kv_obj)],
+        [cc_llama_unit_base[0], "-I", str(vocab_work_dir), *cc_llama_unit_base[1:], "-c", str(patched_kv_cpp), "-o", str(patched_kv_obj)],
         env=env,
         capture_output=True,
         text=True,
@@ -1489,6 +1738,45 @@ skip:
     )
     if miss_kv:
         raise RuntimeError(f"Patched llama-kv-cache.cpp.o missing required symbols: {sorted(miss_kv)}")
+
+    # Patch llama-kv-cache-iswa.cpp: decouple 1M logical n_ctx (>131,072) from 16,384 physical GPU kv_base cells
+    # (saving +318.5 MiB Direct RAM on Head and +273.0 MiB Direct RAM on Tail while keeping 64K standalone untouched).
+    iswa_src_raw = (llama_src / "src/llama-kv-cache-iswa.cpp").read_text(encoding="utf-8")
+    iswa_src_patched = base._require_replace(
+        iswa_src_raw,
+        "    const uint32_t size_base = kv_size;",
+        "    const uint32_t size_base = (kv_size > 131072u) ? 16384u : kv_size;",
+        "glimmer15_iswa_cap_physical_kv_base_16k_for_1m",
+    )
+    patched_iswa_cpp = vocab_work_dir / "glimmer15_llama_kv_cache_iswa.private.cpp"
+    patched_iswa_cpp.write_text(iswa_src_patched, encoding="utf-8", newline="\n")
+    patched_iswa_obj = vocab_work_dir / "llama-kv-cache-iswa.cpp.o"
+    res_iswa = subprocess.run(
+        [*cc_llama_unit_base, "-c", str(patched_iswa_cpp), "-o", str(patched_iswa_obj)],
+        env=env,
+        capture_output=True,
+        text=True,
+        stdin=subprocess.DEVNULL,
+        timeout=180,
+    )
+    if res_iswa.returncode != 0:
+        raise RuntimeError(f"Glimmer 1.5 llama-kv-cache-iswa.cpp compile failed ({res_iswa.returncode}):\n{res_iswa.stderr[-3000:]}")
+    orig_iswa_extract = vocab_work_dir / "orig-llama-kv-cache-iswa.cpp.o"
+    res_iswa_ext = subprocess.run(
+        [str(ar_exe), "p", str(orig_libllama_path), "llama-kv-cache-iswa.cpp.o"],
+        env=env,
+        capture_output=True,
+        stdin=subprocess.DEVNULL,
+        timeout=60,
+    )
+    if res_iswa_ext.returncode != 0 or not res_iswa_ext.stdout:
+        raise RuntimeError("Failed to extract baseline llama-kv-cache-iswa.cpp.o from libllama.a")
+    orig_iswa_extract.write_bytes(res_iswa_ext.stdout)
+    miss_iswa = base._defined_external_symbols(nm_exe, orig_iswa_extract, env) - base._defined_external_symbols(
+        nm_exe, patched_iswa_obj, env
+    )
+    if miss_iswa:
+        raise RuntimeError(f"Patched llama-kv-cache-iswa.cpp.o missing required symbols: {sorted(miss_iswa)}")
 
     # Compile patched src/models/muse-glimmer.cpp (final-layer prefill crop) and weaken unity_6_cxx.cxx.o duplicates
     muse_src_patched = _patch_muse_glimmer_final_layer_crop(
@@ -1836,7 +2124,7 @@ extern "C" __attribute__((visibility("default"))) bool glimmer15_read_tok_embd_r
     glimmer_libllama = out_dir / "libllama.glimmer15.a"
     shutil.copy2(orig_libllama_path, glimmer_libllama)
     res_ar = subprocess.run(
-        [str(ar_exe), "r", str(glimmer_libllama), str(patched_vocab_obj), str(patched_kv_obj), str(unity6_extract)],
+        [str(ar_exe), "r", str(glimmer_libllama), str(patched_vocab_obj), str(patched_kv_obj), str(patched_iswa_obj), str(unity6_extract)],
         env=env,
         capture_output=True,
         text=True,
@@ -2053,6 +2341,61 @@ extern "C" __attribute__((visibility("default"))) bool glimmer15_read_tok_embd_r
         "    auto * iswa = static_cast<llama_kv_cache_iswa *>(ctx->get_memory());",
         "    if (!iswa || !iswa->get_swa()) return false;",
         "    return iswa->get_swa()->seq_rm(seq_id, 0, min_keep_pos);",
+        "}",
+        'extern "C" bool qwen_kv_raw_get_geometry(llama_kv_cache * kv, uint32_t * out_cells, uint32_t * out_layers, uint32_t * out_k_row_b, uint32_t * out_v_row_b) noexcept;',
+        'extern "C" int32_t qwen_kv_raw_scan_frames(llama_kv_cache * kv, int32_t * out_pos0, uint8_t * out_cnt) noexcept;',
+        'extern "C" bool qwen_kv_raw_read_frame(llama_kv_cache * kv, uint32_t frame_idx, void * dst, size_t nbytes) noexcept;',
+        'extern "C" bool qwen_kv_raw_write_frame(llama_kv_cache * kv, uint32_t frame_idx, int32_t logical_pos0, uint32_t n_valid, const void * src, size_t nbytes) noexcept;',
+        'extern "C" bool qwen_kv_raw_evict_frame(llama_kv_cache * kv, uint32_t frame_idx, bool set_head_to_frame) noexcept;',
+        'extern "C" bool qwen_kv_raw_compact_frontier_tail(llama_kv_cache * kv, uint32_t src_frame, uint32_t n_partial, int32_t logical_pos0) noexcept;',
+        'static inline llama_kv_cache * qwen_ctx_unwrap_kv_base(void * vctx) noexcept {',
+        "    auto * ctx = static_cast<llama_context *>(vctx);",
+        "    if (!ctx || ctx->get_model().hparams.swa_type == LLAMA_SWA_TYPE_NONE) return nullptr;",
+        "    auto * iswa = static_cast<llama_kv_cache_iswa *>(ctx->get_memory());",
+        "    return iswa ? iswa->get_base() : nullptr;",
+        "}",
+        'extern "C" __attribute__((visibility("default"))) bool qwen_context_kv_base_get_geometry(',
+        "    llama_context * ctx, uint32_t * out_cells, uint32_t * out_layers, uint32_t * out_k_row_b, uint32_t * out_v_row_b) noexcept {",
+        "    llama_kv_cache * b = qwen_ctx_unwrap_kv_base(ctx);",
+        "    return b ? qwen_kv_raw_get_geometry(b, out_cells, out_layers, out_k_row_b, out_v_row_b) : false;",
+        "}",
+        'extern "C" __attribute__((visibility("default"))) int32_t qwen_context_kv_base_scan_frames(',
+        "    void * vctx, int32_t * out_pos0, uint8_t * out_cnt) noexcept {",
+        "    llama_kv_cache * b = qwen_ctx_unwrap_kv_base(vctx);",
+        "    return b ? qwen_kv_raw_scan_frames(b, out_pos0, out_cnt) : -1;",
+        "}",
+        'extern "C" __attribute__((visibility("default"))) bool qwen_context_kv_base_read_frame(',
+        "    void * vctx, uint32_t frame_idx, void * dst, size_t nbytes) noexcept {",
+        "    auto * ctx = static_cast<llama_context *>(vctx);",
+        "    llama_kv_cache * b = qwen_ctx_unwrap_kv_base(vctx);",
+        "    if (!ctx || !b) return false;",
+        "    ctx->synchronize();",
+        "    return qwen_kv_raw_read_frame(b, frame_idx, dst, nbytes);",
+        "}",
+        'extern "C" __attribute__((visibility("default"))) bool qwen_context_kv_base_write_frame(',
+        "    void * vctx, uint32_t frame_idx, int32_t logical_pos0, uint32_t n_valid, const void * src, size_t nbytes) noexcept {",
+        "    auto * ctx = static_cast<llama_context *>(vctx);",
+        "    llama_kv_cache * b = qwen_ctx_unwrap_kv_base(vctx);",
+        "    if (!ctx || !b) return false;",
+        "    ctx->synchronize();",
+        "    const bool ok = qwen_kv_raw_write_frame(b, frame_idx, logical_pos0, n_valid, src, nbytes);",
+        "    ctx->synchronize();",
+        "    return ok;",
+        "}",
+        'extern "C" __attribute__((visibility("default"))) bool qwen_context_kv_base_evict_frame(',
+        "    void * vctx, uint32_t frame_idx, bool set_head_to_frame) noexcept {",
+        "    llama_kv_cache * b = qwen_ctx_unwrap_kv_base(vctx);",
+        "    return b ? qwen_kv_raw_evict_frame(b, frame_idx, set_head_to_frame) : false;",
+        "}",
+        'extern "C" __attribute__((visibility("default"))) bool qwen_context_kv_base_compact_frontier_tail(',
+        "    void * vctx, uint32_t src_frame, uint32_t n_partial, int32_t logical_pos0) noexcept {",
+        "    auto * ctx = static_cast<llama_context *>(vctx);",
+        "    llama_kv_cache * b = qwen_ctx_unwrap_kv_base(vctx);",
+        "    if (!ctx || !b) return false;",
+        "    ctx->synchronize();",
+        "    const bool ok = qwen_kv_raw_compact_frontier_tail(b, src_frame, n_partial, logical_pos0);",
+        "    ctx->synchronize();",
+        "    return ok;",
         "}",
         "",
     ])

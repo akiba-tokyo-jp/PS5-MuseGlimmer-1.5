@@ -181,7 +181,9 @@ static constexpr std::int32_t kDualKvSlotSave              = 4;
 static constexpr std::int32_t kDualKvSlotRestore           = 5;
 static constexpr std::int32_t kDualKvFinishRequest         = 6;
 static constexpr std::int32_t kDualKvObserveTokens         = 7;
+static constexpr std::int32_t kDualKvSyncRetrievedPages    = 8;
 static constexpr std::uint32_t kDualMaxObserveBatch        = 4096u;
+static constexpr std::uint32_t kDualMaxSyncPages           = 240u;
 
 // Wire mode bits packed into upper 3 bits (0xE0) of `block_tokens` low byte (eff_bt occupies bits 0..4: 2..16):
 // Default (0x00) = Idle Lookahead OFF (proven faster: 2.39 vs 2.23 tok/step) + Auto Shortlist/Full LM Head!
@@ -2373,6 +2375,54 @@ public:
         return kv_slot_op(kDualKvSlotRestore, token_hash, token_count);
     }
 
+    bool kv_sync_retrieved_pages(const std::uint16_t * pages, std::uint32_t n_pages, std::int32_t limit_pos) noexcept {
+#if !defined(_WIN32)
+        if (!pages || n_pages == 0u) return true;
+        const std::uint32_t send_n = std::min<std::uint32_t>(n_pages, kDualMaxSyncPages);
+        try {
+            flush_prefill_pipeline();
+        } catch (...) {
+            return false;
+        }
+        std::lock_guard<std::mutex> lk(sock_mtx_);
+        for (int attempt = 0; attempt < 2; ++attempt) {
+            if (!drain_pending_dtail_locked()) close_locked();
+            if (!ensure_connected_locked()) return false;
+
+            const std::size_t pbytes = std::size_t(send_n) * sizeof(std::uint16_t);
+            DualRpcReqHeader req{};
+            req.magic         = kDualReqMagic;
+            req.cmd           = kDualCmdKvOp;
+            req.seq_no        = ++seq_no_;
+            req.payload_bytes = static_cast<std::uint32_t>(pbytes);
+            req.arg0          = kDualKvSyncRetrievedPages;
+            req.arg1          = static_cast<std::int32_t>(send_n);
+            req.arg2          = static_cast<std::uint32_t>(limit_pos);
+
+            struct iovec iov[2] = {
+                { &req, sizeof(req) },
+                { const_cast<std::uint16_t *>(pages), pbytes },
+            };
+            DualRpcRespHeader resp{};
+            if (!send_iov_exact(fd_, iov, 2) ||
+                !recv_all_exact(fd_, &resp, sizeof(resp)) ||
+                resp.magic != kDualRespMagic ||
+                resp.cmd != kDualCmdKvOp ||
+                resp.seq_no != req.seq_no) {
+                close_locked();
+                continue;
+            }
+            bytes_tx.fetch_add(sizeof(req) + pbytes, std::memory_order_relaxed);
+            bytes_rx.fetch_add(sizeof(resp), std::memory_order_relaxed);
+            return resp.status == kDualStatusOk;
+        }
+        return false;
+#else
+        (void)pages; (void)n_pages; (void)limit_pos;
+        return false;
+#endif
+    }
+
     bool kv_observe_tokens(const std::int32_t * ids, std::uint32_t n_ids) noexcept {
 #if !defined(_WIN32)
         if (!ids || n_ids == 0u || !cfg_.dflash2_enabled) return true;
@@ -2384,14 +2434,28 @@ public:
         std::array<std::uint64_t, (kDualVocabSize + 63u) / 64u> seen{};
         std::vector<std::int32_t> uniq;
         uniq.reserve(std::min<std::uint32_t>(n_ids, 1024u));
-        for (std::uint32_t i = 0u; i < n_ids && uniq.size() < kDualMaxObserveBatch; ++i) {
-            const std::int32_t tid = ids[i];
-            if (tid < 0 || static_cast<std::uint32_t>(tid) >= kDualVocabSize) continue;
+        auto observe_one = [&](std::int32_t tid) noexcept {
+            if (tid < 0 || static_cast<std::uint32_t>(tid) >= kDualVocabSize) return;
             const std::uint32_t u = static_cast<std::uint32_t>(tid);
             const std::uint64_t bit = 1ull << (u & 63u);
             if ((seen[u >> 6u] & bit) == 0ull) {
                 seen[u >> 6u] |= bit;
                 uniq.push_back(tid);
+            }
+        };
+        if (n_ids <= 32768u) {
+            for (std::uint32_t i = 0u; i < n_ids && uniq.size() < kDualMaxObserveBatch; ++i) {
+                observe_one(ids[i]);
+            }
+        } else {
+            // For >32K..1M prompts, prioritize trailing 28,672 tokens (user query + recent context)
+            // followed by leading 4,096 tokens so O(1) scan takes <0.2 ms and preserves query vocab!
+            const std::uint32_t tail_start = n_ids - 28672u;
+            for (std::uint32_t i = tail_start; i < n_ids && uniq.size() < kDualMaxObserveBatch; ++i) {
+                observe_one(ids[i]);
+            }
+            for (std::uint32_t i = 0u; i < 4096u && uniq.size() < kDualMaxObserveBatch; ++i) {
+                observe_one(ids[i]);
             }
         }
         if (uniq.empty()) return true;

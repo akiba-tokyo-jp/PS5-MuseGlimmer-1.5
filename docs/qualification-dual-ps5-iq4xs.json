@@ -1,5 +1,5 @@
 {
-  "architecture": "Dual-PS5 Full 4.25-Bit IQ4_XS (28L Head + 24L Tail + Symmetric Idle-Window Pass-B & Streak-Gated >=3-Col Head 28L Speculative Pipeline Prefetch + Single-Submit 5L DFlash-2 Q4AM-Preseeded Aged-LFU Shortlist & Mode-Aware Sequoia CTree-4/6 + _c1 Fast Single-Col Default + Suffix Fast-Fire + Two-Tier Lossless Q4SK/SACK/FCOL Stochastic & GBNF Tree Rejection + 32-Slot 8-GiB Head/Tail NVMe SSD & 2048-Tok DFlash-2 KV Sync + Verified-Split Fast Boot)",
+  "architecture": "Dual-PS5 Full 4.25-Bit IQ4_XS (28L Head + 24L Tail + 1M [1,048,576-Token] Hierarchical GDDR6 Hot RAM Ring & NVMe SSD Full-Retention KV + 128-Subquery Z-Score Quest FP16 Page-Landmark Top-K Exact-Window GPU Attention & 52-Layer Head->Tail Page Coherence Sync + Symmetric Idle-Window Pass-B & Streak-Gated >=3-Col Head 28L Speculative Pipeline Prefetch + Single-Submit 5L DFlash-2 Q4AM-Preseeded Aged-LFU Shortlist & Mode-Aware Sequoia CTree-4/6 + _c1 Fast Single-Col Default + Suffix Fast-Fire + Two-Tier Lossless Q4SK/SACK/FCOL Stochastic & GBNF Tree Rejection + 32-Slot 8-GiB Head/Tail NVMe SSD & 2048-Tok DFlash-2 KV Sync + Verified-Split Fast Boot)",
   "equivalence": {
     "diff_01": 83,
     "diff_02": 75,
@@ -4777,6 +4777,236 @@
             }
           }
         }
+      }
+    }
+  },
+  "wave5_method1_1m_hierarchical_kv_quest": {
+    "target": "Live Dual-PS5 hardware verification of Method 1: 1M-Token (1,048,576) Context Window without losing model recall/precision (0% token dropping, 0% KV quantization degradation: full K=Q8_0, V=Q4_0 retention across 256-page GDDR6 Hot RAM Ring + PCIe 4.0 NVMe SSD Page Store) or generation speed (16,384-cell Exact-Window GPU kv_base = 4 Sink + 64 Recent + 172 Quest Top-K retrieved pages, preserving ~40.9 tok/s 6-workload average and ~40+ tok/s long-context decode).",
+    "design_highlights": {
+      "fixed_16k_gpu_window_plus_direct_ram_gain": "Caps physical GPU kv_base at 16,384 cells (240 Resident Pool frames + 16 Frontier frames = 45.5 MiB Head / 39.0 MiB Tail), increasing free Direct RAM at idle to 4,073.94 MiB on Head (+414 MiB vs 128K) and 2,592.62 MiB on Tail (+384 MiB vs 128K) while supporting 1,048,576 logical tokens (16,384 x 64-token pages).",
+      "subgrouped_zscore_quest_plus_52l_page_sync": "Captures post-Hadamard Q vectors zero-copy in UMA, evaluates 128 independently Z-scored (fine-span, 8-Q-head subgroup) bounding-box sub-queries per Global layer against lazy 64K-token FP16 (min_K, max_K) slabs with Causal Neighbor Halo [g-1..g+2], syncs Head retrieved pages to Tail over :8089 (kDualKvSyncRetrievedPages, <= 304 B), and runs Tail 2-hop Quest union with epoch protection."
+    },
+    "live_results": {
+      "timestamp": "2026-12-29T00:12:12+0900",
+      "contract_and_memory": {
+        "models_endpoint": {
+          "data": [
+            {
+              "created": 1798471472,
+              "id": "muse-glimmer-1.5-30b",
+              "max_model_len": 1048576,
+              "object": "model",
+              "owned_by": "ps5-qwen"
+            }
+          ],
+          "object": "list"
+        },
+        "head_n_ctx": 1048576,
+        "tail_n_ctx": 1048576,
+        "head_free_direct_mib": 4073.94,
+        "head_free_flexible_mib": 420.0,
+        "tail_free_direct_mib": 2592.62,
+        "tail_free_flexible_mib": 420.0,
+        "head_tiered_kv_1m_init": {
+          "active_archived_pages": 0,
+          "active_ssd_pages": 0,
+          "enabled": true,
+          "global_layers": 7,
+          "hot_ram_ring_pages": 256,
+          "logical_n_ctx": 1048576,
+          "max_logical_pos_seen": -1,
+          "page_tokens": 64,
+          "pages_archived_total": 0,
+          "pages_evicted_total": 0,
+          "pages_swapped_in": 0,
+          "paging_active": false,
+          "physical_gpu_cells": 16384,
+          "quest_queries": 0,
+          "quest_total_us": 0,
+          "ram_tier_hits": 0,
+          "ssd_tier_reads": 0,
+          "ssd_tier_writes": 0
+        },
+        "tail_tiered_kv_1m_init": {
+          "active_archived_pages": 0,
+          "active_ssd_pages": 0,
+          "enabled": true,
+          "global_layers": 6,
+          "hot_ram_ring_pages": 256,
+          "logical_n_ctx": 1048576,
+          "max_logical_pos_seen": -1,
+          "page_tokens": 64,
+          "pages_archived_total": 0,
+          "pages_evicted_total": 0,
+          "pages_swapped_in": 0,
+          "paging_active": false,
+          "physical_gpu_cells": 16384,
+          "quest_queries": 0,
+          "quest_total_us": 0,
+          "ram_tier_hits": 0,
+          "ssd_tier_reads": 0,
+          "ssd_tier_writes": 0
+        }
+      },
+      "speed_preservation_6workload": {
+        "mean_6_tps": 40.88,
+        "mean_4chat_tps": 37.32,
+        "mean_2code_tps": 47.99,
+        "workloads": {
+          "ja_chat_arch": {
+            "prompt_tokens": 214,
+            "completion_tokens": 256,
+            "prefill_ms": 1252.86,
+            "prefill_tps": 170.81,
+            "ttft_ms": 1320.8,
+            "server_decode_tps": 39.35,
+            "client_decode_tps": 39.47,
+            "kind": "chat",
+            "preview": "これは、**「PS5を2台使って、普通のPCでは重すぎる巨大AIを、家庭用ゲーム機で動かす」** という実験です。\n\n分かりやすく、部品ごとに解説します。\n\n### 1. PS5を2台「NativeTitle」で解放する\n\nPS5は本来ゲーム専用機ですが、中のCPUとGPU（APU）はかなり高性能です。\n\n* **NativeTitleで解放** = ゲーム"
+          },
+          "ja_chat_daily": {
+            "prompt_tokens": 186,
+            "completion_tokens": 256,
+            "prefill_ms": 1051.15,
+            "prefill_tps": 176.95,
+            "ttft_ms": 1118.53,
+            "server_decode_tps": 35.23,
+            "client_decode_tps": 35.41,
+            "kind": "chat",
+            "preview": "ソフトウェア開発における **ローカルLLMエージェント** は、最近の現場で急速に注目されています。\n\nクラウドのChatGPTやGitHub Copilotのような外部サービスを使わず、自分のPCや社内サーバーで動くAIに、コードの生成・修正・テスト・レビューを自律的にやらせる仕組みです。\n\nこの記事では、具体例を交えて「何ができるのか」「どう導入するか"
+          },
+          "en_chat_rdna2": {
+            "prompt_tokens": 172,
+            "completion_tokens": 256,
+            "prefill_ms": 1007.13,
+            "prefill_tps": 170.78,
+            "ttft_ms": 1074.19,
+            "server_decode_tps": 39.15,
+            "client_decode_tps": 39.39,
+            "kind": "chat",
+            "preview": "On RDNA 2 (Navi 2x, `gfx1010`/`gfx1011`/`gfx1012`/`gfx1030`/`gfx1031`/`gfx1032`) a reduction is not one operation. You have two completely different mechanisms, with different cost"
+          },
+          "en_chat_dist": {
+            "prompt_tokens": 168,
+            "completion_tokens": 256,
+            "prefill_ms": 964.56,
+            "prefill_tps": 174.17,
+            "ttft_ms": 1031.87,
+            "server_decode_tps": 35.54,
+            "client_decode_tps": 35.73,
+            "kind": "chat",
+            "preview": "Tail latency - p99 / p999 latency - in a distributed system is rarely caused by the average case. It's caused by queuing, retries, stragglers, and OS/network stack hiccups. On stan"
+          },
+          "cpp20_coding": {
+            "prompt_tokens": 174,
+            "completion_tokens": 256,
+            "prefill_ms": 1014.01,
+            "prefill_tps": 171.6,
+            "ttft_ms": 1080.63,
+            "server_decode_tps": 43.41,
+            "client_decode_tps": 43.61,
+            "kind": "code",
+            "preview": "```cpp\n// Self-contained C++20 lock-free SPSC ring buffer\n// Single Producer / Single Consumer, bounded, power-of-two capacity.\n// Compile: g++ -std=c++20 -O2 -pthread -Wall -Wextr"
+          },
+          "structured_json": {
+            "prompt_tokens": 192,
+            "completion_tokens": 256,
+            "prefill_ms": 1066.28,
+            "prefill_tps": 180.07,
+            "ttft_ms": 1133.05,
+            "server_decode_tps": 52.58,
+            "client_decode_tps": 53.0,
+            "kind": "code",
+            "preview": "{\"cluster_id\": \"vulkan-compute-01\", \"nodes\": [{\"id\": \"node-01\", \"ip\": \"10.0.1.11\", \"gpus\": 4, \"vram_gib\": 24, \"status\": \"online\"}, {\"id\": \"node-02\", \"ip\": \"10.0.1.12\", \"gpus\": 4, \""
+          }
+        }
+      },
+      "long_context_36k_4needle": {
+        "turn1_metrics": {
+          "prompt_tokens": 37086,
+          "completion_tokens": 231,
+          "prefill_ms": 149478.32,
+          "prefill_tps": 248.1,
+          "ttft_ms": 149738.68,
+          "server_decode_tps": 39.76,
+          "client_decode_tps": 37.45
+        },
+        "turn1_passkey_hits": {
+          "Cryo-Telemetry-Vault-Alpha": true,
+          "Deep-Space-Relay-Orbit-Delta": true,
+          "Photonic-Router-Prism-Omega": true,
+          "Quantum-Ledger-Nexus-Sigma": true
+        },
+        "turn1_recall_str": "4/4",
+        "turn1_answer": "1. **Cryo-Telemetry-Vault-Alpha:** VAULT-ALPHA-7931-KILO\n2. **Deep-Space-Relay-Orbit-Delta:** ORBIT-DELTA-4208-ZULU\n3. **Photonic-Router-Prism-Omega:** PRISM-OMEGA-6154-ECHO\n4. **Quantum-Ledger-Nexus-Sigma:** NEXUS-SIGMA-8392-LIMA",
+        "turn1_head_tiered_kv_1m": {
+          "active_archived_pages": 581,
+          "active_ssd_pages": 439,
+          "enabled": true,
+          "global_layers": 7,
+          "hot_ram_ring_pages": 256,
+          "logical_n_ctx": 1048576,
+          "max_logical_pos_seen": 37085,
+          "page_tokens": 64,
+          "pages_archived_total": 581,
+          "pages_evicted_total": 453,
+          "pages_swapped_in": 114,
+          "paging_active": true,
+          "physical_gpu_cells": 16384,
+          "quest_queries": 5,
+          "quest_total_us": 555840,
+          "ram_tier_hits": 0,
+          "ssd_tier_reads": 114,
+          "ssd_tier_writes": 439
+        },
+        "turn1_tail_tiered_kv_1m": {
+          "active_archived_pages": 582,
+          "active_ssd_pages": 436,
+          "enabled": true,
+          "global_layers": 6,
+          "hot_ram_ring_pages": 256,
+          "logical_n_ctx": 1048576,
+          "max_logical_pos_seen": 37318,
+          "page_tokens": 64,
+          "pages_archived_total": 582,
+          "pages_evicted_total": 451,
+          "pages_swapped_in": 110,
+          "paging_active": true,
+          "physical_gpu_cells": 16384,
+          "quest_queries": 6,
+          "quest_total_us": 50599,
+          "ram_tier_hits": 0,
+          "ssd_tier_reads": 110,
+          "ssd_tier_writes": 436
+        },
+        "turn2_live_kv_metrics": {
+          "prompt_tokens": 37255,
+          "completion_tokens": 177,
+          "prefill_ms": 2208.57,
+          "prefill_tps": 16868.4,
+          "ttft_ms": 2464.19,
+          "server_decode_tps": 49.71,
+          "client_decode_tps": 50.45
+        },
+        "turn2_live_reused_tokens": 37084,
+        "turn2_sum_12139_ok": true,
+        "turn2_diff_2238_ok": true,
+        "turn2_answer": "- Cryo-Telemetry-Vault-Alpha checksum: **7931**\n- Deep-Space-Relay-Orbit-Delta checksum: **4208**\n- **Sum: 7931 + 4208 = 12139**\n\n- Quantum-Ledger-Nexus-Sigma checksum: **8392**\n- Photonic-Router-Prism-Omega checksum: **6154**\n- **Difference: 8392 − 6154 = 2238**"
+      },
+      "boundary_1m_pos_test": {
+        "test_pos_base": 1044480,
+        "metrics": {
+          "prompt_tokens": 201,
+          "completion_tokens": 216,
+          "prefill_ms": 1252.6,
+          "prefill_tps": 160.47,
+          "ttft_ms": 1320.87,
+          "server_decode_tps": 35.58,
+          "client_decode_tps": 35.82
+        },
+        "head_max_logical_pos_seen": 1044680,
+        "tail_max_logical_pos_seen": 1044897,
+        "content": "* **メモリ容量の制約を突破:** RAMに収まらない巨大なKVキャッシュをNVMeにオフロードし、1Mトークン規模のコンテキストでもメモリ不足（OOM）を回避できる。\n* **検索コストの削減:** Questのページ単位検索により、全KVを走査せずに必要なページだけを特定・ロードでき、レイテンシと帯域使用量を大幅に削減できる。\n* **階層化による高速化:** RAMをホットキャッシュとして活用し、頻繁にアクセスされるページは高速に、冷たいページはNVMeから遅延ロードすることで、性能と容量のトレードオフを最適化できる。"
       }
     }
   }

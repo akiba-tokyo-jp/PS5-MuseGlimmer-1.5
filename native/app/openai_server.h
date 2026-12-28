@@ -118,6 +118,7 @@ struct ApiRequest {
     bool ps5_reset_session = false;
     bool ps5_return_token_trace = false;
     bool ps5_strict_determinism = false;
+    std::uint32_t ps5_test_pos_base = 0u;
     glimmer15::GlimmerSamplingParams sampling{};
     std::vector<std::string> prior_assistant_replies;
     std::string latest_user_content;
@@ -831,6 +832,16 @@ inline void serve_openai_api(
                     throw std::invalid_argument("ps5_strict_determinism must be a boolean");
                 }
                 job->req.ps5_strict_determinism = body["ps5_strict_determinism"].get<bool>();
+            }
+            if (body.contains("ps5_test_pos_base") && !body["ps5_test_pos_base"].is_null()) {
+                if (body["ps5_test_pos_base"].is_boolean() || !body["ps5_test_pos_base"].is_number_integer()) {
+                    throw std::invalid_argument("ps5_test_pos_base must be an integer in [0, 1046528]");
+                }
+                const auto pb = body["ps5_test_pos_base"].get<std::int64_t>();
+                if (pb < 0 || pb > 1046528 || (pb % 64) != 0) {
+                    throw std::invalid_argument("ps5_test_pos_base must be a 64-aligned integer in [0, 1046528]");
+                }
+                job->req.ps5_test_pos_base = static_cast<std::uint32_t>(pb);
             }
             bool explicit_thought_budget = false;
             if (body.contains("ps5_thought_token_budget") && !body["ps5_thought_token_budget"].is_null()) {

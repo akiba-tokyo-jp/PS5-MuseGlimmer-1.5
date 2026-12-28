@@ -37,6 +37,13 @@
 #elif __has_include("glimmer15/glimmer15_loop_and_sampler.h")
 #include "glimmer15/glimmer15_loop_and_sampler.h"
 #endif
+#if __has_include("../glimmer15/glimmer15_tiered_kv_1m.h")
+#include "../glimmer15/glimmer15_tiered_kv_1m.h"
+#elif __has_include("glimmer15_tiered_kv_1m.h")
+#include "glimmer15_tiered_kv_1m.h"
+#elif __has_include("glimmer15/glimmer15_tiered_kv_1m.h")
+#include "glimmer15/glimmer15_tiered_kv_1m.h"
+#endif
 #if __has_include("glimmer15_dual_pipeline.h")
 #include "glimmer15_dual_pipeline.h"
 #define QWEN_HAS_GLIMMER15_DUAL_PIPELINE 1
@@ -86,6 +93,14 @@ extern "C" std::size_t qwen_context_swa_seq_get_size(llama_context *, llama_seq_
 extern "C" std::size_t qwen_context_swa_seq_get_data(llama_context *, std::uint8_t *, std::size_t, llama_seq_id) noexcept __attribute__((weak));
 extern "C" bool qwen_context_swa_seq_restore_and_trim(llama_context *, const std::uint8_t *, std::size_t, llama_seq_id, llama_pos) noexcept __attribute__((weak));
 extern "C" bool qwen_context_iswa_prune_swa_before(llama_context *, llama_seq_id, llama_pos) noexcept __attribute__((weak));
+extern "C" bool qwen_context_kv_base_get_geometry(llama_context *, std::uint32_t *, std::uint32_t *, std::uint32_t *, std::uint32_t *) noexcept __attribute__((weak));
+extern "C" std::int32_t qwen_context_kv_base_scan_frames(void *, std::int32_t *, std::uint8_t *) noexcept __attribute__((weak));
+extern "C" bool qwen_context_kv_base_read_frame(void *, std::uint32_t, void *, std::size_t) noexcept __attribute__((weak));
+extern "C" bool qwen_context_kv_base_write_frame(void *, std::uint32_t, std::int32_t, std::uint32_t, const void *, std::size_t) noexcept __attribute__((weak));
+extern "C" bool qwen_context_kv_base_evict_frame(void *, std::uint32_t, bool) noexcept __attribute__((weak));
+extern "C" bool qwen_context_kv_base_compact_frontier_tail(void *, std::uint32_t, std::uint32_t, std::int32_t) noexcept __attribute__((weak));
+extern "C" void qwen_glim_quest_q_arm(bool, std::uint32_t) noexcept __attribute__((weak));
+extern "C" std::uint32_t qwen_glim_quest_q_read(float *, std::uint32_t, std::uint32_t *) noexcept __attribute__((weak));
 extern "C" void qwen_kv_set_tree_prefix_end_pos(llama_pos) noexcept __attribute__((weak));
 extern "C" bool qwen_glim_eagle1l_is_ready() noexcept __attribute__((weak));
 extern "C" bool qwen_glim_head_eagle1l_init(ggml_backend_t, const ggml_tensor *, const char *, std::uint64_t) noexcept __attribute__((weak));
@@ -1287,8 +1302,9 @@ public:
         cooldown_ = 0u;
         cur_stream_.clear();
         if (prompt && len > 0u) {
-            cur_stream_.reserve(len + reserve_extra);
-            cur_stream_.assign(prompt, prompt + len);
+            const std::size_t cur_keep = std::min<std::size_t>(len, 16384u);
+            cur_stream_.reserve(cur_keep + reserve_extra);
+            cur_stream_.assign(prompt + (len - cur_keep), prompt + len);
         }
         std::lock_guard<std::mutex> lk(mtx_);
         ensure_boilerplate_unlocked(vocab);
@@ -1299,14 +1315,39 @@ public:
             ++lcp;
         }
         const std::size_t delta_start = (lcp >= 8u) ? (lcp - 4u) : 0u;
-        compact_if_needed_unlocked((len - delta_start) + reserve_extra + 4u);
-        if (delta_start == 0u && !corpus_.empty() && corpus_.back() != kSepToken) {
-            push_token_unlocked(kSepToken);
+        constexpr std::size_t kMaxIngestSpan = 49152u;
+        const std::size_t raw_delta = len - delta_start;
+        if (raw_delta <= kMaxIngestSpan) {
+            compact_if_needed_unlocked(raw_delta + reserve_extra + 4u);
+            if (delta_start == 0u && !corpus_.empty() && corpus_.back() != kSepToken) {
+                push_token_unlocked(kSepToken);
+            }
+            for (std::size_t i = delta_start; i < len; ++i) {
+                push_token_unlocked(prompt[i]);
+            }
+        } else {
+            // >49K..1M prompt: ingest leading 4K + trailing 45K tokens so Suffix Automaton stays O(1) (<1 ms) and <= kCorpusCap!
+            compact_if_needed_unlocked(kMaxIngestSpan + reserve_extra + 8u);
+            if (!corpus_.empty() && corpus_.back() != kSepToken) {
+                push_token_unlocked(kSepToken);
+            }
+            const std::size_t head_take = (delta_start == 0u) ? 4096u : 0u;
+            for (std::size_t i = 0u; i < head_take; ++i) {
+                push_token_unlocked(prompt[i]);
+            }
+            if (head_take > 0u) {
+                push_token_unlocked(kSepToken);
+            }
+            const std::size_t tail_take = kMaxIngestSpan - head_take;
+            for (std::size_t i = len - tail_take; i < len; ++i) {
+                push_token_unlocked(prompt[i]);
+            }
         }
-        for (std::size_t i = delta_start; i < len; ++i) {
-            push_token_unlocked(prompt[i]);
+        if (len <= 65536u) {
+            last_turn_stream_.assign(prompt, prompt + len);
+        } else {
+            last_turn_stream_.clear();
         }
-        last_turn_stream_.assign(prompt, prompt + len);
     }
 
     void on_emitted(llama_token tok) {
@@ -2725,12 +2766,13 @@ struct PrefixCacheHelper {
 #if defined(GLIMMER15_NATIVE_TITLE)
             // 3:1 ISWA asymmetric K=Q8_0/V=Q4_0 (377.6 MiB @ 64K: 39.6 MiB SWA + ~5.3 KiB/tok Global)
             // or symmetric Q8_0 KV state (493.8 MiB @ 64K: 51.8 MiB SWA + ~7.0 KiB/tok Global).
+            const std::uint32_t eff_slot_ctx  = (n_ctx > 131072u) ? 16384u : n_ctx;
             const std::size_t bytes_per_k_tok = kv_q8 ? (kv_v_q4_ ? 6ull : 8ull) : 15ull;
             const std::size_t swa_base_mib    = kv_q8 ? (kv_v_q4_ ? 46ull : 60ull) : 104ull;
             const std::size_t global_kv_mib   =
-                (std::size_t(n_ctx) * bytes_per_k_tok + 1023ull) / 1024ull;
+                (std::size_t(eff_slot_ctx) * bytes_per_k_tok + 1023ull) / 1024ull;
             const std::size_t slot0_mib = std::max<std::size_t>(
-                (n_ctx > 32768u) ? 640ull : 256ull,
+                (eff_slot_ctx > 32768u) ? 640ull : 256ull,
                 (swa_base_mib + global_kv_mib + 1ull) & ~std::size_t(1ull));
             slots_[0].state_buf.set_large_sizing(slot0_mib << 20, 2u << 20);
             slots_[1].state_buf.set_large_sizing(256u << 20, 2u << 20);
@@ -4024,6 +4066,11 @@ struct PrefixCacheHelper {
             slot.has_logits = true;
         }
         const auto mem = llama_get_memory(engine.context_);
+        if (glimmer15::glimmer15_tiered_kv_1m().is_enabled() &&
+            pos_len > glimmer15::Glimmer1mTieredKvPager::kResidentPoolFrames * glimmer15::Glimmer1mTieredKvPager::kPageTokens) {
+            slot.invalidate();
+            return false;
+        }
         const llama_pos pmin = llama_memory_seq_pos_min(mem, 0);
         const llama_pos pmax = llama_memory_seq_pos_max(mem, 0);
         if (pmin < 0 || pmax < pmin || pmax != llama_pos(pos_len - 1)) {
@@ -4269,6 +4316,7 @@ struct PrefixCacheHelper {
         invalidate_live_kv();
         const auto mem = llama_get_memory(engine.context_);
         llama_memory_clear(mem, true);
+        glimmer15::glimmer15_tiered_kv_1m().reset();
         llama_sampler_reset(engine.sampler_);
         std::size_t got = 0;
         {
@@ -4334,6 +4382,7 @@ struct PrefixCacheHelper {
         if (invalidate_kv || engine.failed_ || engine.prompt_.empty() ||
             engine.checkpoint_stats_.enabled || engine.speculative_stats_.enabled) {
             invalidate_live_kv();
+            glimmer15::glimmer15_tiered_kv_1m().reset();
 #if QWEN_HAS_GLIMMER15_DUAL_PIPELINE
             if (dual_head_ != nullptr) {
                 (void)dual_head_->kv_finish_request(0, false);
@@ -4380,6 +4429,7 @@ struct PrefixCacheHelper {
             if (!keep_live) {
                 invalidate_live_kv();
                 llama_memory_clear(mem, true);
+                glimmer15::glimmer15_tiered_kv_1m().reset();
 #if QWEN_HAS_GLIMMER15_DUAL_PIPELINE
                 if (dual_head_ != nullptr) {
                     (void)dual_head_->kv_finish_request(0, false);
@@ -4400,6 +4450,10 @@ struct PrefixCacheHelper {
                     if (!dual_head_->kv_finish_request(static_cast<std::int32_t>(live_kv_tokens_.size()), true)) {
                         invalidate_live_kv();
                         llama_memory_clear(mem, true);
+                        glimmer15::glimmer15_tiered_kv_1m().reset();
+                    } else {
+                        (void)glimmer15::glimmer15_tiered_kv_1m().trim_from_pos(
+                            engine.context_, static_cast<std::int32_t>(live_kv_tokens_.size()));
                     }
                 } else
 #endif
@@ -4451,12 +4505,18 @@ struct PrefixCacheHelper {
                         bool force_cold = false,
                         std::uint8_t spec_mode = 2u,
                         std::uint32_t dflash2_block_override = 0u,
-                        float dflash2_p_min_override = -1.0f) {
+                        float dflash2_p_min_override = -1.0f,
+                        std::uint32_t test_pos_base = 0u) {
         engine.require_healthy();
+        if (test_pos_base > 0u) {
+            force_cold = true;
+        }
         if (engine.speculative_stats_.enabled && (engine.ready_ || engine.speculative_bonus_ready_)) {
             throw std::invalid_argument("A speculative request cannot prefill again before cleanup");
         }
-        if (engine.prompt_.empty() || engine.prompt_.size() >= context_tokens || context_tokens > llama_n_ctx(engine.context_)) {
+        if (engine.prompt_.empty() ||
+            std::uint64_t(test_pos_base) + engine.prompt_.size() >= context_tokens ||
+            context_tokens > llama_n_ctx(engine.context_)) {
             throw std::invalid_argument("Invalid context admission");
         }
         try {
@@ -4597,6 +4657,8 @@ struct PrefixCacheHelper {
                             if (tail_trim_ok &&
                                 llama_memory_seq_pos_max(mem, 0) == static_cast<llama_pos>(live_lcp) - 1 &&
                                 llama_memory_seq_pos_min(mem, 0) <= req_swa_min) {
+                                (void)glimmer15::glimmer15_tiered_kv_1m().trim_from_pos(
+                                    engine.context_, static_cast<std::int32_t>(live_lcp));
                                 live_kv_tokens_.resize(live_lcp);
 #if defined(__ELF__)
                                 if (
@@ -4657,6 +4719,8 @@ struct PrefixCacheHelper {
                             if (swa_ok && tail_swa_ok &&
                                 llama_memory_seq_pos_max(mem, 0) == static_cast<llama_pos>(live_lcp) - 1 &&
                                 llama_memory_seq_pos_min(mem, 0) <= req_swa_min) {
+                                (void)glimmer15::glimmer15_tiered_kv_1m().trim_from_pos(
+                                    engine.context_, static_cast<std::int32_t>(live_lcp));
                                 live_kv_tokens_.resize(live_lcp);
 #if defined(__ELF__)
                                 if (
@@ -4772,6 +4836,7 @@ struct PrefixCacheHelper {
             if (!restored_partial) {
                 invalidate_live_kv();
                 llama_memory_clear(llama_get_memory(engine.context_), true);
+                glimmer15::glimmer15_tiered_kv_1m().reset();
                 llama_sampler_reset(engine.sampler_);
                 if (mtp_) mtp_->reset_for_fresh_prompt();
 #if QWEN_HAS_GLIMMER15_DUAL_PIPELINE
@@ -4793,7 +4858,7 @@ struct PrefixCacheHelper {
 #endif
                 }
                 engine.restored_logits_active_ = false;
-                engine.position_ = 0;
+                engine.position_ = static_cast<llama_pos>(test_pos_base);
                 engine.pending_ = LLAMA_TOKEN_NULL;
                 engine.ready_ = false;
                 ++stats.misses;
@@ -4802,7 +4867,8 @@ struct PrefixCacheHelper {
             }
 
             constexpr std::size_t chunk = 32;
-            const std::size_t cur_pos = std::size_t(engine.position_);
+            const std::size_t start_tok_idx = (test_pos_base > 0u) ? 0u : std::size_t(engine.position_);
+            const std::size_t cur_pos = start_tok_idx;
             const bool cur_canonical_32 = restored_partial
                 ? (used_live_kv
                     ? true
@@ -4850,6 +4916,10 @@ struct PrefixCacheHelper {
                 }
             }
             bool want_prefix_capture = (!force_cold && snap_pos > 0);
+            if (glimmer15::glimmer15_tiered_kv_1m().is_enabled() &&
+                snap_pos > glimmer15::Glimmer1mTieredKvPager::kResidentPoolFrames * glimmer15::Glimmer1mTieredKvPager::kPageTokens) {
+                want_prefix_capture = false;
+            }
             int snap_slot_idx = (protected_sys_slot_idx >= 0) ? protected_sys_slot_idx : restored_slot_idx;
             if (want_prefix_capture) {
                 for (std::size_t i = 0; i < kMaxSlots; ++i) {
@@ -4889,6 +4959,10 @@ struct PrefixCacheHelper {
                 }
             }
             bool want_tail_capture = (!force_cold && tail_canon_pos > 0);
+            if (glimmer15::glimmer15_tiered_kv_1m().is_enabled() &&
+                tail_canon_pos > glimmer15::Glimmer1mTieredKvPager::kResidentPoolFrames * glimmer15::Glimmer1mTieredKvPager::kPageTokens) {
+                want_tail_capture = false;
+            }
             int tail_slot_idx = -1;
             if (want_tail_capture) {
                 for (std::size_t i = 0; i < kMaxSlots; ++i) {
@@ -4925,15 +4999,31 @@ struct PrefixCacheHelper {
             engine.inside_prefill_ = true;
 #if defined(GLIMMER15_NATIVE_TITLE) && QWEN_HAS_GLIMMER15_DUAL_PIPELINE && defined(__ELF__)
             if (dual_head_ != nullptr && (spec_mode >= 2u) && dual_head_->dflash2_enabled() &&
-                std::size_t(engine.position_) < prompt_len && !engine.prompt_.empty()) {
+                start_tok_idx < prompt_len && !engine.prompt_.empty()) {
                 static_assert(sizeof(llama_token) == sizeof(std::int32_t), "llama_token int32");
-                const std::size_t obs_off = (std::size_t(engine.position_) > 0u) ? std::size_t(engine.position_) : 0u;
+                const std::size_t obs_off = start_tok_idx;
                 (void)dual_head_->kv_observe_tokens(
                     reinterpret_cast<const std::int32_t *>(engine.prompt_.data() + obs_off),
                     static_cast<std::uint32_t>(prompt_len - obs_off));
             }
 #endif
-            for (std::size_t i = std::size_t(engine.position_); i < prompt_len;) {
+            auto & kv1m_pager = glimmer15::glimmer15_tiered_kv_1m();
+            const std::size_t resident_pool_cells =
+                glimmer15::Glimmer1mTieredKvPager::kResidentPoolFrames * glimmer15::Glimmer1mTieredKvPager::kPageTokens;
+            const std::size_t prompt_end_pos_sz = std::size_t(test_pos_base) + prompt_len;
+            const bool kv1m_paged_prefill =
+                kv1m_pager.is_enabled() && (test_pos_base == 0u) && (prompt_end_pos_sz > resident_pool_cells);
+            std::size_t kv1m_q_start_idx = prompt_len;
+            if (kv1m_paged_prefill) {
+                const std::size_t last_page_base = ((prompt_len - 1u) / 64u) * 64u;
+                kv1m_q_start_idx = (prompt_len - last_page_base < 64u && last_page_base >= resident_pool_cells + 64u)
+                    ? (last_page_base - 64u)
+                    : last_page_base;
+                if (kv1m_q_start_idx < start_tok_idx) {
+                    kv1m_q_start_idx = start_tok_idx;
+                }
+            }
+            for (std::size_t i = start_tok_idx; i < prompt_len;) {
                 std::size_t step_limit = prompt_len - i;
                 if (want_prefix_capture && i < snap_pos && i + step_limit > snap_pos) {
                     step_limit = snap_pos - i;
@@ -4941,15 +5031,16 @@ struct PrefixCacheHelper {
                 if (want_tail_capture && i < tail_canon_pos && i + step_limit > tail_canon_pos) {
                     step_limit = tail_canon_pos - i;
                 }
+                if (kv1m_paged_prefill) {
+                    if (i < resident_pool_cells && i + step_limit > resident_pool_cells) {
+                        step_limit = resident_pool_cells - i;
+                    } else if (i < kv1m_q_start_idx && i + step_limit > kv1m_q_start_idx) {
+                        step_limit = kv1m_q_start_idx - i;
+                    }
+                }
                 std::size_t raw_count = std::min<std::size_t>(engine.prefill_tokens_, step_limit);
 #if defined(GLIMMER15_NATIVE_TITLE) && QWEN_HAS_GLIMMER15_DUAL_PIPELINE && defined(__ELF__)
                 // Wave 2 Plan 5A: Two-Ended Pipeline Ramp-Up + 512-Token Body + 256-Token Async-Tap Tail + Ramp-Down!
-                // - Short prompts (<= 320 new tok): balanced 64-tok pipeline stages (`64 + 64 + 58`) minimize Tail drain TTFT.
-                // - Long prompts (> 320 new tok):
-                //     * Leading 128-tok chunk (`i == cur_pos`) kicks off Tail GPU in ~230 ms.
-                //     * Non-tap body (`i + 2048 <= prompt_len`) runs full 512-tok 128x128 20.55-TFLOPS batches (2x fewer submits & RPCs).
-                //     * SWA-2048 tap window (`rem_all <= 2304`) runs 256-tok batches so Tail's background `async_deq_taps` worker hides 100% of Q4_0 tap dequant.
-                //     * Final <= 384-tok drain ramps down in 128-tok stages so un-overlapped Tail drain is <= 128 tok!
                 if (dual_head_ != nullptr) {
                     const std::size_t total_new = prompt_len - cur_pos;
                     const std::size_t rem_all   = prompt_len - i;
@@ -4966,6 +5057,9 @@ struct PrefixCacheHelper {
                     }
                 }
 #endif
+                if (kv1m_paged_prefill && i >= resident_pool_cells && i < kv1m_q_start_idx && raw_count >= 64u) {
+                    raw_count = (raw_count / 64u) * 64u;
+                }
 #if !defined(GLIMMER15_NATIVE_TITLE)
                 if (raw_count > chunk) {
                     raw_count = (raw_count / chunk) * chunk;
@@ -4973,7 +5067,13 @@ struct PrefixCacheHelper {
 #endif
                 const auto count = std::uint32_t(raw_count);
                 const bool is_final_prompt_step = (i + count >= prompt_len);
+                if (kv1m_pager.is_enabled()) {
+                    if (!kv1m_pager.before_batch(engine.context_, static_cast<std::int32_t>(engine.position_), count)) {
+                        throw std::runtime_error("1M Tiered KV pager before_batch failed on Head prefill");
+                    }
+                }
 #if defined(GLIMMER15_NATIVE_TITLE) && defined(__ELF__)
+                const llama_pos prompt_end_pos = static_cast<llama_pos>(prompt_end_pos_sz);
                 std::uint32_t local_df_tap_col_off = 0u;
                 std::uint32_t local_df_tap_cnt     = 0u;
                 const bool local_df_active =
@@ -4985,7 +5085,7 @@ struct PrefixCacheHelper {
                     (qwen_glim_dflash2_is_ready != nullptr) &&
                     qwen_glim_dflash2_is_ready();
                 if (local_df_active) {
-                    const llama_pos tap_start_pos = std::max<llama_pos>(0, static_cast<llama_pos>(prompt_len) - 2048);
+                    const llama_pos tap_start_pos = std::max<llama_pos>(0, prompt_end_pos - 2048);
                     const llama_pos chunk_end_pos = engine.position_ + static_cast<llama_pos>(count);
                     if (chunk_end_pos > tap_start_pos) {
                         const llama_pos eff_start = std::max<llama_pos>(engine.position_, tap_start_pos);
@@ -5000,8 +5100,16 @@ struct PrefixCacheHelper {
 #if defined(GLIMMER15_NATIVE_TITLE) && QWEN_HAS_GLIMMER15_DUAL_PIPELINE && defined(__ELF__)
                 std::uint32_t dual_tap_col_off = 0u;
                 std::uint32_t dual_tap_cnt     = 0u;
+                const bool run_head_quest_2pass =
+                    is_final_prompt_step &&
+                    kv1m_pager.is_paging_active() &&
+                    (qwen_glim_quest_q_arm != nullptr) &&
+                    (qwen_glim_quest_q_read != nullptr);
                 if (dual_head_ != nullptr) {
-                    const llama_pos tap_start_pos = std::max<llama_pos>(0, static_cast<llama_pos>(prompt_len) - 2048);
+                    if (run_head_quest_2pass) {
+                        dual_head_->flush_prefill_pipeline();
+                    }
+                    const llama_pos tap_start_pos = std::max<llama_pos>(0, prompt_end_pos - 2048);
                     const llama_pos chunk_end_pos = engine.position_ + static_cast<llama_pos>(count);
                     if ((spec_mode >= 2u) && dual_head_->dflash2_enabled() && chunk_end_pos > tap_start_pos) {
                         const llama_pos eff_start = std::max<llama_pos>(engine.position_, tap_start_pos);
@@ -5014,11 +5122,63 @@ struct PrefixCacheHelper {
                         qwen_glim_head_tap_arm(true, dual_tap_cnt > 0u);
                     }
                 }
+                if (run_head_quest_2pass) {
+                    qwen_glim_quest_q_arm(true, std::min<std::uint32_t>(count, 64u));
+                }
 #endif
                 {
                     qwen_api_opt::PrefillGuard pg(count, is_final_prompt_step);
                     engine.process_batch(engine.prompt_.data() + i, count, engine.position_);
                 }
+#if defined(GLIMMER15_NATIVE_TITLE) && QWEN_HAS_GLIMMER15_DUAL_PIPELINE && defined(__ELF__)
+                if (run_head_quest_2pass) {
+                    qwen_glim_quest_q_arm(false, 0u);
+                    static thread_local std::vector<float> tl_quest_q;
+                    constexpr std::size_t kQuestBufFloats = 8ull * 64ull * 4096ull;
+                    if (tl_quest_q.size() < kQuestBufFloats) {
+                        tl_quest_q.resize(kQuestBufFloats);
+                    }
+                    std::uint32_t n_ql = 0u;
+                    const std::uint32_t n_qt = qwen_glim_quest_q_read(tl_quest_q.data(), 8u, &n_ql);
+                    if (n_qt > 0u && n_ql > 0u) {
+                        const std::uint32_t swapped = kv1m_pager.retrieve_and_swap_topk(
+                            engine.context_,
+                            static_cast<std::int32_t>(engine.position_),
+                            tl_quest_q.data(),
+                            n_ql,
+                            n_qt,
+                            /*max_swaps=*/152u);
+                        if (dual_head_ != nullptr) {
+                            std::vector<std::uint16_t> head_pages;
+                            kv1m_pager.export_resident_retrieved_pages(
+                                static_cast<std::int32_t>(engine.position_), head_pages, 152u);
+                            if (!head_pages.empty()) {
+                                (void)dual_head_->kv_sync_retrieved_pages(
+                                    head_pages.data(),
+                                    static_cast<std::uint32_t>(head_pages.size()),
+                                    static_cast<std::int32_t>(engine.position_));
+                            }
+                        }
+                        if (swapped > 0u) {
+                            // Pass 2: Re-evaluate final query chunk `[engine.position_ .. engine.position_ + count)`
+                            // against exact Top-172 historical needle pages so `x27` sent to Tail is 100% needle-enriched!
+                            (void)llama_memory_seq_rm(llama_get_memory(engine.context_), 0, engine.position_, -1);
+                            if (dual_head_ != nullptr) {
+                                if (qwen_glim_head_tap_arm_decode_wire) {
+                                    qwen_glim_head_tap_arm_decode_wire(true, dual_tap_cnt > 0u);
+                                } else if (qwen_glim_head_tap_arm) {
+                                    qwen_glim_head_tap_arm(true, dual_tap_cnt > 0u);
+                                }
+                            }
+                            if (local_df_active && qwen_glim_tail_tap_arm) {
+                                qwen_glim_tail_tap_arm(local_df_tap_cnt > 0u);
+                            }
+                            qwen_api_opt::PrefillGuard pg2(count, true);
+                            engine.process_batch(engine.prompt_.data() + i, count, engine.position_);
+                        }
+                    }
+                }
+#endif
 #if defined(GLIMMER15_NATIVE_TITLE) && defined(__ELF__)
                 if (local_df_active) {
                     if (qwen_glim_tail_tap_arm) {
@@ -6087,7 +6247,21 @@ struct PrefixCacheHelper {
                     if (abort_spec_batch) {
                         dual_head->clear_staged_draft();
                     }
+                    llama_pos     kv1m_last_frontier_sync_pos = cur_pos;
+                    std::uint32_t kv1m_decode_quest_tick      = 0u;
                     while (generated < max_out && std::uint64_t(cur_pos) + 1u <= n_ctx_live) {
+                        if (glimmer15::glimmer15_tiered_kv_1m().is_enabled() &&
+                            cur_pos >= static_cast<llama_pos>(glimmer15::Glimmer1mTieredKvPager::kResidentPoolFrames * glimmer15::Glimmer1mTieredKvPager::kPageTokens) &&
+                            (cur_pos - kv1m_last_frontier_sync_pos >= 512)) {
+                            if (pf_ready_next || pf_seq0_untrimmed) {
+                                (void)llama_memory_seq_rm(kv_mem_dual, 0, cur_pos, -1);
+                                pf_ready_next     = false;
+                                pf_seq0_untrimmed = false;
+                            }
+                            (void)glimmer15::glimmer15_tiered_kv_1m().before_batch(
+                                engine.context_, static_cast<std::int32_t>(cur_pos), 16u);
+                            kv1m_last_frontier_sync_pos = cur_pos;
+                        }
                         abort_spec_batch = false;
                         sync_full_logits_mode();
                         const bool use_stoch_spec =
@@ -6489,6 +6663,7 @@ struct PrefixCacheHelper {
                         const float * t1_ptr  = nullptr;
                         const float * t13_ptr = nullptr;
                         const float * t25_ptr = nullptr;
+                        bool head_dec_quest_armed = false;
                         if (used_head_prefetch) {
                             std::memcpy(
                                 wire_x27_q16.data(),
@@ -6502,6 +6677,14 @@ struct PrefixCacheHelper {
                             }
                             have_prepacked_wire = true;
                         } else {
+                            if (glimmer15::glimmer15_tiered_kv_1m().is_paging_active() &&
+                                qwen_glim_quest_q_arm != nullptr &&
+                                qwen_glim_quest_q_read != nullptr &&
+                                (++kv1m_decode_quest_tick >= 16u)) {
+                                kv1m_decode_quest_tick = 0u;
+                                head_dec_quest_armed   = true;
+                                qwen_glim_quest_q_arm(true, std::min<std::uint32_t>(n_cols, 4u));
+                            }
                             arm_head_decode(true, want_df_now);
                             reset_flops_cap();
                             llama_batch_ext_clear(engine.batch_);
@@ -7342,6 +7525,25 @@ struct PrefixCacheHelper {
                         const llama_pos cur_pos_before_step = cur_pos;
                         cur_pos += static_cast<llama_pos>(n_committed_kv);
                         engine.position_ = cur_pos;
+                        if (head_dec_quest_armed) {
+                            qwen_glim_quest_q_arm(false, 0u);
+                            static thread_local std::vector<float> tl_dec_q;
+                            constexpr std::size_t kDecQFloats = 8ull * 4ull * 4096ull;
+                            if (tl_dec_q.size() < kDecQFloats) tl_dec_q.resize(kDecQFloats);
+                            std::uint32_t n_ql = 0u;
+                            const std::uint32_t n_qt = qwen_glim_quest_q_read(tl_dec_q.data(), 8u, &n_ql);
+                            if (n_qt > 0u && n_ql > 0u && !done_loop) {
+                                (void)glimmer15::glimmer15_tiered_kv_1m().retrieve_and_swap_topk(
+                                    engine.context_,
+                                    static_cast<std::int32_t>(cur_pos),
+                                    tl_dec_q.data(),
+                                    n_ql,
+                                    n_qt,
+                                    /*max_swaps=*/4u,
+                                    /*hysteresis_z=*/1.25f,
+                                    /*preserve_existing_epoch=*/true);
+                            }
+                        }
 
                         if (head_eagle_active && !done_loop && !abort_spec_batch &&
                             have_prepacked_wire && want_df_now &&
