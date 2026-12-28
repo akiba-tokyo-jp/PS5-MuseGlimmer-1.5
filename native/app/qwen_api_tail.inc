@@ -235,6 +235,26 @@
                 kv1m_ops.evict_frame           = qwen_context_kv_base_evict_frame;
                 kv1m_ops.scan_frames           = qwen_context_kv_base_scan_frames;
                 kv1m_ops.compact_frontier_tail = qwen_context_kv_base_compact_frontier_tail;
+                if (qwen_context_swa_seq_get_size != nullptr &&
+                    qwen_context_swa_seq_get_data != nullptr &&
+                    qwen_context_swa_seq_restore_and_trim != nullptr) {
+                    kv1m_ops.get_swa_size = +[](void * vctx) -> std::size_t {
+                        return qwen_context_swa_seq_get_size(static_cast<llama_context *>(vctx), 0);
+                    };
+                    kv1m_ops.read_swa_state = +[](void * vctx, void * dst, std::size_t cap) -> std::size_t {
+                        return qwen_context_swa_seq_get_data(
+                            static_cast<llama_context *>(vctx), static_cast<std::uint8_t *>(dst), cap, 0);
+                    };
+                    kv1m_ops.write_swa_state = +[](void * vctx, const void * src, std::size_t nbytes, std::int32_t trim_pos) -> bool {
+                        qwen_api_opt::BatchedDeviceCopyGuard bcg;
+                        return qwen_context_swa_seq_restore_and_trim(
+                            static_cast<llama_context *>(vctx),
+                            static_cast<const std::uint8_t *>(src),
+                            nbytes,
+                            0,
+                            static_cast<llama_pos>(trim_pos));
+                    };
+                }
                 const std::string role_tag =
 #if QWEN_HAS_GLIMMER15_DUAL_PIPELINE
                     glimmer15_dual::pipeline_role_name(glimmer15_dual_cfg.role);
@@ -990,7 +1010,17 @@
                         {"ssd_tier_writes", kv1m_st.ssd_tier_writes},
                         {"ssd_tier_reads", kv1m_st.ssd_tier_reads},
                         {"quest_queries", kv1m_st.quest_queries},
-                        {"quest_total_us", kv1m_st.quest_total_us}
+                        {"quest_total_us", kv1m_st.quest_total_us},
+                        {"async_io_jobs", kv1m_st.async_io_jobs},
+                        {"async_io_wait_us", kv1m_st.async_io_wait_us},
+                        {"vault_indexed_pages", kv1m_st.vault_indexed_pages},
+                        {"vault_checkpoints", kv1m_st.vault_checkpoints},
+                        {"vault_page_saves", kv1m_st.vault_page_saves},
+                        {"vault_page_hits", kv1m_st.vault_page_hits},
+                        {"vault_ckpt_saves", kv1m_st.vault_ckpt_saves},
+                        {"vault_ckpt_hits", kv1m_st.vault_ckpt_hits},
+                        {"vault_last_restored_tokens", kv1m_st.vault_last_restored_tokens},
+                        {"vault_last_restore_us", kv1m_st.vault_last_restore_us}
                     };
                 }
             }
@@ -1529,7 +1559,7 @@
 
             // Pre-allocate reusable Tail RPC workspaces once (0 heap allocations per chunk / decode step)
             static constexpr std::uint32_t kTailTapDeqSubCols         = 32u;
-            static constexpr std::uint32_t kTailTapStageMaxCols       = 256u; // 20.45 MiB async dequant stage
+            static constexpr std::uint32_t kTailTapStageMaxCols       = 512u; // 38.99 MiB async dequant stage (matches kDualMaxPrefill)
             static constexpr std::size_t   kTailMaxPrefixSlots        = 2u;   // 2 hot RAM slots + 32 NVMe SSD slots
             static constexpr std::size_t   kTailMaxSsdPrefixSlots     = 32u;  // Wave 2 Plan 8: symmetric 32-workspace Tail NVMe SSD cache
             static constexpr std::size_t   kTailMinDirectReserveBytes = (1216u << 20); // >= 1,216 MiB free Direct RAM floor (+192 MiB above OS floor)
@@ -2194,6 +2224,46 @@
                                     (void)glimmer15::glimmer15_tiered_kv_1m().force_swap_in_pages(
                                         context, limit_pos, sync_pgs.data(), n_pg);
                                 }
+                            } else if (subop == glimmer15_dual::kDualKvVaultPreparePrompt) {
+                                const std::uint32_t n_h = (req.arg1 >= 0) ? static_cast<std::uint32_t>(req.arg1) : 0u;
+                                const std::uint32_t max_usable = req.arg2;
+                                if (n_h > glimmer15_dual::kDualMaxVaultPages ||
+                                    req.payload_bytes != std::size_t(n_h) * sizeof(glimmer15::PageHash128)) {
+                                    break;
+                                }
+                                std::vector<glimmer15::PageHash128> rx_hashes(n_h);
+                                if (req.payload_bytes > 0u &&
+                                    !glimmer15_dual::recv_all_exact(cfd, rx_hashes.data(), req.payload_bytes)) {
+                                    break;
+                                }
+                                std::vector<std::uint32_t> tail_ckpts;
+                                auto & tkv = glimmer15::glimmer15_tiered_kv_1m();
+                                if (tkv.is_enabled()) {
+                                    tkv.set_prompt_page_hashes(n_h > 0u ? rx_hashes.data() : nullptr, n_h);
+                                    tkv.query_vault_restorable_checkpoints(max_usable, tail_ckpts);
+                                    if (tail_ckpts.size() > glimmer15_dual::kDualMaxVaultCkptCandidates) {
+                                        tail_ckpts.resize(glimmer15_dual::kDualMaxVaultCkptCandidates);
+                                    }
+                                }
+                                const std::uint32_t out_b = static_cast<std::uint32_t>(tail_ckpts.size() * sizeof(std::uint32_t));
+                                glimmer15_dual::DualRpcRespHeader resp{};
+                                resp.magic         = glimmer15_dual::kDualRespMagic;
+                                resp.cmd           = req.cmd;
+                                resp.status        = glimmer15_dual::kDualStatusOk;
+                                resp.seq_no        = req.seq_no;
+                                resp.payload_bytes = out_b;
+                                resp.res0          = static_cast<std::int32_t>(tail_ckpts.size());
+                                if (out_b > 0u) {
+                                    struct iovec iov[2] = {
+                                        { &resp, sizeof(resp) },
+                                        { tail_ckpts.data(), out_b }
+                                    };
+                                    if (!glimmer15_dual::send_iov_exact(cfd, iov, 2)) break;
+                                } else {
+                                    if (!glimmer15_dual::send_all_exact(cfd, &resp, sizeof(resp))) break;
+                                }
+                                tail_rpc_bytes_tx.fetch_add(sizeof(resp) + out_b, std::memory_order_relaxed);
+                                continue;
                             } else {
                                 if (req.payload_bytes != 0u) break;
                                 if (subop == glimmer15_dual::kDualKvClear) {
@@ -2300,6 +2370,58 @@
                                     tail_req_df_steps = 0u;
                                     ++req_ordinal;
                                     publish_runtime_status();
+                                } else if (subop == glimmer15_dual::kDualKvVaultRestoreCheckpoint) {
+                                    drv_epoch.begin();
+                                    const std::uint32_t target_pages =
+                                        (req.arg1 > 0) ? static_cast<std::uint32_t>(req.arg1) : 0u;
+                                    tail_live_swa_bytes = 0u;
+                                    tail_live_swa_len   = 0u;
+                                    tail_live_swa_pmin  = -1;
+                                    tail_req_df_steps   = 0u;
+                                    llama_memory_clear(tail_mem, true);
+                                    if (qwen_glim_dflash2_reset_kv) qwen_glim_dflash2_reset_kv();
+                                    std::vector<std::uint8_t> restored_df2;
+                                    if (!glimmer15::glimmer15_tiered_kv_1m().restore_vault_checkpoint(
+                                            context, target_pages, &restored_df2)) {
+                                        llama_memory_clear(tail_mem, true);
+                                        glimmer15::glimmer15_tiered_kv_1m().reset();
+                                        status = glimmer15_dual::kDualStatusMiss;
+                                    } else {
+                                        if (!restored_df2.empty() &&
+                                            qwen_glim_dflash2_is_ready && qwen_glim_dflash2_is_ready() &&
+                                            qwen_glim_dflash2_import_kv_snapshot != nullptr) {
+                                            (void)qwen_glim_dflash2_import_kv_snapshot(
+                                                restored_df2.data(), restored_df2.size());
+                                        }
+                                        tail_sl_cov_ema = 0.990f;
+                                    }
+                                } else if (subop == glimmer15_dual::kDualKvVaultSaveCheckpoint) {
+                                    drv_epoch.begin();
+                                    const std::uint32_t ckpt_pages =
+                                        (req.arg1 > 0) ? static_cast<std::uint32_t>(req.arg1) : 0u;
+                                    const std::uint8_t * df_ptr = nullptr;
+                                    std::size_t df_len = 0u;
+                                    if (qwen_glim_dflash2_is_ready && qwen_glim_dflash2_is_ready() &&
+                                        qwen_glim_dflash2_export_kv_snapshot != nullptr) {
+                                        const std::size_t df_cap = qwen_glim_dflash2_export_kv_snapshot(nullptr, 0u);
+                                        if (df_cap > 0u && df_cap <= (24ull << 20)) {
+                                            try {
+                                                if (tail_df2_io_scratch.size() < df_cap) {
+                                                    tail_df2_io_scratch.resize(df_cap);
+                                                }
+                                                df_len = qwen_glim_dflash2_export_kv_snapshot(
+                                                    tail_df2_io_scratch.data(), tail_df2_io_scratch.size());
+                                                if (df_len > 0u) df_ptr = tail_df2_io_scratch.data();
+                                            } catch (...) {
+                                                df_ptr = nullptr;
+                                                df_len = 0u;
+                                            }
+                                        }
+                                    }
+                                    if (!glimmer15::glimmer15_tiered_kv_1m().save_vault_checkpoint(
+                                            context, ckpt_pages, df_ptr, df_len)) {
+                                        status = glimmer15_dual::kDualStatusMiss;
+                                    }
                                 } else {
                                     status = glimmer15_dual::kDualStatusErr;
                                 }

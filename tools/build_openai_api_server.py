@@ -2417,6 +2417,9 @@ def build_ps5_gdn_fused_spv_header(
             ("qwen_ps5_glim_gemm_d_iq2_s_spv",     "ps5_glim_gemm_soa.comp",     [vk_inc, app_inc_flag, "-DDATA_A_IQ2_S=1",   "-DGLIM_GEMM_DEC=1"]),
             ("qwen_ps5_glim_gemm_d_iq3_xxs_spv",   "ps5_glim_gemm_soa.comp",     [vk_inc, app_inc_flag, "-DDATA_A_IQ3_XXS=1", "-DGLIM_GEMM_DEC=1"]),
             ("qwen_ps5_glim_gemm_d_iq4_xs_spv",    "ps5_glim_gemm_soa.comp",     [vk_inc, app_inc_flag, "-DDATA_A_IQ4_XS=1",  "-DGLIM_GEMM_DEC=1"]),
+            ("qwen_ps5_glim_qkvg_gemm_iq4_xs_spv",   "ps5_glim_gemm_soa.comp",   [vk_inc, app_inc_flag, "-DDATA_A_IQ4_XS=1",  "-DGLIM_GEMM_QKVG=1"]),
+            ("qwen_ps5_glim_qkvg_gemm_m_iq4_xs_spv", "ps5_glim_gemm_soa.comp",   [vk_inc, app_inc_flag, "-DDATA_A_IQ4_XS=1",  "-DGLIM_GEMM_MED=1", "-DGLIM_GEMM_QKVG=1"]),
+            ("qwen_ps5_glim_fgu_gemm_iq4_xs_spv",    "ps5_glim_gemm_soa.comp",   [vk_inc, app_inc_flag, "-DDATA_A_IQ4_XS=1",  "-DGLIM_GEMM_FGU=1"]),
             ("qwen_ps5_glim_pnp_eq6656_spv",       "ps5_glim_pnp.comp",    []),
             ("qwen_ps5_glim_qknorm_rope_spv",      "ps5_glim_qknorm_rope.comp", []),
             ("qwen_ps5_glim_eagle_prep_spv",       "ps5_glim_eagle_prep.comp", []),
@@ -4952,6 +4955,9 @@ def transform_vk_buffers_uma_stream_read(vk_buffers_text: str) -> str:
         "    ggml_backend_sched_t sched, struct ggml_cgraph * graph) {",
         "    auto * owner = qwen_app::scheduler_slot_map_owner;",
         "    ggml_backend_t primary_be = (owner && owner->backend()) ? owner->backend() : g_qwen_registered_vk_backend.load(std::memory_order_acquire);",
+        "    if (primary_be && !g_qwen_registered_vk_ctx.load(std::memory_order_relaxed)) {",
+        "        qwen_register_vk_backend_for_uma_read(primary_be);",
+        "    }",
         "    if (!primary_be) {",
         "        ggml_backend_t disc_be = nullptr;",
         "        if (qwen_sched_find_vk_ctx(sched, &disc_be) && disc_be) {",
@@ -5068,6 +5074,36 @@ def transform_vk_buffers_uma_stream_read(vk_buffers_text: str) -> str:
     ])
     if old_buf_copy in out:
         out = _require_replace(out, old_buf_copy, new_buf_copy, "vk_buffers_batched_device_copy")
+    old_uma_fb = "        if (width == spitch && width == dpitch) {\n            memcpy(dst, (const uint8_t *) src->ptr + offset, width * height);\n        } else {\n            for (size_t i = 0; i < height; i++) {\n                memcpy((uint8_t *) dst + i * dpitch, (const uint8_t *) src->ptr + offset + i * spitch, width);\n            }\n        }"
+    if old_uma_fb in out:
+        out = _require_replace(
+            out,
+            old_uma_fb,
+        "\n".join([
+            "        const bool fb_host_cached = static_cast<bool>(src->memory_property_flags & vk::MemoryPropertyFlagBits::eHostCached);",
+            "        const uint8_t * fb_base = static_cast<const uint8_t *>(src->ptr);",
+            "        if (fb_host_cached) {",
+            "            if (width == spitch && width == dpitch) {",
+            "                memcpy(dst, fb_base + offset, width * height);",
+            "            } else {",
+            "                for (size_t i = 0; i < height; i++) {",
+            "                    memcpy((uint8_t *) dst + i * dpitch, fb_base + offset + i * spitch, width);",
+            "                }",
+            "            }",
+            "        } else {",
+            "            _mm_mfence();",
+            "            if (width == spitch && width == dpitch) {",
+            "                qwen_wc_stream_copy_span(static_cast<uint8_t *>(dst), fb_base, offset, width * height, src->size);",
+            "            } else {",
+            "                for (size_t i = 0; i < height; i++) {",
+            "                    qwen_wc_stream_copy_span(static_cast<uint8_t *>(dst) + i * dpitch, fb_base, offset + i * spitch, width, src->size);",
+            "                }",
+            "            }",
+            "            _mm_sfence();",
+            "        }",
+        ]),
+            "vk_buffers_uma_post_barrier_wc_stream",
+        )
     return _require_replace(out, old_read, new_read, "vk_buffers_read_2d_uma_fastpath") + persistent_desc_block + '\n#include "qwen_vk_fused_hooks.inc"\n'
 
 

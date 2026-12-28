@@ -1,8 +1,8 @@
 # Project Status
 
-Status date: **2026-12-28**. Both **offline host verification (`47 / 47` tests across 10 suites, `PS5_operations = 0`)** and **live PlayStation 5 hardware qualification (`Title PPSA99195`, `:8088`)** are complete for both supported configurations:
+Status date: **2026-12-29**. Both **offline host verification (`47 / 47` tests across 10 suites, `PS5_operations = 0`)** and **live PlayStation 5 hardware qualification (`Title PPSA99195`, `:8088`)** are complete for both supported configurations:
 
-1. **Main Configuration — Dual-PS5 Full 4.25-Bit (`IQ4_XS`, `28L + 24L`, `n_ctx = 1,048,576` `1M` Hierarchical GDDR6 Hot RAM Ring & NVMe SSD Full-Retention KV + 128-Subquery Z-Score Quest Top-K Exact-Window GPU Attention & 52-Layer Head->Tail Page Sync + Symmetric Idle-Window Pass-B & Streak-Gated `>= 3`-Col Head 28L Speculative Pipeline Prefetch + Single-Submit 5-Layer `DFlash-2` `Q4AM`-Preseeded Aged-LFU & Mode-Aware Sequoia `CTree-4/6` + Fast `_c1` Single-Col Default + Two-Tier Lossless Stochastic/GBNF `Q4SK`/`SACK`/`FCOL` Tree Rejection + 32-Slot 8-GiB Head/Tail NVMe SSD & `2,048`-Tok `DFlash-2` KV Sync + Verified-Split Fast Boot)**: [`docs/qualification-dual-ps5-iq4xs.json`](qualification-dual-ps5-iq4xs.json)
+1. **Main Configuration — Dual-PS5 Full 4.25-Bit (`IQ4_XS`, `28L + 24L`, `n_ctx = 1,048,576` `1M` Hierarchical GDDR6 Hot RAM Ring + Content-Addressable Persistent NVMe KV Vault [`1.73–1.84 s` Cross-Session & Post-Reboot Long-Doc Restore] + 128-Subquery Z-Score Quest Top-K Exact-Window GPU Attention & 52-Layer Head->Tail Page Sync + `512`-Tok Batch Fused `QKVG`/`FGU` `BN=64` 2-Stage VMEM-Pipelined Wave64 Prefill [`280.5–323.5 tok/s`] + Symmetric Idle-Window Pass-B & Streak-Gated `>= 3`-Col Head 28L Speculative Pipeline Prefetch + Single-Submit 5-Layer `DFlash-2` `Q4AM`-Preseeded Aged-LFU & Mode-Aware Sequoia `CTree-4/6` + Fast `_c1` Single-Col Default + Two-Tier Lossless Stochastic/GBNF `Q4SK`/`SACK`/`FCOL` Tree Rejection + Verified-Split Fast Boot)**: [`docs/qualification-dual-ps5-iq4xs.json`](qualification-dual-ps5-iq4xs.json)
 2. **Standalone Configuration — Single-PS5 2-Bit Hybrid (`profile_b_resident`, `n_ctx = 65,536` `64K`, 1-Layer `GlimmerEagle1L`)**: [`docs/qualification-profile-b-resident.json`](qualification-profile-b-resident.json)
 
 Committed console execution and deployment flags in [`config/development.json`](../config/development.json) remain disabled (`false`), and automated CI / GitHub Actions remain disabled.
@@ -16,8 +16,8 @@ Committed console execution and deployment flags in [`config/development.json`](
 | **Title / Isolation** | `PPSA99195` (`:8088` HTTP/SSE + `:8089` LAN RPC) | `PPSA99195` (`:8088` HTTP/SSE), isolated from `PPSA99194` / `PPSA99191` |
 | **Model & Assistant Pins** | `meta-models/Muse-Glimmer-1.5-30B` (`4bc2b405...`) + `Muse-Glimmer-1.5-30B-assistant` (`DFlash-2`) | `meta-models/Muse-Glimmer-1.5-30B` (`4bc2b405...`) + Unsloth `imatrix` (`ed6648be...`) |
 | **Weight Quantization** | **100% `IQ4_XS` (`4.25 bpw`)** across all 52 layers + `output.weight` (`13.12 GiB`) | Asymmetric `IQ4_XS` / `IQ3_XXS` / `IQ2_S` / `IQ2_XS` (`7.95 GiB` GPU trunk) |
-| **Context Window & KV** | **`1,048,576` (`1M`)**, 3:1 ISWA `K=Q8_0, V=Q4_0` (`16K` Exact-Window GPU `kv_base` + 256-page GDDR6 Hot RAM Ring + NVMe SSD full retention) | **`65,536` (`64K`)**, 3:1 ISWA `K=Q8_0, V=Q4_0` (`377.6 MiB`) |
-| **Speculative Drafter** | Official **5-Layer `DFlash-2`** (`1.80 GiB`, Aged-LFU + Sequoia `CTree-4/6`) + **Head 28L Pipeline Prefetch (`68.3%` hit / `89.2%` chain, `0 B` extra VRAM, `40.88–40.91 tok/s` 6-workload mean)** + Suffix Fast-Fire | Distilled **1-Layer `GlimmerEagle1L`** (`132.9 MiB`, `1.1–1.3 ms`) + Suffix `Tree-5` |
+| **Context Window & KV** | **`1,048,576` (`1M`)**, 3:1 ISWA `K=Q8_0, V=Q4_0` (`16K` Exact-Window GPU `kv_base` + 256-page GDDR6 Hot RAM Ring + `32,768`-page/`2M`-tok Content-Addressable Persistent NVMe KV Vault) | **`65,536` (`64K`)**, 3:1 ISWA `K=Q8_0, V=Q4_0` (`377.6 MiB`) |
+| **Speculative Drafter** | Official **5-Layer `DFlash-2`** (`1.80 GiB`, Aged-LFU + Sequoia `CTree-4/6`) + **Head 28L Pipeline Prefetch (`68.3%` hit / `89.2%` chain, `0 B` extra VRAM, `40.91–41.42 tok/s` 6-workload mean)** + Suffix Fast-Fire | Distilled **1-Layer `GlimmerEagle1L`** (`132.9 MiB`, `1.1–1.3 ms`) + Suffix `Tree-5` |
 | **`token_embd.weight`** | Full `1.33 GiB` Direct-RAM mirror on Head (`0 B` SSD reads) + `886 MiB` Tail mirror | `1.33 GiB` `Q8_0` on NVMe `O_DIRECT` + `28.2 MiB` Flexible-RAM row cache |
 
 ---
@@ -29,13 +29,13 @@ Committed console execution and deployment flags in [`config/development.json`](
 | Benchmark Category | Measured Performance | Conditions & Receipt Details ([`qualification-dual-ps5-iq4xs.json`](qualification-dual-ps5-iq4xs.json)) |
 | --- | :---: | --- |
 | **1. Startup-to-Ready & Model Load** | **Head `12.97 s` / Tail `14.06 s`** | Warm boot-to-ready w/ verified-split stamps (`-90.9%` vs `142.2 s`; model load Head `8.35 s` / Tail `8.01 s`) |
-| **2. Live Free Memory Headroom** | **Head `2,680–4,074 MiB` / Tail `1,590–2,593 MiB`** | Free Direct RAM (`+384–414 MiB` more headroom vs `128K` via `16K` GPU window; Free Flexible RAM: `420 MiB`; floors `>= 1,024 / 264 MiB`) |
-| **3. Cold Prompt Prefill** | **`248.1 – 279.5 tok/s`** | `5K–13.1K` `271.3–279.5 tok/s` (`kPrefillFaChunkQ = 128`); **`37.1K` NVMe-spilled linear prefill `248.1 tok/s`**; visible TTFT **`1.04–1.23 s`** |
-| **4. Japanese Chat & Technical Decode** | **`35.23 – 40.74 tok/s`** | Streaming SSE (`35.23–39.35 tok/s` w/ `1M` active; **`32.3–43.8 tok/s`** at `temperature = 0.6`) |
-| **5. English Chat & Technical Decode** | **`35.54 – 40.29 tok/s`** | Streaming SSE **`39.15–39.40 tok/s`** (**`40.88–40.91 tok/s` 6-workload mean**, **`37.32–37.35 tok/s` 4-chat mean**) |
-| **6. C++20 / JSON / GBNF Tool Decode** | **`41.59 – 45.99 tok/s`** (JSON **`52.58–52.65`** / GBNF **`60.08 tok/s`**) | C++20 **`43.38–43.43 tok/s`** (`1.5K` 2-turn **`41.77 / 41.59 tok/s`**); `tool_choice="required"` **`60.08 tok/s`**; `json_schema` **`41.79 tok/s`** (`exact_match=true`) |
+| **2. Live Free Memory Headroom** | **Head `2,651–4,074 MiB` / Tail `1,590–2,593 MiB`** | Free Direct RAM (`+384–414 MiB` more headroom vs `128K` via `16K` GPU window; Free Flexible RAM: `419–420 MiB`; floors `>= 1,024 / 264 MiB`) |
+| **3. Cold Prompt Prefill** | **`280.5 – 323.5 tok/s`** | `2.5K–9.5K` **`312.6–320.6 tok/s` (`323.5 tok/s` `512`-chunk slope)**; **`37.1K` NVMe-spilled + Vault-indexed `280.5 tok/s` (`132.3 s`)**; short-prompt TTFT **`0.82–1.10 s`** |
+| **4. Japanese Chat & Technical Decode** | **`35.12 – 41.71 tok/s`** | Streaming SSE (`35.12–41.71 tok/s` w/ `1M` + Vault active; **`32.3–43.8 tok/s`** at `temperature = 0.6`) |
+| **5. English Chat & Technical Decode** | **`35.54 – 40.29 tok/s`** | Streaming SSE **`37.74–39.40 tok/s`** (**`40.91–41.42 tok/s` 6-workload mean**, **`37.35–38.42 tok/s` 4-chat mean**) |
+| **6. C++20 / JSON / GBNF Tool Decode** | **`41.59 – 45.99 tok/s`** (JSON **`50.96–52.65`** / GBNF **`60.08 tok/s`**) | C++20 **`43.38–43.87 tok/s`** (`1.5K` 2-turn **`41.77 / 41.59 tok/s`**); `tool_choice="required"` **`60.08 tok/s`**; `json_schema` **`41.79 tok/s`** (`exact_match=true`) |
 | **7. Non-Speculative Baseline (`M = 1`)** | **`25.75 – 26.55 tok/s`** | Pure 4.25-bit GPU decode (`26.50 tok/s` fast `_c1` default; `29.48–32.59 tok/s` Suffix-only) |
-| **8. `37K–1M` NVMe Retrieval / Multi-Turn** | **`4/4` Exact Recall · `39.76 – 49.71 tok/s`** | **`37.1K` 4-Needle NVMe recall `4/4` (Turn 1 `39.76 tok/s`, Turn 2 `2.46 s` / `49.71 tok/s`)**; **`1M` boundary `pos>=1,044,480` `35.58 tok/s`**; `13.2K` Turn 2 **`0.44 s`** |
+| **8. `37K–1M` Persistent NVMe Vault / Recall** | **`1.73 s` Post-Reboot (`74.7x`) · `51.27 – 58.55 tok/s`** | **`37.1K` 4-Needle `4/4` recall (Cross-Session `1.84 s` prefill / `2.10 s` TTFT @ `54.98 tok/s`; Post-Reboot `1.73 s` prefill / `2.00 s` TTFT @ `51.27 tok/s`; Turn 2 `2.16 s` / `58.55 tok/s`)**; **`1M` boundary `37.03 tok/s`** |
 
 ### 2. Single-PS5 2-Bit Hybrid (`Profile B` · `64K` Context · 1-Layer `Eagle1L`)
 

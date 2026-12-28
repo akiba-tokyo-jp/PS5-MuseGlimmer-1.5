@@ -157,6 +157,8 @@ extern "C" void qwen_glim_dflash2_run_idle_head_prefetch(
     std::int32_t, std::int32_t, std::uint32_t, const std::int32_t *,
     std::uint32_t, float, std::int32_t *) noexcept __attribute__((weak));
 extern "C" void qwen_glim_dflash2_idle_la_stats(std::uint64_t *) noexcept __attribute__((weak));
+extern "C" std::size_t qwen_glim_dflash2_export_kv_snapshot(std::uint8_t *, std::size_t) noexcept __attribute__((weak));
+extern "C" bool qwen_glim_dflash2_import_kv_snapshot(const std::uint8_t *, std::size_t) noexcept __attribute__((weak));
 #endif
 extern "C" void qwen_app_protection_commit();
 
@@ -4866,11 +4868,143 @@ struct PrefixCacheHelper {
                 stats.last_hit_kind = 0;
             }
 
+            // Plan B1-B3: 1M Page-Granular Content-Addressable Persistent NVMe KV Vault!
+            // - Always binds cumulative 64-token page hashes for `> 15,360`-token prompts so background `io_thread_`
+            //   indexes & persists newly computed 64-token pages across sessions and PS5 reboots.
+            // - When `!force_cold` and Live-KV / short prefix cache did not already cover the document, lazily
+            //   restores Quest FP16 bounding boxes + SWA-2048 + `<= 240` GPU frames (+ Tail DFlash-2 KV) in ~0.1-0.2 s!
+            auto & kv1m_pager_pre = glimmer15::glimmer15_tiered_kv_1m();
+            const std::size_t kv1m_res_cells_pre =
+                glimmer15::Glimmer1mTieredKvPager::kResidentPoolFrames * glimmer15::Glimmer1mTieredKvPager::kPageTokens;
+            const bool kv1m_vault_active_req =
+                kv1m_pager_pre.is_enabled() &&
+                (test_pos_base == 0u) &&
+                (prompt_len > kv1m_res_cells_pre);
+            std::size_t kv1m_pre_q_start = prompt_len;
+            bool used_vault_1m = false;
+            if (kv1m_vault_active_req) {
+                const std::size_t last_pg_base = ((prompt_len - 1u) / 64u) * 64u;
+                kv1m_pre_q_start = (prompt_len - last_pg_base < 64u && last_pg_base >= kv1m_res_cells_pre + 64u)
+                    ? (last_pg_base - 64u)
+                    : last_pg_base;
+                static_assert(sizeof(llama_token) == sizeof(std::int32_t), "llama_token int32");
+                std::vector<glimmer15::PageHash128> prompt_hashes;
+                glimmer15::Glimmer1mTieredKvPager::compute_page_hash_chain(
+                    reinterpret_cast<const std::int32_t *>(engine.prompt_.data()),
+                    prompt_len - 1u,
+                    prompt_hashes);
+                kv1m_pager_pre.set_prompt_page_hashes(
+                    prompt_hashes.empty() ? nullptr : prompt_hashes.data(),
+                    prompt_hashes.size());
+                const std::uint32_t max_usable_pages = static_cast<std::uint32_t>(kv1m_pre_q_start / 64u);
+                std::vector<std::uint32_t> head_ckpts;
+                kv1m_pager_pre.query_vault_restorable_checkpoints(max_usable_pages, head_ckpts);
+                std::vector<std::uint32_t> common_ckpts;
+#if defined(GLIMMER15_NATIVE_TITLE) && QWEN_HAS_GLIMMER15_DUAL_PIPELINE && defined(__ELF__)
+                if (dual_head_ != nullptr) {
+                    std::vector<std::uint32_t> tail_ckpts;
+                    if (dual_head_->kv_vault_prepare_prompt(
+                            prompt_hashes.empty() ? nullptr : prompt_hashes.data(),
+                            static_cast<std::uint32_t>(prompt_hashes.size()),
+                            max_usable_pages,
+                            tail_ckpts)) {
+                        for (std::uint32_t hp : head_ckpts) {
+                            if (std::find(tail_ckpts.begin(), tail_ckpts.end(), hp) != tail_ckpts.end()) {
+                                common_ckpts.push_back(hp);
+                            }
+                        }
+                    }
+                } else
+#endif
+                {
+                    common_ckpts = std::move(head_ckpts);
+                }
+
+                const std::size_t cur_reused = restored_partial ? std::size_t(engine.position_) : 0u;
+                if (!force_cold && !common_ckpts.empty()) {
+                    const std::uint32_t best_pages = common_ckpts.front();
+                    const std::size_t   best_toks  = std::size_t(best_pages) * 64u;
+                    if (best_toks >= cur_reused + 512u && best_toks < prompt_len) {
+                        const auto t_vr0 = ProfileClock::now();
+                        invalidate_live_kv();
+                        llama_sampler_reset(engine.sampler_);
+                        if (mtp_) mtp_->mark_unsynced();
+                        bool vr_ok = false;
+#if defined(GLIMMER15_NATIVE_TITLE) && QWEN_HAS_GLIMMER15_DUAL_PIPELINE && defined(__ELF__)
+                        if (dual_head_ != nullptr) {
+                            vr_ok = dual_head_->kv_vault_restore_checkpoint(best_pages, [&]() -> bool {
+                                llama_memory_clear(llama_get_memory(engine.context_), true);
+                                return kv1m_pager_pre.restore_vault_checkpoint(engine.context_, best_pages, nullptr);
+                            });
+                        } else
+#endif
+                        {
+                            llama_memory_clear(llama_get_memory(engine.context_), true);
+#if defined(GLIMMER15_NATIVE_TITLE) && defined(__ELF__)
+                            qwen_api_opt::deferred_local_df2_taps().discard();
+                            if (qwen_glim_dflash2_reset_kv) qwen_glim_dflash2_reset_kv();
+#endif
+                            std::vector<std::uint8_t> local_aux;
+                            vr_ok = kv1m_pager_pre.restore_vault_checkpoint(engine.context_, best_pages, &local_aux);
+#if defined(GLIMMER15_NATIVE_TITLE) && defined(__ELF__)
+                            if (vr_ok && !local_aux.empty() &&
+                                qwen_glim_dflash2_is_ready && qwen_glim_dflash2_is_ready() &&
+                                qwen_glim_dflash2_import_kv_snapshot != nullptr) {
+                                (void)qwen_glim_dflash2_import_kv_snapshot(local_aux.data(), local_aux.size());
+                            }
+#endif
+                        }
+                        if (vr_ok) {
+                            if (!restored_partial && stats.misses > 0u) {
+                                --stats.misses;
+                            }
+                            if (!restored_partial) {
+                                ++stats.partial_hits;
+                            }
+                            stats.total_reused_tokens += (best_toks - cur_reused);
+                            stats.last_reused_tokens   = static_cast<std::uint32_t>(best_toks);
+                            stats.last_hit_kind        = 4u;
+                            stats.last_restore_ms      = double(profile_elapsed_ns(t_vr0)) / 1e6;
+                            engine.restored_logits_active_ = false;
+                            engine.position_ = static_cast<llama_pos>(best_toks);
+                            engine.pending_  = LLAMA_TOKEN_NULL;
+                            engine.ready_    = false;
+                            restored_partial = true;
+                            used_live_kv     = false;
+                            used_vault_1m    = true;
+                            restored_slot_idx = -1;
+                            part_cand         = nullptr;
+                            engine.stage("inference_1m_nvme_vault_restored_completed");
+                        } else {
+                            // Clean fallback to cold prefill if Vault files were externally modified/truncated
+                            llama_memory_clear(llama_get_memory(engine.context_), true);
+                            kv1m_pager_pre.reset();
+                            kv1m_pager_pre.set_prompt_page_hashes(
+                                prompt_hashes.empty() ? nullptr : prompt_hashes.data(),
+                                prompt_hashes.size());
+#if defined(GLIMMER15_NATIVE_TITLE) && QWEN_HAS_GLIMMER15_DUAL_PIPELINE && defined(__ELF__)
+                            if (dual_head_ != nullptr) {
+                                (void)dual_head_->kv_clear(true);
+                                std::vector<std::uint32_t> dummy_ck;
+                                (void)dual_head_->kv_vault_prepare_prompt(
+                                    prompt_hashes.empty() ? nullptr : prompt_hashes.data(),
+                                    static_cast<std::uint32_t>(prompt_hashes.size()),
+                                    max_usable_pages,
+                                    dummy_ck);
+                            }
+#endif
+                            engine.position_ = 0;
+                            restored_partial = false;
+                        }
+                    }
+                }
+            }
+
             constexpr std::size_t chunk = 32;
             const std::size_t start_tok_idx = (test_pos_base > 0u) ? 0u : std::size_t(engine.position_);
             const std::size_t cur_pos = start_tok_idx;
             const bool cur_canonical_32 = restored_partial
-                ? (used_live_kv
+                ? ((used_live_kv || used_vault_1m)
                     ? true
                     : (part_cand != nullptr && part_cand->canonical_32 && ((part_cand->tokens.size() % chunk) == 0)))
                 : true;
@@ -5001,7 +5135,7 @@ struct PrefixCacheHelper {
             if (dual_head_ != nullptr && (spec_mode >= 2u) && dual_head_->dflash2_enabled() &&
                 start_tok_idx < prompt_len && !engine.prompt_.empty()) {
                 static_assert(sizeof(llama_token) == sizeof(std::int32_t), "llama_token int32");
-                const std::size_t obs_off = start_tok_idx;
+                const std::size_t obs_off = used_vault_1m ? 0u : start_tok_idx;
                 (void)dual_head_->kv_observe_tokens(
                     reinterpret_cast<const std::int32_t *>(engine.prompt_.data() + obs_off),
                     static_cast<std::uint32_t>(prompt_len - obs_off));
@@ -5014,6 +5148,9 @@ struct PrefixCacheHelper {
             const bool kv1m_paged_prefill =
                 kv1m_pager.is_enabled() && (test_pos_base == 0u) && (prompt_end_pos_sz > resident_pool_cells);
             std::size_t kv1m_q_start_idx = prompt_len;
+            std::size_t kv1m_vault_doc_ckpt1 = 0u;
+            std::size_t kv1m_vault_doc_ckpt2 = 0u;
+            std::size_t kv1m_vault_snap_ckpt = 0u;
             if (kv1m_paged_prefill) {
                 const std::size_t last_page_base = ((prompt_len - 1u) / 64u) * 64u;
                 kv1m_q_start_idx = (prompt_len - last_page_base < 64u && last_page_base >= resident_pool_cells + 64u)
@@ -5021,6 +5158,23 @@ struct PrefixCacheHelper {
                     : last_page_base;
                 if (kv1m_q_start_idx < start_tok_idx) {
                     kv1m_q_start_idx = start_tok_idx;
+                }
+                if (kv1m_vault_active_req) {
+                    if (prompt_len > resident_pool_cells + 512u) {
+                        const std::size_t c1 = ((prompt_len - 512u) / 64u) * 64u;
+                        if (c1 > start_tok_idx && c1 >= 2048u && c1 < kv1m_q_start_idx) {
+                            kv1m_vault_doc_ckpt1 = c1;
+                        }
+                    }
+                    if (kv1m_q_start_idx > start_tok_idx && kv1m_q_start_idx >= 2048u) {
+                        kv1m_vault_doc_ckpt2 = kv1m_q_start_idx;
+                    }
+                    if (raw_snap_pos >= resident_pool_cells + 64u && raw_snap_pos < kv1m_q_start_idx) {
+                        const std::size_t cs = (raw_snap_pos / 64u) * 64u;
+                        if (cs > start_tok_idx && cs != kv1m_vault_doc_ckpt1 && cs != kv1m_vault_doc_ckpt2) {
+                            kv1m_vault_snap_ckpt = cs;
+                        }
+                    }
                 }
             }
             for (std::size_t i = start_tok_idx; i < prompt_len;) {
@@ -5037,6 +5191,18 @@ struct PrefixCacheHelper {
                     } else if (i < kv1m_q_start_idx && i + step_limit > kv1m_q_start_idx) {
                         step_limit = kv1m_q_start_idx - i;
                     }
+                    if (kv1m_vault_active_req && i < kv1m_q_start_idx) {
+                        const std::size_t next_32k = ((i / 32768u) + 1u) * 32768u;
+                        if (next_32k > resident_pool_cells && next_32k <= kv1m_q_start_idx && i + step_limit > next_32k) {
+                            step_limit = next_32k - i;
+                        }
+                        if (kv1m_vault_snap_ckpt > i && i + step_limit > kv1m_vault_snap_ckpt) {
+                            step_limit = kv1m_vault_snap_ckpt - i;
+                        }
+                        if (kv1m_vault_doc_ckpt1 > i && i + step_limit > kv1m_vault_doc_ckpt1) {
+                            step_limit = kv1m_vault_doc_ckpt1 - i;
+                        }
+                    }
                 }
                 std::size_t raw_count = std::min<std::size_t>(engine.prefill_tokens_, step_limit);
 #if defined(GLIMMER15_NATIVE_TITLE) && QWEN_HAS_GLIMMER15_DUAL_PIPELINE && defined(__ELF__)
@@ -5046,7 +5212,7 @@ struct PrefixCacheHelper {
                     const std::size_t rem_all   = prompt_len - i;
                     std::size_t dual_pf_cap = engine.prefill_tokens_;
                     if (total_new <= 320u) {
-                        dual_pf_cap = 64u;
+                        dual_pf_cap = (used_vault_1m || kv1m_pager.is_paging_active()) ? 128u : 64u;
                     } else if (i == cur_pos || rem_all <= 384u) {
                         dual_pf_cap = 128u;
                     } else if (rem_all <= 2304u) {
@@ -5294,6 +5460,52 @@ struct PrefixCacheHelper {
                 }
                 engine.position_ += count;
                 i += count;
+                if (kv1m_vault_active_req) {
+                    const std::size_t pos_now = std::size_t(engine.position_);
+                    const bool is_periodic_32k =
+                        (pos_now > resident_pool_cells) &&
+                        (pos_now <= kv1m_q_start_idx) &&
+                        ((pos_now % 32768u) == 0u);
+                    const bool is_vault_ckpt =
+                        ((pos_now % 64u) == 0u) &&
+                        (is_periodic_32k ||
+                         (kv1m_vault_snap_ckpt > 0u && pos_now == kv1m_vault_snap_ckpt) ||
+                         (kv1m_vault_doc_ckpt1 > 0u && pos_now == kv1m_vault_doc_ckpt1) ||
+                         (kv1m_vault_doc_ckpt2 > 0u && pos_now == kv1m_vault_doc_ckpt2));
+                    if (is_vault_ckpt) {
+                        const auto ckpt_pages = static_cast<std::uint32_t>(pos_now / 64u);
+#if defined(GLIMMER15_NATIVE_TITLE) && QWEN_HAS_GLIMMER15_DUAL_PIPELINE && defined(__ELF__)
+                        if (dual_head_ != nullptr) {
+                            (void)dual_head_->kv_vault_save_checkpoint(ckpt_pages, [&]() -> bool {
+                                return kv1m_pager.save_vault_checkpoint(engine.context_, ckpt_pages);
+                            });
+                        } else
+#endif
+                        {
+                            const std::uint8_t * local_df_ptr = nullptr;
+                            std::size_t local_df_len = 0u;
+#if defined(GLIMMER15_NATIVE_TITLE) && defined(__ELF__)
+                            std::vector<std::uint8_t> local_df_snap;
+                            if (local_df_active && qwen_glim_dflash2_export_kv_snapshot != nullptr) {
+                                const std::size_t df_cap = qwen_glim_dflash2_export_kv_snapshot(nullptr, 0u);
+                                if (df_cap > 0u && df_cap <= (24ull << 20)) {
+                                    try {
+                                        local_df_snap.resize(df_cap);
+                                        local_df_len = qwen_glim_dflash2_export_kv_snapshot(
+                                            local_df_snap.data(), local_df_snap.size());
+                                        if (local_df_len > 0u) local_df_ptr = local_df_snap.data();
+                                    } catch (...) {
+                                        local_df_ptr = nullptr;
+                                        local_df_len = 0u;
+                                    }
+                                }
+                            }
+#endif
+                            (void)kv1m_pager.save_vault_checkpoint(
+                                engine.context_, ckpt_pages, local_df_ptr, local_df_len);
+                        }
+                    }
+                }
                 if (want_prefix_capture && std::size_t(engine.position_) == snap_pos) {
                     if (mtp_) (void)mtp_->flush_deferred_prefill();
 #if defined(GLIMMER15_NATIVE_TITLE)

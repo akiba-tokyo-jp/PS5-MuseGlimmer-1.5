@@ -50,8 +50,11 @@ class Glimmer15Phase5FusionAndSpeculativeTest(unittest.TestCase):
             self.assertTrue(hdr.is_file())
             hdr_txt = hdr.read_text(encoding="utf-8")
             spv_files = sorted((out_dir / "ps5_gdn_shaders").glob("qwen_ps5_glim_*.spv"))
-            self.assertEqual(len(spv_files), 107)
+            self.assertEqual(len(spv_files), 110)
             for req_sym in (
+                "qwen_ps5_glim_qkvg_gemm_iq4_xs_spv",
+                "qwen_ps5_glim_qkvg_gemm_m_iq4_xs_spv",
+                "qwen_ps5_glim_fgu_gemm_iq4_xs_spv",
                 "qwen_ps5_glim_ffn_gu_iq4_xs_c1_spv",
                 "qwen_ps5_glim_ffn_gu_iq4_xs_c5_spv",
                 "qwen_ps5_glim_ffn_gu_iq4_xs_c6_spv",
@@ -511,9 +514,9 @@ class Glimmer15Phase5FusionAndSpeculativeTest(unittest.TestCase):
         self.assertIn("qwen_vk_transpose_tensors_soa4", hooks_text)
         self.assertIn("qwen_context_transpose_glimmer15_soa4", glim_build_text)
         self.assertIn("#if defined(HAS_GATE)", mmv_text)
-        self.assertIn("shared f16vec2 buf_a[128 * 17];", gemm_text)
-        self.assertIn("shared f16vec2 buf_b[128 * 17];", gemm_text)
-        self.assertIn("{128u, 128u, 1u}", hooks_text)
+        self.assertIn("shared f16vec4 buf_a4[32 * 33];", gemm_text)
+        self.assertIn("shared f16vec2 buf_b[64 * 17];", gemm_text)
+        self.assertIn("{128u, 64u, 1u}", hooks_text)
         self.assertIn("ctx->device->max_nodes_per_submit = 4096u;", hooks_text)
         self.assertNotIn("ctx->device->max_nodes_per_submit = 24u;", hooks_text)
 
@@ -754,9 +757,9 @@ class Glimmer15Phase5FusionAndSpeculativeTest(unittest.TestCase):
         self.assertNotIn("qwen_glim_lmh_am", hooks_text)
         self.assertIn("phase_flipped", glim_build_text)
         df2_text = (ROOT / "native/app/glimmer15_dflash2_vulkan.inc").read_text(encoding="utf-8")
-        self.assertIn("shared f16vec2 buf_a[128 * 17];", gemm_text)
+        self.assertIn("shared f16vec4 buf_a4[32 * 33];", gemm_text)
         self.assertIn("shared f16vec2 buf_b[16 * 17];", gemm_text)
-        self.assertIn("shared f16vec2 buf_a[64 * 17];", gemm_text)
+        self.assertIn("shared f16vec4 buf_a4[16 * 33];", gemm_text)
         self.assertIn("shared f16vec2 buf_b[32 * 17];", gemm_text)
         self.assertIn("{128u, 16u, 1u}", hooks_text)
         self.assertIn("{64u, 32u, 1u}", hooks_text)
@@ -767,7 +770,7 @@ class Glimmer15Phase5FusionAndSpeculativeTest(unittest.TestCase):
         self.assertIn("qwen_glim_dflash2_export_kv_snapshot", df2_text)
         self.assertIn("qwen_glim_dflash2_import_kv_snapshot", df2_text)
         self.assertIn("use_gemm_d = (use_gemm && n_cols <= 16u)", hooks_text)
-        self.assertIn("use_gemm_m = (use_gemm && !use_gemm_d && n_cols <= 96u)", hooks_text)
+        self.assertIn("use_gemm_m = (use_gemm && !use_gemm_d && n_cols <= 48u)", hooks_text)
         self.assertIn("glim_mmv_iq3_xxs_c8", df2_text)
         self.assertIn("glim_fgu_iq4_xs_c4", df2_text)
         self.assertIn("#if !defined(GLIMMER15_NATIVE_TITLE)\n                if (raw_count > chunk)", optim_text)
@@ -956,7 +959,7 @@ class Glimmer15Phase5FusionAndSpeculativeTest(unittest.TestCase):
         self.assertIn("tl_kq_row_cache_bytes", glim_build_text)
         self.assertIn("patched_kv_obj = vocab_work_dir / \"llama-kv-cache.cpp.o\"", glim_build_text)
         self.assertIn("std::min<int64_t>(kPrefillFaChunkQ, n_q - off)", hooks_text)
-        self.assertIn("ctx->device->max_nodes_per_submit = 1024u;", hooks_text)
+        self.assertIn("ctx->device->max_nodes_per_submit = 4096u;", hooks_text)
         self.assertIn("g_glim_eagle.cmd_pool.init(dev, dev->compute_queue.get());", eagle_text)
         self.assertIn("ggml_vk_command_pool_cleanup(dev, eg.cmd_pool);", eagle_text)
 

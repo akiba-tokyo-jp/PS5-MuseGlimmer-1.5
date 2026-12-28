@@ -179,11 +179,16 @@ static constexpr std::int32_t kDualKvTrim                  = 2;
 static constexpr std::int32_t kDualKvRestoreLiveSwaAndTrim = 3;
 static constexpr std::int32_t kDualKvSlotSave              = 4;
 static constexpr std::int32_t kDualKvSlotRestore           = 5;
-static constexpr std::int32_t kDualKvFinishRequest         = 6;
-static constexpr std::int32_t kDualKvObserveTokens         = 7;
-static constexpr std::int32_t kDualKvSyncRetrievedPages    = 8;
-static constexpr std::uint32_t kDualMaxObserveBatch        = 4096u;
-static constexpr std::uint32_t kDualMaxSyncPages           = 240u;
+static constexpr std::int32_t kDualKvFinishRequest           = 6;
+static constexpr std::int32_t kDualKvObserveTokens           = 7;
+static constexpr std::int32_t kDualKvSyncRetrievedPages      = 8;
+static constexpr std::int32_t kDualKvVaultPreparePrompt      = 9;
+static constexpr std::int32_t kDualKvVaultRestoreCheckpoint  = 10;
+static constexpr std::int32_t kDualKvVaultSaveCheckpoint     = 11;
+static constexpr std::uint32_t kDualMaxObserveBatch          = 4096u;
+static constexpr std::uint32_t kDualMaxSyncPages             = 240u;
+static constexpr std::uint32_t kDualMaxVaultPages            = 16384u;
+static constexpr std::uint32_t kDualMaxVaultCkptCandidates   = 32u;
 
 // Wire mode bits packed into upper 3 bits (0xE0) of `block_tokens` low byte (eff_bt occupies bits 0..4: 2..16):
 // Default (0x00) = Idle Lookahead OFF (proven faster: 2.39 vs 2.23 tok/step) + Auto Shortlist/Full LM Head!
@@ -2419,6 +2424,171 @@ public:
         return false;
 #else
         (void)pages; (void)n_pages; (void)limit_pos;
+        return false;
+#endif
+    }
+
+    // Plan B3: Send cumulative 128-bit page hashes `hashes16[0 .. n_hashes - 1]` to Tail and query Tail's
+    // matching restorable 1M NVMe Vault checkpoints `<= max_usable_pages` (returned descending in `out_tail_ckpts`).
+    bool kv_vault_prepare_prompt(
+        const void * hashes16,
+        std::uint32_t n_hashes,
+        std::uint32_t max_usable_pages,
+        std::vector<std::uint32_t> & out_tail_ckpts) noexcept
+    {
+        out_tail_ckpts.clear();
+#if !defined(_WIN32)
+        if (!hashes16 && n_hashes > 0u) return false;
+        const std::uint32_t send_n = std::min<std::uint32_t>(n_hashes, kDualMaxVaultPages);
+        try {
+            flush_prefill_pipeline();
+        } catch (...) {
+            return false;
+        }
+        clear_staged_draft();
+        std::lock_guard<std::mutex> lk(sock_mtx_);
+        for (int attempt = 0; attempt < 2; ++attempt) {
+            if (!drain_pending_dtail_locked()) close_locked();
+            if (!ensure_connected_locked()) return false;
+
+            const std::size_t pbytes = std::size_t(send_n) * 16ull;
+            DualRpcReqHeader req{};
+            req.magic         = kDualReqMagic;
+            req.cmd           = kDualCmdKvOp;
+            req.seq_no        = ++seq_no_;
+            req.payload_bytes = static_cast<std::uint32_t>(pbytes);
+            req.arg0          = kDualKvVaultPreparePrompt;
+            req.arg1          = static_cast<std::int32_t>(send_n);
+            req.arg2          = max_usable_pages;
+
+            bool sent_ok = false;
+            if (pbytes > 0u) {
+                struct iovec iov[2] = {
+                    { &req, sizeof(req) },
+                    { const_cast<void *>(hashes16), pbytes },
+                };
+                sent_ok = send_iov_exact(fd_, iov, 2);
+            } else {
+                sent_ok = send_all_exact(fd_, &req, sizeof(req));
+            }
+            DualRpcRespHeader resp{};
+            if (!sent_ok ||
+                !recv_all_exact(fd_, &resp, sizeof(resp)) ||
+                resp.magic != kDualRespMagic ||
+                resp.cmd != kDualCmdKvOp ||
+                resp.seq_no != req.seq_no ||
+                (resp.payload_bytes % sizeof(std::uint32_t)) != 0u ||
+                (resp.payload_bytes / sizeof(std::uint32_t)) > kDualMaxVaultCkptCandidates) {
+                close_locked();
+                continue;
+            }
+            const std::uint32_t n_ck = resp.payload_bytes / sizeof(std::uint32_t);
+            if (n_ck > 0u) {
+                out_tail_ckpts.resize(n_ck);
+                if (!recv_all_exact(fd_, out_tail_ckpts.data(), resp.payload_bytes)) {
+                    out_tail_ckpts.clear();
+                    close_locked();
+                    continue;
+                }
+            }
+            bytes_tx.fetch_add(sizeof(req) + pbytes, std::memory_order_relaxed);
+            bytes_rx.fetch_add(sizeof(resp) + resp.payload_bytes, std::memory_order_relaxed);
+            return resp.status == kDualStatusOk;
+        }
+        return false;
+#else
+        (void)hashes16; (void)n_hashes; (void)max_usable_pages;
+        return false;
+#endif
+    }
+
+    // Plan B2-B3: Atomically restore `target_pages` from Persistent 1M NVMe Vault on Tail AND Head in parallel!
+    bool kv_vault_restore_checkpoint(
+        std::uint32_t target_pages,
+        const std::function<bool()> & on_head_parallel = nullptr) noexcept
+    {
+#if !defined(_WIN32)
+        try {
+            flush_prefill_pipeline();
+        } catch (...) {
+            return false;
+        }
+        clear_staged_draft();
+        std::lock_guard<std::mutex> lk(sock_mtx_);
+        if (!drain_pending_dtail_locked()) close_locked();
+        if (!ensure_connected_locked()) return false;
+
+        DualRpcReqHeader req{};
+        req.magic  = kDualReqMagic;
+        req.cmd    = kDualCmdKvOp;
+        req.seq_no = ++seq_no_;
+        req.arg0   = kDualKvVaultRestoreCheckpoint;
+        req.arg1   = static_cast<std::int32_t>(target_pages);
+
+        if (!send_all_exact(fd_, &req, sizeof(req))) {
+            close_locked();
+            return false;
+        }
+        const bool head_ok = on_head_parallel ? on_head_parallel() : true;
+        DualRpcRespHeader resp{};
+        if (!recv_all_exact(fd_, &resp, sizeof(resp)) ||
+            resp.magic != kDualRespMagic ||
+            resp.cmd != kDualCmdKvOp ||
+            resp.seq_no != req.seq_no ||
+            resp.payload_bytes != 0u) {
+            close_locked();
+            return false;
+        }
+        bytes_tx.fetch_add(sizeof(req), std::memory_order_relaxed);
+        bytes_rx.fetch_add(sizeof(resp), std::memory_order_relaxed);
+        return head_ok && (resp.status == kDualStatusOk);
+#else
+        (void)target_pages; (void)on_head_parallel;
+        return false;
+#endif
+    }
+
+    // Plan B3: Atomically save `ckpt_pages` into Persistent 1M NVMe Vault on Tail (+ DFlash-2 KV) AND Head in parallel!
+    bool kv_vault_save_checkpoint(
+        std::uint32_t ckpt_pages,
+        const std::function<bool()> & on_head_parallel = nullptr) noexcept
+    {
+#if !defined(_WIN32)
+        try {
+            flush_prefill_pipeline();
+        } catch (...) {
+            return false;
+        }
+        std::lock_guard<std::mutex> lk(sock_mtx_);
+        if (!drain_pending_dtail_locked()) close_locked();
+        if (!ensure_connected_locked()) return false;
+
+        DualRpcReqHeader req{};
+        req.magic  = kDualReqMagic;
+        req.cmd    = kDualCmdKvOp;
+        req.seq_no = ++seq_no_;
+        req.arg0   = kDualKvVaultSaveCheckpoint;
+        req.arg1   = static_cast<std::int32_t>(ckpt_pages);
+
+        if (!send_all_exact(fd_, &req, sizeof(req))) {
+            close_locked();
+            return false;
+        }
+        const bool head_ok = on_head_parallel ? on_head_parallel() : true;
+        DualRpcRespHeader resp{};
+        if (!recv_all_exact(fd_, &resp, sizeof(resp)) ||
+            resp.magic != kDualRespMagic ||
+            resp.cmd != kDualCmdKvOp ||
+            resp.seq_no != req.seq_no ||
+            resp.payload_bytes != 0u) {
+            close_locked();
+            return false;
+        }
+        bytes_tx.fetch_add(sizeof(req), std::memory_order_relaxed);
+        bytes_rx.fetch_add(sizeof(resp), std::memory_order_relaxed);
+        return head_ok && (resp.status == kDualStatusOk);
+#else
+        (void)ckpt_pages; (void)on_head_parallel;
         return false;
 #endif
     }

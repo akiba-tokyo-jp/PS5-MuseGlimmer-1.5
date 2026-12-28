@@ -42,6 +42,8 @@ struct MockGpuKvBase {
     std::vector<int32_t>  cell_pos;
     std::vector<bool>     cell_used;
     uint32_t              v_head = 0u;
+    std::vector<uint8_t>  swa_blob;
+    int32_t               last_swa_trim_pos = -1;
 
     explicit MockGpuKvBase(uint32_t n_layers = kLayers)
         : nl(n_layers),
@@ -178,6 +180,27 @@ struct MockGpuKvBase {
             m->cell_pos[c0 + t]  = -1;
         }
         if (set_head) m->v_head = c0;
+        return true;
+    }
+
+    static size_t cb_get_swa_size(void * vctx) {
+        auto * m = static_cast<MockGpuKvBase *>(vctx);
+        return m->swa_blob.size();
+    }
+
+    static size_t cb_read_swa(void * vctx, void * dst, size_t cap) {
+        auto * m = static_cast<MockGpuKvBase *>(vctx);
+        if (!dst || cap < m->swa_blob.size()) return 0u;
+        if (!m->swa_blob.empty()) std::memcpy(dst, m->swa_blob.data(), m->swa_blob.size());
+        return m->swa_blob.size();
+    }
+
+    static bool cb_write_swa(void * vctx, const void * src, size_t nbytes, int32_t trim_pos) {
+        auto * m = static_cast<MockGpuKvBase *>(vctx);
+        if (!src || nbytes == 0u || trim_pos < 0) return false;
+        m->seq_rm_from(trim_pos);
+        m->swa_blob.assign(static_cast<const uint8_t *>(src), static_cast<const uint8_t *>(src) + nbytes);
+        m->last_swa_trim_pos = trim_pos;
         return true;
     }
 
@@ -471,6 +494,136 @@ int main(int argc, char ** argv) {
                     static_cast<unsigned long long>(pager.get_stats().ssd_tier_reads),
                     static_cast<unsigned long long>(st_1m.quest_total_us));
     }
+
+    // 6. Plan A3 + Plan B1-B3: Content-Addressable Persistent 1M NVMe KV Vault + `0444` Permission Adoption
+    //    + Cold-Reboot ~1s Lazy Restore + Bit-Exact SWA / DFlash-2 / Quest Top-K Needle Retrieval!
+    {
+        glimmer15::Glimmer1mKvBackendOps v_ops = ops;
+        v_ops.get_swa_size    = MockGpuKvBase::cb_get_swa_size;
+        v_ops.read_swa_state  = MockGpuKvBase::cb_read_swa;
+        v_ops.write_swa_state = MockGpuKvBase::cb_write_swa;
+
+        constexpr uint32_t kDocPages  = 640u;  // 40,960 tokens
+        constexpr uint32_t kCkptPages = 636u;  // 40,704 tokens (shared document prefix before trailing question!)
+        std::vector<int32_t> doc_tokens(kDocPages * kPageToks);
+        for (size_t i = 0u; i < doc_tokens.size(); ++i) {
+            doc_tokens[i] = static_cast<int32_t>((i * 2654435761ull) % 200000ull);
+        }
+        std::vector<uint8_t> expected_swa(131072u);
+        for (size_t i = 0u; i < expected_swa.size(); ++i) expected_swa[i] = static_cast<uint8_t>((i * 37u + 11u) & 0xFFu);
+        std::vector<uint8_t> expected_df2(4096u);
+        for (size_t i = 0u; i < expected_df2.size(); ++i) expected_df2[i] = static_cast<uint8_t>((i * 73u + 5u) & 0xFFu);
+
+        // Session 1 (Cold Ingestion -> Background Async Vault Persist + Checkpoint Save):
+        {
+            MockGpuKvBase gpu_s1(kLayers);
+            gpu_s1.swa_blob = expected_swa;
+            glimmer15::Glimmer1mTieredKvPager pager_s1;
+            pager_s1.configure(1048576u, 16384u, kLayers, kKRowBytes, kVRowBytes, ssd_dir, "vtest", v_ops, /*hot_ram_ring_pages=*/64u);
+
+            std::vector<glimmer15::PageHash128> hashes_s1;
+            glimmer15::Glimmer1mTieredKvPager::compute_page_hash_chain(doc_tokens.data(), doc_tokens.size(), hashes_s1);
+            assert(hashes_s1.size() == kDocPages);
+            pager_s1.set_prompt_page_hashes(hashes_s1.data(), hashes_s1.size());
+
+            for (uint32_t g_base = 0u; g_base < kDocPages; g_base += 8u) {
+                std::vector<uint8_t> chunk_inter;
+                chunk_inter.reserve(8u * size_t(kPageToks) * kLayers * (kKRowBytes + kVRowBytes));
+                for (uint32_t sub = 0u; sub < 8u; ++sub) {
+                    const uint32_t g = g_base + sub;
+                    const float * ndir = nullptr;
+                    for (int n = 0; n < 4; ++n) if (needle_pages[n] == g) ndir = needle_dirs[n];
+                    build_page_interleaved(g, ndir, inter_buf, canon_buf);
+                    chunk_inter.insert(chunk_inter.end(), inter_buf.begin(), inter_buf.end());
+                }
+                const int32_t p0 = static_cast<int32_t>(g_base * kPageToks);
+                assert(pager_s1.before_batch(&gpu_s1, p0, 512u));
+                assert(gpu_s1.insert_tokens(p0, 512u, chunk_inter.data()));
+                if (g_base + 8u == 640u) {
+                    // Note: save checkpoint at 636 pages (`40,704` tokens) even after streaming 640 pages!
+                    assert(pager_s1.save_vault_checkpoint(&gpu_s1, kCkptPages, expected_df2.data(), expected_df2.size()));
+                }
+            }
+            const auto st_v1 = pager_s1.get_stats();
+            assert(st_v1.async_io_jobs >= 632u);
+            assert(st_v1.vault_page_saves >= kCkptPages);
+            assert(st_v1.vault_ckpt_saves == 1u);
+            assert(st_v1.vault_checkpoints == 1u);
+            // Because Vault already persisted evicted pages asynchronously, duplicate `ssd_fd_` writes were skipped!
+            assert(st_v1.ssd_tier_writes == 0u);
+        }
+
+        // Simulate `glimmer15_mgr --normalize-perms` making persistent Vault files read-only (`0444`) inside `0777` `ssd_dir`!
+        assert(::chmod((ssd_dir + "/vault_1m_vtest_pages.bin").c_str(), 0444) == 0);
+        assert(::chmod((ssd_dir + "/vault_1m_vtest_qidx.bin").c_str(), 0444) == 0);
+        assert(::chmod((ssd_dir + "/vault_1m_vtest.idx").c_str(), 0444) == 0);
+
+        // Session 2 (Brand-New Process After Cold PS5 Reboot + Brand-New Trailing Question on Pages 636..639!):
+        {
+            std::vector<int32_t> doc_q2 = doc_tokens;
+            for (size_t i = size_t(kCkptPages) * kPageToks; i < doc_q2.size(); ++i) {
+                doc_q2[i] = static_cast<int32_t>(190000 + (i % 997)); // Completely new user question!
+            }
+
+            MockGpuKvBase gpu_reboot(kLayers);
+            glimmer15::Glimmer1mTieredKvPager pager_reboot;
+            pager_reboot.configure(1048576u, 16384u, kLayers, kKRowBytes, kVRowBytes, ssd_dir, "vtest", v_ops, /*hot_ram_ring_pages=*/64u);
+            assert(pager_reboot.get_stats().vault_checkpoints == 1u);
+            assert(pager_reboot.get_stats().vault_indexed_pages >= kCkptPages);
+
+            std::vector<glimmer15::PageHash128> hashes_q2;
+            glimmer15::Glimmer1mTieredKvPager::compute_page_hash_chain(doc_q2.data(), doc_q2.size(), hashes_q2);
+            pager_reboot.set_prompt_page_hashes(hashes_q2.data(), hashes_q2.size());
+
+            std::vector<uint32_t> restorable;
+            pager_reboot.query_vault_restorable_checkpoints(639u, restorable);
+            assert(restorable.size() == 1u && restorable[0] == kCkptPages);
+
+            std::vector<uint8_t> restored_df2;
+            assert(pager_reboot.restore_vault_checkpoint(&gpu_reboot, kCkptPages, &restored_df2));
+            assert(gpu_reboot.swa_blob == expected_swa);
+            assert(gpu_reboot.last_swa_trim_pos == static_cast<int32_t>(kCkptPages * kPageToks));
+            assert(restored_df2 == expected_df2);
+            assert(pager_reboot.is_paging_active());
+
+            // Verify `[0..239]` Resident Pool is 100% hole-free immediately after lazy restore
+            {
+                int32_t sp0[kFrames]{};
+                uint8_t scnt[kFrames]{};
+                MockGpuKvBase::cb_scan_frames(&gpu_reboot, sp0, scnt);
+                for (uint32_t f = 0u; f < 240u; ++f) assert(scnt[f] == kPageToks);
+                for (uint32_t f = 240u; f < kFrames; ++f) assert(scnt[f] == 0u);
+            }
+
+            // Append 4 new pages (`636..639`) of the new question and save a second checkpoint at `640` pages
+            // (verifying `open_rw_adopt_0777` seamlessly adopts the `0444` files for R/W without losing any data!).
+            for (uint32_t g = kCkptPages; g < kDocPages; ++g) {
+                build_page_interleaved(g + 1000u, nullptr, inter_buf, canon_buf);
+                const int32_t p0 = static_cast<int32_t>(g * kPageToks);
+                assert(pager_reboot.before_batch(&gpu_reboot, p0, kPageToks));
+                assert(gpu_reboot.insert_tokens(p0, kPageToks, inter_buf.data()));
+            }
+            assert(pager_reboot.save_vault_checkpoint(&gpu_reboot, kDocPages, expected_df2.data(), expected_df2.size()));
+
+            // Run Quest Top-K retrieval against the lazy-restored Vault and verify all 4 needles + Neighbor Halo 96
+            // are pulled on-demand from `vault_1m_vtest_pages.bin` and match BIT-FOR-BIT!
+            const uint32_t sw_v = pager_reboot.retrieve_and_swap_topk(&gpu_reboot, kDocPages * kPageToks, q_cap.data(), kLayers, kQToks);
+            assert(sw_v > 0u);
+            for (uint32_t pg : must_have) {
+                const int32_t rf = pager_reboot.get_page_resident_frame(pg);
+                assert(rf >= 4 && rf < 240);
+                assert(MockGpuKvBase::cb_read_frame(&gpu_reboot, static_cast<uint32_t>(rf), readback.data(), kPageBytes));
+                assert(readback == expected_frames[pg]);
+            }
+            const auto st_v2 = pager_reboot.get_stats();
+            assert(st_v2.vault_ckpt_hits == 1u);
+            assert(st_v2.vault_last_restored_tokens == kCkptPages * kPageToks);
+            std::printf("OK_1M_VAULT restored_toks=%u restore_us=%llu swapped=%u\n",
+                        st_v2.vault_last_restored_tokens,
+                        static_cast<unsigned long long>(st_v2.vault_last_restore_us),
+                        sw_v);
+        }
+    }
     return 0;
 }
 """
@@ -503,6 +656,7 @@ class TestGlimmer15TieredKv1m(unittest.TestCase):
                 "-Wall",
                 "-Wextra",
                 "-Werror",
+                "-pthread",
                 "-I",
                 str(HEADER_PATH.parent),
                 str(cpp_file),
@@ -515,6 +669,7 @@ class TestGlimmer15TieredKv1m(unittest.TestCase):
             run = subprocess.run([str(bin_file), str(ssd_dir)], env=env, capture_output=True, text=True, timeout=60)
             self.assertEqual(run.returncode, 0, f"Harness failed:\nSTDOUT:\n{run.stdout}\nSTDERR:\n{run.stderr}")
             self.assertIn("OK_1M_PAGER", run.stdout)
+            self.assertIn("OK_1M_VAULT", run.stdout)
 
 
 if __name__ == "__main__":

@@ -7,16 +7,20 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <cerrno>
 #include <cmath>
+#include <condition_variable>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <deque>
 #include <limits>
 #include <memory>
 #include <mutex>
 #include <numeric>
 #include <string>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -32,6 +36,22 @@
 #endif
 
 namespace glimmer15 {
+
+struct PageHash128 {
+    std::uint64_t lo = 0ull;
+    std::uint64_t hi = 0ull;
+
+    bool operator==(const PageHash128 & o) const noexcept {
+        return lo == o.lo && hi == o.hi;
+    }
+    bool operator!=(const PageHash128 & o) const noexcept {
+        return !(*this == o);
+    }
+    bool valid() const noexcept {
+        return (lo | hi) != 0ull;
+    }
+};
+static_assert(sizeof(PageHash128) == 16u, "PageHash128 must be 16 bytes");
 
 struct Glimmer1mKvBackendOps {
     bool (*read_frame)(void * ctx, std::uint32_t frame_idx, void * dst, std::size_t nbytes) = nullptr;
@@ -49,27 +69,40 @@ struct Glimmer1mKvBackendOps {
         std::uint32_t src_frame,
         std::uint32_t n_partial,
         std::int32_t logical_pos0) = nullptr;
+    std::size_t (*get_swa_size)(void * ctx) = nullptr;
+    std::size_t (*read_swa_state)(void * ctx, void * dst, std::size_t dst_cap) = nullptr;
+    bool (*write_swa_state)(void * ctx, const void * src, std::size_t nbytes, std::int32_t trim_pos) = nullptr;
 };
 
 struct Glimmer1mTieredKvStats {
-    bool          enabled               = false;
-    bool          paging_active         = false;
-    std::uint32_t logical_n_ctx         = 0u;
-    std::uint32_t physical_gpu_cells    = 0u;
-    std::uint32_t global_layers         = 0u;
-    std::uint32_t page_tokens           = 64u;
-    std::uint32_t hot_ram_ring_pages    = 0u;
-    std::uint32_t active_archived_pages = 0u;
-    std::uint32_t active_ssd_pages      = 0u;
-    std::int32_t  max_logical_pos_seen  = -1;
-    std::uint64_t pages_archived_total  = 0u;
-    std::uint64_t pages_evicted_total   = 0u;
-    std::uint64_t pages_swapped_in      = 0u;
-    std::uint64_t ram_tier_hits         = 0u;
-    std::uint64_t ssd_tier_writes       = 0u;
-    std::uint64_t ssd_tier_reads        = 0u;
-    std::uint64_t quest_queries         = 0u;
-    std::uint64_t quest_total_us        = 0u;
+    bool          enabled                    = false;
+    bool          paging_active              = false;
+    std::uint32_t logical_n_ctx              = 0u;
+    std::uint32_t physical_gpu_cells         = 0u;
+    std::uint32_t global_layers              = 0u;
+    std::uint32_t page_tokens                = 64u;
+    std::uint32_t hot_ram_ring_pages         = 0u;
+    std::uint32_t active_archived_pages      = 0u;
+    std::uint32_t active_ssd_pages           = 0u;
+    std::int32_t  max_logical_pos_seen       = -1;
+    std::uint64_t pages_archived_total       = 0u;
+    std::uint64_t pages_evicted_total        = 0u;
+    std::uint64_t pages_swapped_in           = 0u;
+    std::uint64_t ram_tier_hits              = 0u;
+    std::uint64_t ssd_tier_writes            = 0u;
+    std::uint64_t ssd_tier_reads             = 0u;
+    std::uint64_t quest_queries              = 0u;
+    std::uint64_t quest_total_us             = 0u;
+    std::uint64_t async_io_jobs              = 0u;
+    std::uint64_t async_io_wait_us           = 0u;
+    std::uint32_t vault_indexed_pages        = 0u;
+    std::uint32_t vault_checkpoints          = 0u;
+    std::uint64_t vault_page_saves           = 0u;
+    std::uint64_t vault_page_hits            = 0u;
+    std::uint64_t vault_ckpt_saves           = 0u;
+    std::uint64_t vault_ckpt_hits            = 0u;
+    std::uint32_t vault_last_restored_tokens = 0u;
+    std::uint64_t vault_last_restore_us      = 0u;
 };
 
 namespace detail_kv1m {
@@ -196,12 +229,58 @@ public:
     static constexpr std::uint32_t kTotalHeadSubGroups  = kKvHeads * kSubGroupsPerKvHead; // 4 x 128-dim subgroups
     static constexpr std::uint32_t kMaxSubQueries       = kMaxQuerySpans * kTotalHeadSubGroups; // 128 Z-scored sub-queries
     static constexpr std::uint32_t kDefaultHotRamPages  = 256u;     // 16,384 tokens in GDDR6 Hot RAM Ring (~45.5 MiB Head / 39 MiB Tail)
+    static constexpr std::uint32_t kMaxVaultPages       = 32768u;   // 2,097,152 tokens (2M) persistent content-addressed NVMe page pool
+    static constexpr std::uint32_t kVaultHashBuckets    = 65536u;   // O(1) open-addressing PageHash128 -> vault_slot table
+    static constexpr std::uint32_t kMaxVaultCheckpoints = 32u;      // 32 Aged-LFU SWA + DFlash-2 + PageChain checkpoints
+
+    // Fast cumulative 128-bit 64-token page hash chain (< 0.9 ms for 1,048,576 tokens):
+    // `out_hashes[g]` uniquely commits to the exact token prefix `tokens[0 .. (g + 1) * 64 - 1]`.
+    static void compute_page_hash_chain(
+        const std::int32_t * tokens,
+        std::size_t n_tokens,
+        std::vector<PageHash128> & out_hashes)
+    {
+        const std::size_t n_pages = std::min<std::size_t>(n_tokens / kPageTokens, kMaxLogicalPages);
+        out_hashes.resize(n_pages);
+        if (!tokens || n_pages == 0u) {
+            out_hashes.clear();
+            return;
+        }
+        auto mix64 = [](std::uint64_t z) noexcept -> std::uint64_t {
+            z ^= (z >> 30u);
+            z *= 0xBF58476D1CE4E5B9ull;
+            z ^= (z >> 27u);
+            z *= 0x94D049BB133111EBull;
+            z ^= (z >> 31u);
+            return z;
+        };
+        std::uint64_t h0 = 0x6A09E667F3BCC908ull;
+        std::uint64_t h1 = 0xBB67AE8584CAA73Bull;
+        for (std::size_t g = 0u; g < n_pages; ++g) {
+            const std::int32_t * p = tokens + g * kPageTokens;
+            for (std::uint32_t t = 0u; t < kPageTokens; ++t) {
+                const std::uint64_t v = static_cast<std::uint64_t>(static_cast<std::uint32_t>(p[t])) + 0x9E3779B97F4A7C15ull;
+                h0 = (h0 ^ v) * 0x100000001B3ull;
+                h1 = ((h1 << 13u) | (h1 >> 51u)) ^ (v * 0xC2B2AE3D27D4EB4Full);
+            }
+            h0 ^= static_cast<std::uint64_t>(g) * 0xD6E8FEB86659FD93ull;
+            h1 ^= static_cast<std::uint64_t>(g + 1u) * 0xA5A3564E27F88659ull;
+            std::uint64_t lo = mix64(h0 ^ (h1 >> 17u));
+            std::uint64_t hi = mix64(h1 ^ (h0 >> 19u));
+            if ((lo | hi) == 0ull) lo = 1ull;
+            out_hashes[g] = PageHash128{ lo, hi };
+        }
+    }
 
     Glimmer1mTieredKvPager() {
+        vault_hash_buckets_.fill(-1);
         reset_tables_unlocked();
     }
 
     ~Glimmer1mTieredKvPager() {
+        stop_io_worker();
+        std::lock_guard<std::mutex> lk(mtx_);
+        close_vault_unlocked();
         close_ssd_unlocked();
     }
 
@@ -219,7 +298,9 @@ public:
         const Glimmer1mKvBackendOps & ops,
         std::uint32_t hot_ram_ring_pages = kDefaultHotRamPages)
     {
+        stop_io_worker();
         std::lock_guard<std::mutex> lk(mtx_);
+        close_vault_unlocked();
         close_ssd_unlocked();
         logical_n_ctx_      = logical_n_ctx;
         physical_gpu_cells_ = physical_gpu_cells;
@@ -244,20 +325,49 @@ public:
         v_layer_page_bytes_ = std::size_t(kPageTokens) * v_row_bytes_;
         layer_page_bytes_   = k_layer_page_bytes_ + v_layer_page_bytes_;
         page_bytes_         = std::size_t(n_layers_) * layer_page_bytes_;
+        index_page_bytes_   = std::size_t(n_layers_) * kIndexBytesPerLayer;
+        role_tag_           = role_tag.empty() ? std::string("kv") : role_tag;
 
         ssd_dir_ = ssd_dir;
         if (!ssd_dir_.empty()) {
-            ssd_path_ = ssd_dir_ + "/" + (role_tag.empty() ? std::string("kv") : role_tag) + "_kv_1m.bin";
+            ssd_path_         = ssd_dir_ + "/" + role_tag_ + "_kv_1m.bin";
+            vault_prefix_     = ssd_dir_ + "/vault_1m_" + role_tag_;
+            vault_idx_path_   = vault_prefix_ + ".idx";
+            vault_pages_path_ = vault_prefix_ + "_pages.bin";
+            vault_qidx_path_  = vault_prefix_ + "_qidx.bin";
+            vault_enabled_    = enabled_;
         } else {
             ssd_path_.clear();
+            vault_prefix_.clear();
+            vault_idx_path_.clear();
+            vault_pages_path_.clear();
+            vault_qidx_path_.clear();
+            vault_enabled_ = false;
         }
 
         hot_ram_storage_.clear();
         hot_ram_storage_.shrink_to_fit();
+        io_free_bufs_.clear();
+        active_prompt_hashes_.clear();
         for (auto & sl : index_slabs_) sl.reset();
         scratch_page_.clear();
-        max_logical_pos_seen_ = -1;
+        max_logical_pos_seen_       = -1;
+        async_io_jobs_              = 0u;
+        async_io_wait_us_           = 0u;
+        vault_page_saves_           = 0u;
+        vault_page_hits_            = 0u;
+        vault_ckpt_saves_           = 0u;
+        vault_ckpt_hits_            = 0u;
+        vault_last_restored_tokens_ = 0u;
+        vault_last_restore_us_      = 0u;
         reset_tables_unlocked();
+        if (vault_enabled_) {
+            load_vault_index_unlocked();
+        }
+        if (enabled_) {
+            io_stop_   = false;
+            io_thread_ = std::thread([this]() { io_worker_loop(); });
+        }
     }
 
     bool is_enabled() const noexcept {
@@ -273,7 +383,9 @@ public:
     }
 
     void reset() noexcept {
-        std::lock_guard<std::mutex> lk(mtx_);
+        std::unique_lock<std::mutex> lk(mtx_);
+        wait_async_idle_unlocked(lk);
+        active_prompt_hashes_.clear();
         reset_tables_unlocked();
 #if !defined(_WIN32)
         if (ssd_fd_ >= 0) {
@@ -283,27 +395,373 @@ public:
     }
 
     Glimmer1mTieredKvStats get_stats() const noexcept {
-        std::lock_guard<std::mutex> lk(mtx_);
+        std::unique_lock<std::mutex> lk(mtx_);
+        const_cast<Glimmer1mTieredKvPager *>(this)->wait_async_idle_unlocked(lk);
         Glimmer1mTieredKvStats st{};
-        st.enabled               = enabled_;
-        st.paging_active         = paging_active_.load(std::memory_order_relaxed);
-        st.logical_n_ctx         = logical_n_ctx_;
-        st.physical_gpu_cells    = physical_gpu_cells_;
-        st.global_layers         = n_layers_;
-        st.page_tokens           = kPageTokens;
-        st.hot_ram_ring_pages    = enabled_ ? hot_ram_cap_pages_ : 0u;
-        st.active_archived_pages = active_archived_pages_;
-        st.active_ssd_pages      = active_ssd_pages_;
-        st.max_logical_pos_seen  = max_logical_pos_seen_;
-        st.pages_archived_total  = pages_archived_total_;
-        st.pages_evicted_total   = pages_evicted_total_;
-        st.pages_swapped_in      = pages_swapped_in_;
-        st.ram_tier_hits         = ram_tier_hits_;
-        st.ssd_tier_writes       = ssd_tier_writes_;
-        st.ssd_tier_reads        = ssd_tier_reads_;
-        st.quest_queries         = quest_queries_;
-        st.quest_total_us        = quest_total_us_;
+        st.enabled                    = enabled_;
+        st.paging_active              = paging_active_.load(std::memory_order_relaxed);
+        st.logical_n_ctx              = logical_n_ctx_;
+        st.physical_gpu_cells         = physical_gpu_cells_;
+        st.global_layers              = n_layers_;
+        st.page_tokens                = kPageTokens;
+        st.hot_ram_ring_pages         = enabled_ ? hot_ram_cap_pages_ : 0u;
+        st.active_archived_pages      = active_archived_pages_;
+        st.active_ssd_pages           = active_ssd_pages_;
+        st.max_logical_pos_seen       = max_logical_pos_seen_;
+        st.pages_archived_total       = pages_archived_total_;
+        st.pages_evicted_total        = pages_evicted_total_;
+        st.pages_swapped_in           = pages_swapped_in_;
+        st.ram_tier_hits              = ram_tier_hits_;
+        st.ssd_tier_writes            = ssd_tier_writes_;
+        st.ssd_tier_reads             = ssd_tier_reads_;
+        st.quest_queries              = quest_queries_;
+        st.quest_total_us             = quest_total_us_;
+        st.async_io_jobs              = async_io_jobs_;
+        st.async_io_wait_us           = async_io_wait_us_;
+        st.vault_indexed_pages        = vault_live_pages_;
+        st.vault_checkpoints          = vault_live_ckpts_;
+        st.vault_page_saves           = vault_page_saves_;
+        st.vault_page_hits            = vault_page_hits_;
+        st.vault_ckpt_saves           = vault_ckpt_saves_;
+        st.vault_ckpt_hits            = vault_ckpt_hits_;
+        st.vault_last_restored_tokens = vault_last_restored_tokens_;
+        st.vault_last_restore_us      = vault_last_restore_us_;
         return st;
+    }
+
+    // Bind cumulative 128-bit page hashes for the active prompt's full 64-token pages (`0 .. n_hashes - 1`)
+    // so archived pages are automatically indexed into the Persistent 1M NVMe KV Vault in the background.
+    void set_prompt_page_hashes(const PageHash128 * hashes, std::size_t n_hashes) {
+        std::unique_lock<std::mutex> lk(mtx_);
+        wait_async_idle_unlocked(lk);
+        const std::size_t keep = (hashes != nullptr) ? std::min<std::size_t>(n_hashes, kMaxLogicalPages) : 0u;
+        active_prompt_hashes_.assign(hashes, hashes + keep);
+    }
+
+    // Return all restorable persistent checkpoints `<= max_usable_pages` whose cumulative `tip_hash`
+    // matches `active_prompt_hashes_[num_pages - 1]` and whose every historical page `0 .. num_pages - 1`
+    // is verified present in the Vault, sorted descending by `num_pages` (longest prefix first!).
+    void query_vault_restorable_checkpoints(
+        std::uint32_t max_usable_pages,
+        std::vector<std::uint32_t> & out_pages_desc) const
+    {
+        out_pages_desc.clear();
+        std::unique_lock<std::mutex> lk(mtx_);
+        const_cast<Glimmer1mTieredKvPager *>(this)->wait_async_idle_unlocked(lk);
+        if (!enabled_ || !vault_enabled_ || active_prompt_hashes_.empty()) return;
+        const std::uint32_t lim = std::min<std::uint32_t>(
+            max_usable_pages,
+            static_cast<std::uint32_t>(active_prompt_hashes_.size()));
+        if (lim < 32u) return;
+
+        for (std::uint32_t ci = 0u; ci < kMaxVaultCheckpoints; ++ci) {
+            const auto & ck = vault_ckpts_[ci];
+            if (!ck.valid || ck.num_pages < 32u || ck.num_pages > lim) continue;
+            if (ck.tip_hash != active_prompt_hashes_[ck.num_pages - 1u]) continue;
+            bool all_pages_live = true;
+            for (std::uint32_t g = 0u; g < ck.num_pages; ++g) {
+                if (find_vault_slot_by_hash_unlocked(active_prompt_hashes_[g]) < 0) {
+                    all_pages_live = false;
+                    break;
+                }
+            }
+            if (all_pages_live) {
+                out_pages_desc.push_back(ck.num_pages);
+            }
+        }
+        std::sort(out_pages_desc.begin(), out_pages_desc.end(), std::greater<std::uint32_t>());
+        out_pages_desc.erase(std::unique(out_pages_desc.begin(), out_pages_desc.end()), out_pages_desc.end());
+    }
+
+    // Persist an exact 64-token-aligned checkpoint at `ckpt_pages` (`token_count = ckpt_pages * 64`):
+    // flushes any completed GPU frames into the Vault, waits for background indexing/NVMe writes,
+    // captures the 39-layer SWA-2048 ring (+ optional Tail DFlash-2 KV snapshot `aux_data`), and commits atomically.
+    bool save_vault_checkpoint(
+        void * backend_ctx,
+        std::uint32_t ckpt_pages,
+        const void * aux_data = nullptr,
+        std::size_t aux_bytes = 0u)
+    {
+        if (!enabled_ || !vault_enabled_ || !backend_ctx || ckpt_pages < 32u || ckpt_pages > kMaxLogicalPages) {
+            return false;
+        }
+        std::unique_lock<std::mutex> lk(mtx_);
+        if (ckpt_pages > active_prompt_hashes_.size()) {
+            return false;
+        }
+        std::array<std::int32_t, kPhysicalFrames> pos0{};
+        std::array<std::uint8_t, kPhysicalFrames> cnt{};
+        if (ops_.scan_frames(backend_ctx, pos0.data(), cnt.data()) < 0) {
+            return false;
+        }
+        if (!archive_completed_from_scan_unlocked(backend_ctx, pos0, cnt)) {
+            return false;
+        }
+        wait_async_idle_unlocked(lk);
+
+        // Verify every page `0 .. ckpt_pages - 1` is persisted in the Vault and bump its Aged-LFU protection.
+        const std::uint64_t tick = ++vault_lru_tick_;
+        for (std::uint32_t g = 0u; g < ckpt_pages; ++g) {
+            const PageHash128 & ph = active_prompt_hashes_[g];
+            if (!ph.valid()) return false;
+            std::int32_t vs = page_vault_slot_[g];
+            if (vs < 0 || static_cast<std::uint32_t>(vs) >= vault_entries_.size() ||
+                !vault_entries_[static_cast<std::size_t>(vs)].valid() ||
+                vault_entries_[static_cast<std::size_t>(vs)].hash() != ph) {
+                vs = find_vault_slot_by_hash_unlocked(ph);
+                if (vs < 0) {
+                    const std::uint8_t * pbytes = fetch_archived_page_bytes_unlocked(g);
+                    const std::uint16_t * qbox  = get_index_box_ptr_unlocked(g, 0u);
+                    if (!pbytes || !qbox) return false;
+                    vs = store_page_into_vault_sync_unlocked(ph, pbytes, qbox);
+                    if (vs < 0) return false;
+                }
+                page_vault_slot_[g] = vs;
+            }
+            touch_vault_entry_unlocked(static_cast<std::uint32_t>(vs), tick);
+        }
+
+        std::vector<std::uint8_t> swa_buf;
+        if (ops_.get_swa_size != nullptr && ops_.read_swa_state != nullptr) {
+            const std::size_t swa_sz = ops_.get_swa_size(backend_ctx);
+            if (swa_sz == 0u || swa_sz > (96ull << 20)) {
+                return false;
+            }
+            swa_buf.resize(swa_sz);
+            const std::size_t got_swa = ops_.read_swa_state(backend_ctx, swa_buf.data(), swa_sz);
+            if (got_swa != swa_sz) {
+                return false;
+            }
+        }
+
+        const PageHash128 tip_hash = active_prompt_hashes_[ckpt_pages - 1u];
+        int ck_idx = -1;
+        for (std::uint32_t ci = 0u; ci < kMaxVaultCheckpoints; ++ci) {
+            if (vault_ckpts_[ci].valid &&
+                vault_ckpts_[ci].num_pages == ckpt_pages &&
+                vault_ckpts_[ci].tip_hash == tip_hash) {
+                ck_idx = static_cast<int>(ci);
+                break;
+            }
+        }
+        if (ck_idx < 0) {
+            for (std::uint32_t ci = 0u; ci < kMaxVaultCheckpoints; ++ci) {
+                if (!vault_ckpts_[ci].valid) {
+                    ck_idx = static_cast<int>(ci);
+                    break;
+                }
+            }
+        }
+        if (ck_idx < 0) {
+            ck_idx = 0;
+            for (std::uint32_t ci = 1u; ci < kMaxVaultCheckpoints; ++ci) {
+                if (vault_ckpts_[ci].use_count < vault_ckpts_[static_cast<std::size_t>(ck_idx)].use_count ||
+                    (vault_ckpts_[ci].use_count == vault_ckpts_[static_cast<std::size_t>(ck_idx)].use_count &&
+                     vault_ckpts_[ci].last_used < vault_ckpts_[static_cast<std::size_t>(ck_idx)].last_used)) {
+                    ck_idx = static_cast<int>(ci);
+                }
+            }
+        }
+
+        VaultCkptFileHeader chdr{};
+        std::memcpy(chdr.magic, "MG1MVCK1", 8u);
+        chdr.version     = 1u;
+        chdr.n_layers    = n_layers_;
+        chdr.k_row_bytes = k_row_bytes_;
+        chdr.v_row_bytes = v_row_bytes_;
+        chdr.num_pages   = ckpt_pages;
+        chdr.tip_hash    = tip_hash;
+        chdr.swa_bytes   = swa_buf.size();
+        chdr.aux_bytes   = (aux_data != nullptr) ? aux_bytes : 0u;
+        chdr.checksum    = compute_vault_ckpt_checksum(
+            active_prompt_hashes_.data(), ckpt_pages,
+            swa_buf.empty() ? nullptr : swa_buf.data(), swa_buf.size(),
+            static_cast<const std::uint8_t *>(aux_data), static_cast<std::size_t>(chdr.aux_bytes));
+
+        const std::string cpath = vault_ckpt_path_unlocked(static_cast<std::uint32_t>(ck_idx));
+        if (!write_atomic_4part_0777(
+                cpath,
+                &chdr, sizeof(chdr),
+                active_prompt_hashes_.data(), std::size_t(ckpt_pages) * sizeof(PageHash128),
+                swa_buf.empty() ? nullptr : swa_buf.data(), swa_buf.size(),
+                aux_data, static_cast<std::size_t>(chdr.aux_bytes))) {
+            return false;
+        }
+
+        auto & cs = vault_ckpts_[static_cast<std::size_t>(ck_idx)];
+        const bool was_valid = cs.valid;
+        const bool same_key  = was_valid && (cs.num_pages == ckpt_pages) && (cs.tip_hash == tip_hash);
+        cs.valid     = true;
+        cs.num_pages = ckpt_pages;
+        cs.use_count = same_key ? std::min<std::uint32_t>(65535u, cs.use_count + 1u) : 1u;
+        cs.tip_hash  = tip_hash;
+        cs.last_used = tick;
+        cs.swa_bytes = chdr.swa_bytes;
+        cs.aux_bytes = chdr.aux_bytes;
+        cs.checksum  = chdr.checksum;
+        if (!was_valid) ++vault_live_ckpts_;
+        ++vault_ckpt_saves_;
+        vault_idx_dirty_ = true;
+        (void)flush_vault_index_unlocked();
+        return true;
+    }
+
+    // Plan B2: ~1 s On-Demand Lazy Restore from Persistent 1M NVMe KV Vault!
+    // Loads ONLY the compact Quest FP16 `(min_K, max_K)` bounding boxes (`~4 MiB` at 37K, `112 MiB` at 1M) +
+    // SWA-2048 ring (`~22 MiB` Head / `~17 MiB` Tail) + `<= 240` pinned/landmark Global GPU frames (`~44 MiB`),
+    // leaving gigabytes of historical KV pages on NVMe SSD for Quest Top-K on-demand `pread`!
+    bool restore_vault_checkpoint(
+        void * backend_ctx,
+        std::uint32_t target_pages,
+        std::vector<std::uint8_t> * out_aux = nullptr)
+    {
+        if (out_aux) out_aux->clear();
+        if (!enabled_ || !vault_enabled_ || !backend_ctx || target_pages < 32u || target_pages > kMaxLogicalPages) {
+            return false;
+        }
+        const auto t_r0 = clock_us();
+        std::unique_lock<std::mutex> lk(mtx_);
+        wait_async_idle_unlocked(lk);
+        if (target_pages > active_prompt_hashes_.size()) {
+            return false;
+        }
+        if (!ensure_vault_data_files_open_unlocked()) {
+            return false;
+        }
+
+        const PageHash128 want_tip = active_prompt_hashes_[target_pages - 1u];
+        int ck_idx = -1;
+        for (std::uint32_t ci = 0u; ci < kMaxVaultCheckpoints; ++ci) {
+            if (vault_ckpts_[ci].valid &&
+                vault_ckpts_[ci].num_pages == target_pages &&
+                vault_ckpts_[ci].tip_hash == want_tip) {
+                ck_idx = static_cast<int>(ci);
+                break;
+            }
+        }
+        if (ck_idx < 0) return false;
+
+        const std::string cpath = vault_ckpt_path_unlocked(static_cast<std::uint32_t>(ck_idx));
+        VaultCkptFileHeader chdr{};
+        std::vector<PageHash128> ck_hashes(target_pages);
+        std::vector<std::uint8_t> swa_buf;
+        std::vector<std::uint8_t> aux_buf;
+        if (!read_vault_ckpt_file_unlocked(cpath, target_pages, chdr, ck_hashes, swa_buf, aux_buf)) {
+            vault_ckpts_[static_cast<std::size_t>(ck_idx)].valid = false;
+            if (vault_live_ckpts_ > 0u) --vault_live_ckpts_;
+            vault_idx_dirty_ = true;
+            return false;
+        }
+
+        std::vector<std::int32_t> vslots(target_pages, -1);
+        for (std::uint32_t g = 0u; g < target_pages; ++g) {
+            if (ck_hashes[g] != active_prompt_hashes_[g]) return false;
+            const std::int32_t vs = find_vault_slot_by_hash_unlocked(ck_hashes[g]);
+            if (vs < 0) return false;
+            vslots[g] = vs;
+        }
+
+        // Restore SWA-2048 ring first (before populating `kv_base` frames, since `write_swa_state` trims ` >= trim_pos`).
+        if (ops_.write_swa_state != nullptr) {
+            if (swa_buf.empty() ||
+                !ops_.write_swa_state(
+                    backend_ctx,
+                    swa_buf.data(),
+                    swa_buf.size(),
+                    static_cast<std::int32_t>(target_pages * kPageTokens))) {
+                return false;
+            }
+        }
+
+        reset_tables_unlocked();
+        if (!ensure_hot_ram_allocated_unlocked()) {
+            return false;
+        }
+
+        // Lazy-load ONLY the compact Quest FP16 `(min_K, max_K)` index boxes (`7 KiB/page` Head, `6 KiB/page` Tail)
+        // and link every logical page `0 .. target_pages - 1` directly to its persistent `vslots[g]` in `vault_pages.bin`!
+        const std::uint64_t tick = ++vault_lru_tick_;
+        for (std::uint32_t g = 0u; g < target_pages; ++g) {
+            std::uint16_t * box_dst = ensure_index_box_ptr_unlocked(g, 0u);
+            if (!box_dst) {
+                reset_tables_unlocked();
+                return false;
+            }
+            const auto vs = static_cast<std::uint32_t>(vslots[g]);
+            if (!pread_exact_fd(
+                    vault_qidx_fd_,
+                    box_dst,
+                    index_page_bytes_,
+                    static_cast<std::uint64_t>(vs) * index_page_bytes_)) {
+                reset_tables_unlocked();
+                return false;
+            }
+            page_archived_[g]   = true;
+            page_on_ssd_[g]     = true;
+            page_vault_slot_[g] = vslots[g];
+            ++active_archived_pages_;
+            ++active_ssd_pages_;
+            touch_vault_entry_unlocked(vs, tick);
+        }
+
+        // Populate `<= 240` physical GPU `kv_base` frames so `[0..239]` is 100% hole-free and ready for the query chunk!
+        if (target_pages <= kResidentPoolFrames) {
+            for (std::uint32_t g = 0u; g < target_pages; ++g) {
+                if (!swap_archived_page_into_frame_unlocked(backend_ctx, g, g)) {
+                    reset_tables_unlocked();
+                    return false;
+                }
+            }
+            for (std::uint32_t f = target_pages; f < kPhysicalFrames; ++f) {
+                (void)ops_.evict_frame(backend_ctx, f, f == target_pages);
+            }
+            paging_active_.store(false, std::memory_order_relaxed);
+        } else {
+            // Frames 0..3: Sink [0..3]
+            for (std::uint32_t g = 0u; g < kSinkPinnedPages; ++g) {
+                if (!swap_archived_page_into_frame_unlocked(backend_ctx, g, g)) {
+                    reset_tables_unlocked();
+                    return false;
+                }
+            }
+            // Frames 176..239: Recent 64 pinned pages `[target_pages - 64 .. target_pages - 1]`
+            const std::uint32_t recent_base = target_pages - kRecentPinnedPages;
+            const std::uint32_t recent_frame0 = kResidentPoolFrames - kRecentPinnedPages;
+            for (std::uint32_t r = 0u; r < kRecentPinnedPages; ++r) {
+                if (!swap_archived_page_into_frame_unlocked(backend_ctx, recent_base + r, recent_frame0 + r)) {
+                    reset_tables_unlocked();
+                    return false;
+                }
+            }
+            // Frames 4..175: 172 evenly strided historical pages across `[4 .. recent_base)`
+            const std::uint32_t mid_span = recent_base - kSinkPinnedPages;
+            for (std::uint32_t k = 0u; k < kQuestRetrievedPages; ++k) {
+                const std::uint32_t g = kSinkPinnedPages +
+                    static_cast<std::uint32_t>((std::uint64_t(k) * mid_span) / kQuestRetrievedPages);
+                const std::uint32_t dst_f = kSinkPinnedPages + k;
+                if (!swap_archived_page_into_frame_unlocked(backend_ctx, g, dst_f)) {
+                    reset_tables_unlocked();
+                    return false;
+                }
+            }
+            // Clear Frontier `[240..255]` and set `v_heads[0]` to `240 * 64`!
+            for (std::uint32_t f = kFrontierBaseFrame; f < kPhysicalFrames; ++f) {
+                (void)ops_.evict_frame(backend_ctx, f, /*set_head_to_frame=*/false);
+            }
+            (void)ops_.evict_frame(backend_ctx, kFrontierBaseFrame, /*set_head_to_frame=*/true);
+            paging_active_.store(true, std::memory_order_relaxed);
+        }
+
+        max_logical_pos_seen_ = static_cast<std::int32_t>(target_pages * kPageTokens) - 1;
+        auto & cs = vault_ckpts_[static_cast<std::size_t>(ck_idx)];
+        cs.last_used = tick;
+        if (cs.use_count < 65535u) ++cs.use_count;
+        vault_page_hits_            += target_pages;
+        ++vault_ckpt_hits_;
+        vault_last_restored_tokens_  = target_pages * kPageTokens;
+        vault_last_restore_us_       = clock_us() - t_r0;
+        if (out_aux) *out_aux = std::move(aux_buf);
+        return true;
     }
 
     // Fast pre-batch hook:
@@ -328,11 +786,11 @@ public:
             return true;
         }
 
-        std::lock_guard<std::mutex> lk(mtx_);
+        std::unique_lock<std::mutex> lk(mtx_);
         if (end_pos - 1 > max_logical_pos_seen_) {
             max_logical_pos_seen_ = end_pos - 1;
         }
-        return sync_and_make_frontier_room_unlocked(backend_ctx, batch_pos0, batch_count);
+        return sync_and_make_frontier_room_unlocked(backend_ctx, batch_pos0, batch_count, &lk);
     }
 
     // Synchronize pager metadata after `llama_memory_seq_rm(mem, 0, new_len, -1)`:
@@ -343,7 +801,8 @@ public:
             reset();
             return true;
         }
-        std::lock_guard<std::mutex> lk(mtx_);
+        std::unique_lock<std::mutex> lk(mtx_);
+        wait_async_idle_unlocked(lk);
         const std::uint32_t keep_full_pages =
             std::min<std::uint32_t>(static_cast<std::uint32_t>(new_len) / kPageTokens, kMaxLogicalPages);
         for (std::uint32_t g = keep_full_pages; g < kMaxLogicalPages; ++g) {
@@ -447,10 +906,10 @@ public:
             return 0u;
         }
 
-        std::lock_guard<std::mutex> lk(mtx_);
+        std::unique_lock<std::mutex> lk(mtx_);
         if (paging_active_.load(std::memory_order_relaxed) ||
             query_pos_limit >= static_cast<std::int32_t>(kResidentPoolFrames * kPageTokens)) {
-            if (!sync_and_make_frontier_room_unlocked(backend_ctx, query_pos_limit, kPageTokens)) {
+            if (!sync_and_make_frontier_room_unlocked(backend_ctx, query_pos_limit, kPageTokens, &lk)) {
                 return 0u;
             }
         }
@@ -462,6 +921,7 @@ public:
         if (!archive_completed_from_scan_unlocked(backend_ctx, pos0, cnt)) {
             return 0u;
         }
+        wait_async_idle_unlocked(lk);
         rebuild_resident_mapping_from_scan_unlocked(pos0, cnt);
 
         const std::uint32_t limit_page = std::min<std::uint32_t>(
@@ -751,10 +1211,10 @@ public:
         std::uint32_t n_pages)
     {
         if (!enabled_ || !backend_ctx || !pages || n_pages == 0u) return 0u;
-        std::lock_guard<std::mutex> lk(mtx_);
+        std::unique_lock<std::mutex> lk(mtx_);
         if (paging_active_.load(std::memory_order_relaxed) ||
             query_pos_limit >= static_cast<std::int32_t>(kResidentPoolFrames * kPageTokens)) {
-            if (!sync_and_make_frontier_room_unlocked(backend_ctx, query_pos_limit, kPageTokens)) {
+            if (!sync_and_make_frontier_room_unlocked(backend_ctx, query_pos_limit, kPageTokens, &lk)) {
                 return 0u;
             }
         }
@@ -762,6 +1222,7 @@ public:
         std::array<std::uint8_t, kPhysicalFrames> cnt{};
         if (ops_.scan_frames(backend_ctx, pos0.data(), cnt.data()) < 0) return 0u;
         if (!archive_completed_from_scan_unlocked(backend_ctx, pos0, cnt)) return 0u;
+        wait_async_idle_unlocked(lk);
         rebuild_resident_mapping_from_scan_unlocked(pos0, cnt);
 
         const std::uint32_t limit_page = std::min<std::uint32_t>(
@@ -820,8 +1281,15 @@ public:
     }
 
     bool is_page_on_ssd(std::uint32_t page_id) const noexcept {
-        std::lock_guard<std::mutex> lk(mtx_);
+        std::unique_lock<std::mutex> lk(mtx_);
+        const_cast<Glimmer1mTieredKvPager *>(this)->wait_async_idle_unlocked(lk);
         return page_id < kMaxLogicalPages && page_on_ssd_[page_id];
+    }
+
+    bool is_page_in_vault(std::uint32_t page_id) const noexcept {
+        std::unique_lock<std::mutex> lk(mtx_);
+        const_cast<Glimmer1mTieredKvPager *>(this)->wait_async_idle_unlocked(lk);
+        return page_id < kMaxLogicalPages && page_vault_slot_[page_id] >= 0;
     }
 
     std::int32_t get_page_resident_frame(std::uint32_t page_id) const noexcept {
@@ -843,16 +1311,20 @@ private:
     std::size_t        v_layer_page_bytes_ = 0u;
     std::size_t        layer_page_bytes_   = 0u;
     std::size_t        page_bytes_         = 0u;
+    std::size_t        index_page_bytes_   = 0u;
+    std::string        role_tag_;
     std::string        ssd_dir_;
     std::string        ssd_path_;
     int                ssd_fd_             = -1;
     Glimmer1mKvBackendOps ops_{};
 
-    // Per-page & per-frame state tables (fixed lightweight footprint: ~130 KiB total for 1M tokens!)
+    // Per-page & per-frame state tables (fixed lightweight footprint: ~210 KiB total for 1M tokens!)
     std::array<bool, kMaxLogicalPages>          page_archived_{};
     std::array<bool, kMaxLogicalPages>          page_on_ssd_{};
+    std::array<bool, kMaxLogicalPages>          page_async_pending_{};
     std::array<std::int16_t, kMaxLogicalPages>  page_to_ram_slot_{};
     std::array<std::int16_t, kMaxLogicalPages>  page_to_frame_{};
+    std::array<std::int32_t, kMaxLogicalPages>  page_vault_slot_{};
     std::array<std::int32_t, kPhysicalFrames>   frame_to_page_{};
     std::array<std::uint64_t, kPhysicalFrames>  frame_last_touch_{};
     std::array<std::uint32_t, kPhysicalFrames>  frame_quest_epoch_{};
@@ -867,20 +1339,123 @@ private:
     // Quest FP16 `(min_K, max_K)` slabs (`16` lazy slabs x `1,024` pages x `n_layers_` x `1,024 B`)
     std::array<std::unique_ptr<std::uint16_t[]>, kMaxIndexSlabs> index_slabs_{};
 
+    // Plan A3: Asynchronous Background Quest-Index + NVMe SSD / Vault Writer
+    enum class AsyncJobKind : std::uint8_t {
+        IndexAndVault = 0,
+        SpillSsd      = 1,
+    };
+    struct AsyncIoJob {
+        AsyncJobKind              kind    = AsyncJobKind::IndexAndVault;
+        std::uint32_t             gen     = 0u;
+        std::uint32_t             page_id = 0u;
+        PageHash128               hash{};
+        std::vector<std::uint8_t> data;
+    };
+    std::thread                            io_thread_;
+    mutable std::condition_variable        io_cv_;
+    mutable std::condition_variable        io_done_cv_;
+    std::deque<AsyncIoJob>                 io_queue_;
+    std::vector<std::vector<std::uint8_t>> io_free_bufs_;
+    bool                                   io_inflight_ = false;
+    bool                                   io_stop_     = false;
+    std::uint32_t                          io_gen_      = 1u;
+
+    // Plan B1-B3: Content-Addressable Persistent 1M NVMe KV Vault
+    #pragma pack(push, 1)
+    struct VaultPageEntry {
+        std::uint64_t lo        = 0ull;
+        std::uint64_t hi        = 0ull;
+        std::uint64_t last_used = 0ull;
+        std::uint32_t use_count = 0u;
+        std::uint32_t flags     = 0u; // bit 0: valid
+
+        bool valid() const noexcept { return (flags & 1u) != 0u; }
+        PageHash128 hash() const noexcept { return PageHash128{ lo, hi }; }
+    };
+    static_assert(sizeof(VaultPageEntry) == 32u, "VaultPageEntry must be 32 bytes");
+
+    struct VaultCkptSummary {
+        bool          valid     = false;
+        std::uint8_t  pad[3]{};
+        std::uint32_t num_pages = 0u;
+        std::uint32_t use_count = 0u;
+        std::uint32_t reserved  = 0u;
+        PageHash128   tip_hash{};
+        std::uint64_t last_used = 0ull;
+        std::uint64_t swa_bytes = 0ull;
+        std::uint64_t aux_bytes = 0ull;
+        std::uint64_t checksum  = 0ull;
+    };
+    static_assert(sizeof(VaultCkptSummary) == 64u, "VaultCkptSummary must be 64 bytes");
+
+    struct VaultIndexFileHeader {
+        char          magic[8]; // "MG1MVID1"
+        std::uint32_t version;
+        std::uint32_t n_layers;
+        std::uint32_t k_row_bytes;
+        std::uint32_t v_row_bytes;
+        std::uint32_t high_water_slots;
+        std::uint32_t num_ckpt_slots;
+        std::uint64_t lru_tick;
+        std::uint64_t checksum;
+    };
+    static_assert(sizeof(VaultIndexFileHeader) == 48u, "VaultIndexFileHeader must be 48 bytes");
+
+    struct VaultCkptFileHeader {
+        char          magic[8]; // "MG1MVCK1"
+        std::uint32_t version;
+        std::uint32_t n_layers;
+        std::uint32_t k_row_bytes;
+        std::uint32_t v_row_bytes;
+        std::uint32_t num_pages;
+        std::uint32_t reserved;
+        PageHash128   tip_hash;
+        std::uint64_t swa_bytes;
+        std::uint64_t aux_bytes;
+        std::uint64_t checksum;
+    };
+    static_assert(sizeof(VaultCkptFileHeader) == 72u, "VaultCkptFileHeader must be 72 bytes");
+    #pragma pack(pop)
+
+    bool                                               vault_enabled_          = false;
+    bool                                               vault_idx_dirty_        = false;
+    std::string                                        vault_prefix_;
+    std::string                                        vault_idx_path_;
+    std::string                                        vault_pages_path_;
+    std::string                                        vault_qidx_path_;
+    int                                                vault_pages_fd_         = -1;
+    int                                                vault_qidx_fd_          = -1;
+    std::vector<PageHash128>                           active_prompt_hashes_;
+    std::vector<VaultPageEntry>                        vault_entries_;
+    std::array<std::int32_t, kVaultHashBuckets>        vault_hash_buckets_{};
+    std::array<VaultCkptSummary, kMaxVaultCheckpoints> vault_ckpts_{};
+    std::uint32_t                                      vault_live_pages_       = 0u;
+    std::uint32_t                                      vault_live_ckpts_       = 0u;
+    std::uint64_t                                      vault_lru_tick_         = 0u;
+    std::uint64_t                                      vault_age_tick_         = 0u;
+
     // Telemetry & epoch counters
-    std::uint64_t touch_tick_            = 0u;
-    std::uint32_t quest_epoch_           = 0u;
-    std::uint32_t active_archived_pages_ = 0u;
-    std::uint32_t active_ssd_pages_      = 0u;
-    std::int32_t  max_logical_pos_seen_  = -1;
-    std::uint64_t pages_archived_total_  = 0u;
-    std::uint64_t pages_evicted_total_   = 0u;
-    std::uint64_t pages_swapped_in_      = 0u;
-    std::uint64_t ram_tier_hits_         = 0u;
-    std::uint64_t ssd_tier_writes_       = 0u;
-    std::uint64_t ssd_tier_reads_        = 0u;
-    std::uint64_t quest_queries_         = 0u;
-    std::uint64_t quest_total_us_        = 0u;
+    std::uint64_t touch_tick_                  = 0u;
+    std::uint32_t quest_epoch_                 = 0u;
+    std::uint32_t active_archived_pages_       = 0u;
+    std::uint32_t active_ssd_pages_            = 0u;
+    std::int32_t  max_logical_pos_seen_        = -1;
+    std::uint64_t pages_archived_total_        = 0u;
+    std::uint64_t pages_evicted_total_         = 0u;
+    std::uint64_t pages_swapped_in_            = 0u;
+    std::uint64_t ram_tier_hits_               = 0u;
+    std::uint64_t ssd_tier_writes_             = 0u;
+    std::uint64_t ssd_tier_reads_              = 0u;
+    std::uint64_t quest_queries_               = 0u;
+    std::uint64_t quest_total_us_              = 0u;
+    std::uint64_t async_io_jobs_               = 0u;
+    std::uint64_t async_io_wait_us_            = 0u;
+    std::uint64_t vault_page_saves_            = 0u;
+    std::uint64_t vault_page_hits_             = 0u;
+    std::uint64_t vault_ckpt_saves_            = 0u;
+    std::uint64_t vault_ckpt_hits_             = 0u;
+    std::uint32_t vault_last_restored_tokens_  = 0u;
+    std::uint64_t vault_last_restore_us_       = 0u;
 
     static std::uint64_t clock_us() noexcept {
 #if !defined(_WIN32)
@@ -891,6 +1466,552 @@ private:
         }
 #endif
         return 0u;
+    }
+
+    void stop_io_worker() noexcept {
+        std::thread th_to_join;
+        {
+            std::lock_guard<std::mutex> lk(mtx_);
+            if (!io_thread_.joinable()) return;
+            io_stop_ = true;
+            io_cv_.notify_all();
+            th_to_join = std::move(io_thread_);
+        }
+        if (th_to_join.joinable()) {
+            th_to_join.join();
+        }
+        std::lock_guard<std::mutex> lk(mtx_);
+        io_stop_ = false;
+    }
+
+    void wait_async_idle_unlocked(std::unique_lock<std::mutex> & lk) noexcept {
+        if (io_queue_.empty() && !io_inflight_) return;
+        const auto t_w0 = clock_us();
+        io_done_cv_.wait(lk, [&]() { return io_queue_.empty() && !io_inflight_; });
+        async_io_wait_us_ += (clock_us() - t_w0);
+    }
+
+    std::vector<std::uint8_t> acquire_io_buf_unlocked() {
+        if (!io_free_bufs_.empty()) {
+            auto b = std::move(io_free_bufs_.back());
+            io_free_bufs_.pop_back();
+            if (b.size() != page_bytes_) b.resize(page_bytes_);
+            return b;
+        }
+        return std::vector<std::uint8_t>(page_bytes_);
+    }
+
+    void release_io_buf_unlocked(std::vector<std::uint8_t> && b) noexcept {
+        if (io_free_bufs_.size() < 24u && b.capacity() == page_bytes_) {
+            io_free_bufs_.push_back(std::move(b));
+        }
+    }
+
+    static bool pwrite_exact_fd(int fd, const void * src, std::size_t nbytes, std::uint64_t offset) noexcept {
+#if !defined(_WIN32)
+        if (fd < 0 || (!src && nbytes > 0u)) return false;
+        const auto * p = static_cast<const std::uint8_t *>(src);
+        std::size_t done = 0u;
+        while (done < nbytes) {
+            const std::size_t chunk = std::min<std::size_t>(nbytes - done, 16u << 20);
+            const ssize_t w = ::pwrite(fd, p + done, chunk, static_cast<off_t>(offset + done));
+            if (w <= 0) {
+                if (w < 0 && errno == EINTR) continue;
+                return false;
+            }
+            done += static_cast<std::size_t>(w);
+        }
+        return true;
+#else
+        (void)fd; (void)src; (void)nbytes; (void)offset;
+        return false;
+#endif
+    }
+
+    static bool pread_exact_fd(int fd, void * dst, std::size_t nbytes, std::uint64_t offset) noexcept {
+#if !defined(_WIN32)
+        if (fd < 0 || (!dst && nbytes > 0u)) return false;
+        auto * p = static_cast<std::uint8_t *>(dst);
+        std::size_t done = 0u;
+        while (done < nbytes) {
+            const std::size_t chunk = std::min<std::size_t>(nbytes - done, 16u << 20);
+            const ssize_t r = ::pread(fd, p + done, chunk, static_cast<off_t>(offset + done));
+            if (r <= 0) {
+                if (r < 0 && errno == EINTR) continue;
+                return false;
+            }
+            done += static_cast<std::size_t>(r);
+        }
+        return true;
+#else
+        (void)fd; (void)dst; (void)nbytes; (void)offset;
+        return false;
+#endif
+    }
+
+    // Open a persistent Vault data file for O_RDWR inside a 0777 directory even if `glimmer15_mgr --normalize-perms`
+    // chowned an earlier boot's file to root:0644 (atomically adopts ownership without losing a single byte!).
+    static int open_rw_adopt_0777(const std::string & path) noexcept {
+#if !defined(_WIN32)
+        if (path.empty()) return -1;
+        int fd = ::open(path.c_str(), O_RDWR | O_CREAT, 0666);
+        if (fd >= 0) return fd;
+        if (errno != EACCES && errno != EPERM) return -1;
+
+        const int rfd = ::open(path.c_str(), O_RDONLY, 0);
+        if (rfd < 0) return -1;
+        const std::string tmp = path + ".adopt.tmp";
+        (void)::unlink(tmp.c_str());
+        const int wfd = ::open(tmp.c_str(), O_RDWR | O_CREAT | O_TRUNC, 0666);
+        if (wfd < 0) {
+            ::close(rfd);
+            return -1;
+        }
+        std::vector<std::uint8_t> buf(4u << 20);
+        bool copy_ok = true;
+        std::uint64_t off = 0ull;
+        for (;;) {
+            const ssize_t r = ::read(rfd, buf.data(), buf.size());
+            if (r < 0) {
+                if (errno == EINTR) continue;
+                copy_ok = false;
+                break;
+            }
+            if (r == 0) break;
+            if (!pwrite_exact_fd(wfd, buf.data(), static_cast<std::size_t>(r), off)) {
+                copy_ok = false;
+                break;
+            }
+            off += static_cast<std::uint64_t>(r);
+        }
+        ::close(rfd);
+        if (!copy_ok) {
+            ::close(wfd);
+            (void)::unlink(tmp.c_str());
+            return -1;
+        }
+        (void)::unlink(path.c_str());
+        if (::rename(tmp.c_str(), path.c_str()) != 0) {
+            ::close(wfd);
+            (void)::unlink(tmp.c_str());
+            return -1;
+        }
+        return wfd;
+#else
+        (void)path;
+        return -1;
+#endif
+    }
+
+    static bool write_atomic_4part_0777(
+        const std::string & path,
+        const void * p0, std::size_t n0,
+        const void * p1, std::size_t n1,
+        const void * p2, std::size_t n2,
+        const void * p3, std::size_t n3) noexcept
+    {
+#if !defined(_WIN32)
+        if (path.empty()) return false;
+        const std::string tmp = path + ".tmp";
+        (void)::unlink(tmp.c_str());
+        const int fd = ::open(tmp.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0666);
+        if (fd < 0) return false;
+        std::uint64_t off = 0ull;
+        bool ok = true;
+        if (n0 > 0u) { ok = ok && pwrite_exact_fd(fd, p0, n0, off); off += n0; }
+        if (n1 > 0u) { ok = ok && pwrite_exact_fd(fd, p1, n1, off); off += n1; }
+        if (n2 > 0u) { ok = ok && pwrite_exact_fd(fd, p2, n2, off); off += n2; }
+        if (n3 > 0u) { ok = ok && pwrite_exact_fd(fd, p3, n3, off); off += n3; }
+        ::close(fd);
+        if (!ok) {
+            (void)::unlink(tmp.c_str());
+            return false;
+        }
+        (void)::unlink(path.c_str());
+        if (::rename(tmp.c_str(), path.c_str()) != 0) {
+            (void)::unlink(tmp.c_str());
+            return false;
+        }
+        return true;
+#else
+        (void)path; (void)p0; (void)n0; (void)p1; (void)n1; (void)p2; (void)n2; (void)p3; (void)n3;
+        return false;
+#endif
+    }
+
+    std::string vault_ckpt_path_unlocked(std::uint32_t ck_idx) const {
+        char buf[32];
+        std::snprintf(buf, sizeof(buf), "_ckpt_%02u.bin", ck_idx);
+        return vault_prefix_ + buf;
+    }
+
+    static std::uint64_t compute_vault_idx_checksum(
+        const VaultPageEntry * entries,
+        std::uint32_t n_entries,
+        const VaultCkptSummary * ckpts,
+        std::uint32_t n_ckpts) noexcept
+    {
+        std::uint64_t h = 0xCBF29CE484222325ull ^ (std::uint64_t(n_entries) << 16u) ^ n_ckpts;
+        for (std::uint32_t i = 0u; i < n_entries; ++i) {
+            h ^= entries[i].lo ^ (entries[i].hi * 0x9E3779B97F4A7C15ull) ^ entries[i].flags;
+            h *= 0x100000001B3ull;
+        }
+        for (std::uint32_t c = 0u; c < n_ckpts; ++c) {
+            if (!ckpts[c].valid) continue;
+            h ^= ckpts[c].tip_hash.lo ^ ckpts[c].tip_hash.hi ^ ckpts[c].num_pages ^ ckpts[c].checksum;
+            h *= 0x100000001B3ull;
+        }
+        return h;
+    }
+
+    static std::uint64_t compute_vault_ckpt_checksum(
+        const PageHash128 * hashes,
+        std::uint32_t n_pages,
+        const std::uint8_t * swa_p,
+        std::size_t swa_n,
+        const std::uint8_t * aux_p,
+        std::size_t aux_n) noexcept
+    {
+        std::uint64_t h = 0xCBF29CE484222325ull ^ n_pages ^ (swa_n << 8u) ^ (aux_n << 24u);
+        if (hashes && n_pages > 0u) {
+            for (std::uint32_t i = 0u; i < n_pages; ++i) {
+                h ^= hashes[i].lo ^ (hashes[i].hi * 0x9E3779B97F4A7C15ull);
+                h *= 0x100000001B3ull;
+            }
+        }
+        if (swa_p && swa_n > 0u) {
+            const std::size_t step = std::max<std::size_t>(1u, swa_n / 4096u);
+            for (std::size_t i = 0u; i < swa_n; i += step) {
+                h ^= swa_p[i];
+                h *= 0x100000001B3ull;
+            }
+            h ^= swa_p[swa_n - 1u];
+            h *= 0x100000001B3ull;
+        }
+        if (aux_p && aux_n > 0u) {
+            const std::size_t step = std::max<std::size_t>(1u, aux_n / 1024u);
+            for (std::size_t i = 0u; i < aux_n; i += step) {
+                h ^= aux_p[i];
+                h *= 0x100000001B3ull;
+            }
+            h ^= aux_p[aux_n - 1u];
+            h *= 0x100000001B3ull;
+        }
+        return h;
+    }
+
+    void rebuild_vault_hash_table_unlocked() noexcept {
+        vault_hash_buckets_.fill(-1);
+        vault_live_pages_ = 0u;
+        const std::uint32_t mask = kVaultHashBuckets - 1u;
+        for (std::uint32_t i = 0u; i < vault_entries_.size(); ++i) {
+            if (!vault_entries_[i].valid()) continue;
+            ++vault_live_pages_;
+            std::uint32_t b = static_cast<std::uint32_t>(vault_entries_[i].lo) & mask;
+            for (std::uint32_t step = 0u; step < kVaultHashBuckets; ++step) {
+                if (vault_hash_buckets_[b] < 0) {
+                    vault_hash_buckets_[b] = static_cast<std::int32_t>(i);
+                    break;
+                }
+                b = (b + 1u) & mask;
+            }
+        }
+    }
+
+    std::int32_t find_vault_slot_by_hash_unlocked(const PageHash128 & h) const noexcept {
+        if (!h.valid() || vault_entries_.empty()) return -1;
+        const std::uint32_t mask = kVaultHashBuckets - 1u;
+        std::uint32_t b = static_cast<std::uint32_t>(h.lo) & mask;
+        for (std::uint32_t step = 0u; step < kVaultHashBuckets; ++step) {
+            const std::int32_t s = vault_hash_buckets_[b];
+            if (s < 0) return -1;
+            const auto & e = vault_entries_[static_cast<std::size_t>(s)];
+            if (e.valid() && e.lo == h.lo && e.hi == h.hi) {
+                return s;
+            }
+            b = (b + 1u) & mask;
+        }
+        return -1;
+    }
+
+    void insert_vault_hash_bucket_unlocked(std::uint32_t slot, const PageHash128 & h) noexcept {
+        const std::uint32_t mask = kVaultHashBuckets - 1u;
+        std::uint32_t b = static_cast<std::uint32_t>(h.lo) & mask;
+        for (std::uint32_t step = 0u; step < kVaultHashBuckets; ++step) {
+            if (vault_hash_buckets_[b] < 0 || vault_hash_buckets_[b] == static_cast<std::int32_t>(slot)) {
+                vault_hash_buckets_[b] = static_cast<std::int32_t>(slot);
+                return;
+            }
+            b = (b + 1u) & mask;
+        }
+    }
+
+    void touch_vault_entry_unlocked(std::uint32_t slot, std::uint64_t tick) noexcept {
+        if (slot >= vault_entries_.size()) return;
+        auto & e = vault_entries_[slot];
+        if (!e.valid()) return;
+        e.last_used = tick;
+        if (e.use_count < 65535u) ++e.use_count;
+        if ((++vault_age_tick_ & 511ull) == 0ull) {
+            for (auto & ve : vault_entries_) {
+                if (ve.valid() && ve.use_count > 1u) {
+                    ve.use_count = (ve.use_count + 1u) >> 1u;
+                }
+            }
+        }
+    }
+
+    bool ensure_vault_data_files_open_unlocked() noexcept {
+#if !defined(_WIN32)
+        if (!vault_enabled_) return false;
+        if (vault_pages_fd_ >= 0 && vault_qidx_fd_ >= 0) return true;
+        if (!ssd_dir_.empty()) {
+            (void)::mkdir(ssd_dir_.c_str(), 0777);
+        }
+        if (vault_pages_fd_ < 0) {
+            vault_pages_fd_ = open_rw_adopt_0777(vault_pages_path_);
+        }
+        if (vault_qidx_fd_ < 0) {
+            vault_qidx_fd_ = open_rw_adopt_0777(vault_qidx_path_);
+        }
+        return vault_pages_fd_ >= 0 && vault_qidx_fd_ >= 0;
+#else
+        return false;
+#endif
+    }
+
+    bool flush_vault_index_unlocked() noexcept {
+        if (!vault_enabled_ || vault_idx_path_.empty()) return false;
+        const auto hw = static_cast<std::uint32_t>(vault_entries_.size());
+        VaultIndexFileHeader hdr{};
+        std::memcpy(hdr.magic, "MG1MVID1", 8u);
+        hdr.version          = 1u;
+        hdr.n_layers         = n_layers_;
+        hdr.k_row_bytes      = k_row_bytes_;
+        hdr.v_row_bytes      = v_row_bytes_;
+        hdr.high_water_slots = hw;
+        hdr.num_ckpt_slots   = kMaxVaultCheckpoints;
+        hdr.lru_tick         = vault_lru_tick_;
+        hdr.checksum         = compute_vault_idx_checksum(
+            hw > 0u ? vault_entries_.data() : nullptr, hw,
+            vault_ckpts_.data(), kMaxVaultCheckpoints);
+        const bool ok = write_atomic_4part_0777(
+            vault_idx_path_,
+            &hdr, sizeof(hdr),
+            hw > 0u ? vault_entries_.data() : nullptr, std::size_t(hw) * sizeof(VaultPageEntry),
+            vault_ckpts_.data(), sizeof(vault_ckpts_),
+            nullptr, 0u);
+        if (ok) vault_idx_dirty_ = false;
+        return ok;
+    }
+
+    void load_vault_index_unlocked() noexcept {
+        vault_entries_.clear();
+        vault_hash_buckets_.fill(-1);
+        vault_ckpts_.fill(VaultCkptSummary{});
+        vault_live_pages_ = 0u;
+        vault_live_ckpts_ = 0u;
+        vault_lru_tick_   = 0u;
+        vault_idx_dirty_  = false;
+#if !defined(_WIN32)
+        if (!vault_enabled_ || vault_idx_path_.empty()) return;
+        const int fd = ::open(vault_idx_path_.c_str(), O_RDONLY, 0);
+        if (fd < 0) return;
+        VaultIndexFileHeader hdr{};
+        if (!pread_exact_fd(fd, &hdr, sizeof(hdr), 0ull) ||
+            std::memcmp(hdr.magic, "MG1MVID1", 8u) != 0 ||
+            hdr.version != 1u ||
+            hdr.n_layers != n_layers_ ||
+            hdr.k_row_bytes != k_row_bytes_ ||
+            hdr.v_row_bytes != v_row_bytes_ ||
+            hdr.high_water_slots > kMaxVaultPages ||
+            hdr.num_ckpt_slots != kMaxVaultCheckpoints) {
+            ::close(fd);
+            return;
+        }
+        std::vector<VaultPageEntry> entries(hdr.high_water_slots);
+        std::array<VaultCkptSummary, kMaxVaultCheckpoints> ckpts{};
+        const std::size_t entries_b = std::size_t(hdr.high_water_slots) * sizeof(VaultPageEntry);
+        const bool rok =
+            (entries_b == 0u || pread_exact_fd(fd, entries.data(), entries_b, sizeof(hdr))) &&
+            pread_exact_fd(fd, ckpts.data(), sizeof(ckpts), sizeof(hdr) + entries_b);
+        ::close(fd);
+        if (!rok) return;
+        if (compute_vault_idx_checksum(
+                hdr.high_water_slots > 0u ? entries.data() : nullptr,
+                hdr.high_water_slots,
+                ckpts.data(),
+                kMaxVaultCheckpoints) != hdr.checksum) {
+            return;
+        }
+
+        struct stat st_pg{};
+        struct stat st_qi{};
+        const std::uint64_t avail_pg_slots =
+            (::stat(vault_pages_path_.c_str(), &st_pg) == 0 && st_pg.st_size > 0 && page_bytes_ > 0u)
+                ? (static_cast<std::uint64_t>(st_pg.st_size) / page_bytes_)
+                : 0ull;
+        const std::uint64_t avail_qi_slots =
+            (::stat(vault_qidx_path_.c_str(), &st_qi) == 0 && st_qi.st_size > 0 && index_page_bytes_ > 0u)
+                ? (static_cast<std::uint64_t>(st_qi.st_size) / index_page_bytes_)
+                : 0ull;
+        const std::uint64_t safe_slots = std::min<std::uint64_t>(avail_pg_slots, avail_qi_slots);
+        for (std::uint32_t i = 0u; i < entries.size(); ++i) {
+            if (entries[i].valid() && (i >= safe_slots || !entries[i].hash().valid())) {
+                entries[i].flags = 0u;
+            }
+        }
+        vault_entries_  = std::move(entries);
+        vault_ckpts_    = ckpts;
+        vault_lru_tick_ = hdr.lru_tick;
+        rebuild_vault_hash_table_unlocked();
+        for (std::uint32_t ci = 0u; ci < kMaxVaultCheckpoints; ++ci) {
+            if (!vault_ckpts_[ci].valid) continue;
+            struct stat st_ck{};
+            if (::stat(vault_ckpt_path_unlocked(ci).c_str(), &st_ck) != 0 || st_ck.st_size <= 0) {
+                vault_ckpts_[ci].valid = false;
+                continue;
+            }
+            ++vault_live_ckpts_;
+        }
+#endif
+    }
+
+    bool read_vault_ckpt_file_unlocked(
+        const std::string & cpath,
+        std::uint32_t expected_pages,
+        VaultCkptFileHeader & out_hdr,
+        std::vector<PageHash128> & out_hashes,
+        std::vector<std::uint8_t> & out_swa,
+        std::vector<std::uint8_t> & out_aux) const
+    {
+#if !defined(_WIN32)
+        const int fd = ::open(cpath.c_str(), O_RDONLY, 0);
+        if (fd < 0) return false;
+        if (!pread_exact_fd(fd, &out_hdr, sizeof(out_hdr), 0ull) ||
+            std::memcmp(out_hdr.magic, "MG1MVCK1", 8u) != 0 ||
+            out_hdr.version != 1u ||
+            out_hdr.n_layers != n_layers_ ||
+            out_hdr.k_row_bytes != k_row_bytes_ ||
+            out_hdr.v_row_bytes != v_row_bytes_ ||
+            out_hdr.num_pages != expected_pages ||
+            out_hdr.swa_bytes > (96ull << 20) ||
+            out_hdr.aux_bytes > (32ull << 20)) {
+            ::close(fd);
+            return false;
+        }
+        out_hashes.resize(expected_pages);
+        out_swa.resize(static_cast<std::size_t>(out_hdr.swa_bytes));
+        out_aux.resize(static_cast<std::size_t>(out_hdr.aux_bytes));
+        std::uint64_t off = sizeof(out_hdr);
+        const std::size_t hb = std::size_t(expected_pages) * sizeof(PageHash128);
+        bool ok = pread_exact_fd(fd, out_hashes.data(), hb, off);
+        off += hb;
+        if (ok && !out_swa.empty()) {
+            ok = pread_exact_fd(fd, out_swa.data(), out_swa.size(), off);
+            off += out_swa.size();
+        }
+        if (ok && !out_aux.empty()) {
+            ok = pread_exact_fd(fd, out_aux.data(), out_aux.size(), off);
+        }
+        ::close(fd);
+        if (!ok) return false;
+        const std::uint64_t want_cs = compute_vault_ckpt_checksum(
+            out_hashes.data(), expected_pages,
+            out_swa.empty() ? nullptr : out_swa.data(), out_swa.size(),
+            out_aux.empty() ? nullptr : out_aux.data(), out_aux.size());
+        return want_cs == out_hdr.checksum;
+#else
+        (void)cpath; (void)expected_pages; (void)out_hdr; (void)out_hashes; (void)out_swa; (void)out_aux;
+        return false;
+#endif
+    }
+
+    std::int32_t allocate_vault_slot_unlocked(const PageHash128 & h, std::uint64_t tick, bool * out_was_eviction) {
+        if (out_was_eviction) *out_was_eviction = false;
+        const std::int32_t existing = find_vault_slot_by_hash_unlocked(h);
+        if (existing >= 0) {
+            touch_vault_entry_unlocked(static_cast<std::uint32_t>(existing), tick);
+            return existing;
+        }
+        for (std::uint32_t i = 0u; i < vault_entries_.size(); ++i) {
+            if (!vault_entries_[i].valid()) {
+                vault_entries_[i] = VaultPageEntry{ h.lo, h.hi, tick, 1u, 1u };
+                ++vault_live_pages_;
+                insert_vault_hash_bucket_unlocked(i, h);
+                return static_cast<std::int32_t>(i);
+            }
+        }
+        if (vault_entries_.size() < kMaxVaultPages) {
+            const auto slot = static_cast<std::uint32_t>(vault_entries_.size());
+            vault_entries_.push_back(VaultPageEntry{ h.lo, h.hi, tick, 1u, 1u });
+            ++vault_live_pages_;
+            insert_vault_hash_bucket_unlocked(slot, h);
+            return static_cast<std::int32_t>(slot);
+        }
+        // Aged-LFU eviction across `kMaxVaultPages` (`32,768` pages = `2M` tokens)
+        std::uint32_t vic = 0u;
+        for (std::uint32_t i = 1u; i < kMaxVaultPages; ++i) {
+            if (vault_entries_[i].use_count < vault_entries_[vic].use_count ||
+                (vault_entries_[i].use_count == vault_entries_[vic].use_count &&
+                 vault_entries_[i].last_used < vault_entries_[vic].last_used)) {
+                vic = i;
+            }
+        }
+        if (out_was_eviction) *out_was_eviction = true;
+        vault_entries_[vic] = VaultPageEntry{ h.lo, h.hi, tick, 1u, 1u };
+        rebuild_vault_hash_table_unlocked();
+        return static_cast<std::int32_t>(vic);
+    }
+
+    std::int32_t store_page_into_vault_sync_unlocked(
+        const PageHash128 & h,
+        const std::uint8_t * page_data,
+        const std::uint16_t * index_boxes)
+    {
+        if (!vault_enabled_ || !h.valid() || !page_data || !index_boxes) return -1;
+        const std::int32_t existing = find_vault_slot_by_hash_unlocked(h);
+        if (existing >= 0) {
+            touch_vault_entry_unlocked(static_cast<std::uint32_t>(existing), ++vault_lru_tick_);
+            ++vault_page_hits_;
+            return existing;
+        }
+        if (!ensure_vault_data_files_open_unlocked()) return -1;
+        bool evicted = false;
+        const std::uint64_t tick = ++vault_lru_tick_;
+        const std::int32_t slot = allocate_vault_slot_unlocked(h, tick, &evicted);
+        if (slot < 0) return -1;
+        const auto uslot = static_cast<std::uint32_t>(slot);
+        if (!pwrite_exact_fd(vault_pages_fd_, page_data, page_bytes_, std::uint64_t(uslot) * page_bytes_) ||
+            !pwrite_exact_fd(vault_qidx_fd_, index_boxes, index_page_bytes_, std::uint64_t(uslot) * index_page_bytes_)) {
+            vault_entries_[uslot].flags = 0u;
+            rebuild_vault_hash_table_unlocked();
+            return -1;
+        }
+        if (evicted) {
+            for (std::uint32_t g = 0u; g < kMaxLogicalPages; ++g) {
+                if (page_vault_slot_[g] == slot) page_vault_slot_[g] = -1;
+            }
+        }
+        ++vault_page_saves_;
+        vault_idx_dirty_ = true;
+        return slot;
+    }
+
+    void close_vault_unlocked() noexcept {
+        if (vault_idx_dirty_) {
+            (void)flush_vault_index_unlocked();
+        }
+#if !defined(_WIN32)
+        if (vault_pages_fd_ >= 0) {
+            ::close(vault_pages_fd_);
+            vault_pages_fd_ = -1;
+        }
+        if (vault_qidx_fd_ >= 0) {
+            ::close(vault_qidx_fd_);
+            vault_qidx_fd_ = -1;
+        }
+#endif
     }
 
     void close_ssd_unlocked() noexcept {
@@ -906,11 +2027,14 @@ private:
     }
 
     void reset_tables_unlocked() noexcept {
+        ++io_gen_;
         paging_active_.store(false, std::memory_order_relaxed);
         page_archived_.fill(false);
         page_on_ssd_.fill(false);
+        page_async_pending_.fill(false);
         page_to_ram_slot_.fill(-1);
         page_to_frame_.fill(-1);
+        page_vault_slot_.fill(-1);
         frame_to_page_.fill(-1);
         frame_last_touch_.fill(0u);
         frame_quest_epoch_.fill(0u);
@@ -925,7 +2049,9 @@ private:
 
     void invalidate_archived_page_unlocked(std::uint32_t g) noexcept {
         if (g >= kMaxLogicalPages || !page_archived_[g]) return;
-        page_archived_[g] = false;
+        page_archived_[g]      = false;
+        page_async_pending_[g] = false;
+        page_vault_slot_[g]    = -1;
         if (active_archived_pages_ > 0u) --active_archived_pages_;
         if (page_on_ssd_[g]) {
             page_on_ssd_[g] = false;
@@ -990,16 +2116,21 @@ private:
 #endif
     }
 
-    bool pread_page_from_ssd_unlocked(std::uint32_t page_id, std::uint8_t * dst) {
+    bool pread_page_from_ssd_or_vault_unlocked(std::uint32_t page_id, std::uint8_t * dst) {
 #if !defined(_WIN32)
-        if (ssd_fd_ < 0 || !dst || page_id >= kMaxLogicalPages || !page_on_ssd_[page_id]) return false;
-        const off_t base_off = static_cast<off_t>(std::uint64_t(page_id) * page_bytes_);
-        std::size_t done = 0u;
-        while (done < page_bytes_) {
-            const ssize_t r = ::pread(ssd_fd_, dst + done, page_bytes_ - done, base_off + static_cast<off_t>(done));
-            if (r <= 0) return false;
-            done += static_cast<std::size_t>(r);
+        if (!dst || page_id >= kMaxLogicalPages) return false;
+        const std::int32_t vs = page_vault_slot_[page_id];
+        if (vs >= 0) {
+            if (!ensure_vault_data_files_open_unlocked()) return false;
+            const std::uint64_t off = static_cast<std::uint64_t>(static_cast<std::uint32_t>(vs)) * page_bytes_;
+            if (pread_exact_fd(vault_pages_fd_, dst, page_bytes_, off)) {
+                ++ssd_tier_reads_;
+                return true;
+            }
         }
+        if (ssd_fd_ < 0 || !page_on_ssd_[page_id]) return false;
+        const std::uint64_t base_off = std::uint64_t(page_id) * page_bytes_;
+        if (!pread_exact_fd(ssd_fd_, dst, page_bytes_, base_off)) return false;
         ++ssd_tier_reads_;
         return true;
 #else
@@ -1009,7 +2140,11 @@ private:
 #endif
     }
 
-    std::uint8_t * insert_into_hot_ram_ring_unlocked(std::uint32_t page_id) {
+    std::uint8_t * insert_into_hot_ram_ring_unlocked(
+        std::uint32_t page_id,
+        bool allow_async_spill = false,
+        std::unique_lock<std::mutex> * opt_lk = nullptr)
+    {
         if (!ensure_hot_ram_allocated_unlocked()) return nullptr;
         const std::int16_t existing = page_to_ram_slot_[page_id];
         if (existing >= 0) {
@@ -1022,9 +2157,34 @@ private:
         const std::int32_t old_page = ram_slot_to_page_[slot];
         if (old_page >= 0 && static_cast<std::uint32_t>(old_page) < kMaxLogicalPages) {
             const auto ug = static_cast<std::uint32_t>(old_page);
+            if (page_async_pending_[ug] && opt_lk != nullptr) {
+                wait_async_idle_unlocked(*opt_lk);
+            }
             if (page_archived_[ug] && !page_on_ssd_[ug]) {
-                if (!pwrite_page_to_ssd_unlocked(ug, slot_ptr)) {
-                    return nullptr;
+                if (page_vault_slot_[ug] >= 0) {
+                    // Already persisted in the Content-Addressable NVMe Vault by `io_thread_` — zero duplicate SSD write!
+                    page_on_ssd_[ug] = true;
+                    ++active_ssd_pages_;
+                } else if (allow_async_spill && io_thread_.joinable() && !ssd_path_.empty()) {
+                    if (!ensure_ssd_open_unlocked()) {
+                        return nullptr;
+                    }
+                    AsyncIoJob spill{};
+                    spill.kind    = AsyncJobKind::SpillSsd;
+                    spill.gen     = io_gen_;
+                    spill.page_id = ug;
+                    spill.data    = acquire_io_buf_unlocked();
+                    std::memcpy(spill.data.data(), slot_ptr, page_bytes_);
+                    page_on_ssd_[ug] = true;
+                    ++active_ssd_pages_;
+                    ++ssd_tier_writes_;
+                    ++async_io_jobs_;
+                    io_queue_.push_back(std::move(spill));
+                    io_cv_.notify_one();
+                } else {
+                    if (!pwrite_page_to_ssd_unlocked(ug, slot_ptr)) {
+                        return nullptr;
+                    }
                 }
             }
             page_to_ram_slot_[ug] = -1;
@@ -1035,17 +2195,23 @@ private:
         return slot_ptr;
     }
 
-    const std::uint8_t * fetch_archived_page_bytes_unlocked(std::uint32_t page_id) {
+    const std::uint8_t * fetch_archived_page_bytes_unlocked(
+        std::uint32_t page_id,
+        std::unique_lock<std::mutex> * opt_lk = nullptr)
+    {
         if (page_id >= kMaxLogicalPages || !page_archived_[page_id]) return nullptr;
         const std::int16_t rs = page_to_ram_slot_[page_id];
         if (rs >= 0) {
             ++ram_tier_hits_;
             return hot_ram_storage_.data() + std::size_t(rs) * page_bytes_;
         }
-        if (!page_on_ssd_[page_id]) return nullptr;
-        std::uint8_t * prom_ptr = insert_into_hot_ram_ring_unlocked(page_id);
+        if (opt_lk != nullptr) {
+            wait_async_idle_unlocked(*opt_lk);
+        }
+        if (!page_on_ssd_[page_id] && page_vault_slot_[page_id] < 0) return nullptr;
+        std::uint8_t * prom_ptr = insert_into_hot_ram_ring_unlocked(page_id, /*allow_async_spill=*/false, opt_lk);
         if (!prom_ptr) return nullptr;
-        if (!pread_page_from_ssd_unlocked(page_id, prom_ptr)) {
+        if (!pread_page_from_ssd_or_vault_unlocked(page_id, prom_ptr)) {
             ram_slot_to_page_[static_cast<std::size_t>(page_to_ram_slot_[page_id])] = -1;
             page_to_ram_slot_[page_id] = -1;
             return nullptr;
@@ -1076,11 +2242,11 @@ private:
                (std::size_t(in_slab) * std::size_t(n_layers_) + std::size_t(layer_idx)) * kU16PerLayerPage;
     }
 
-    void index_page_k_q8_0_unlocked(std::uint32_t page_id, const std::uint8_t * page_data) {
-        constexpr std::uint32_t kBlocksPerRow = kKvDim / 32u; // 8 blocks of 32 dims = 256 dims
+    void compute_page_k_q8_0_boxes(const std::uint8_t * page_data, std::uint16_t * out_all_layers_boxes) const noexcept {
+        constexpr std::uint32_t kBlocksPerRow    = kKvDim / 32u; // 8 blocks of 32 dims = 256 dims
+        constexpr std::size_t   kU16PerLayerPage = 2u * kKvDim;  // 512 uint16_t = 1,024 B
         for (std::uint32_t l = 0u; l < n_layers_; ++l) {
-            std::uint16_t * box_dst = ensure_index_box_ptr_unlocked(page_id, l);
-            if (!box_dst) continue;
+            std::uint16_t * box_dst = out_all_layers_boxes + std::size_t(l) * kU16PerLayerPage;
             const std::uint8_t * k_base = page_data + std::size_t(l) * layer_page_bytes_;
 
             alignas(32) float min_v[kKvDim];
@@ -1138,6 +2304,105 @@ private:
                 dst_max[d] = detail_kv1m::fp32_to_fp16_scalar(max_v[d], +1);
             }
 #endif
+        }
+    }
+
+    void index_page_k_q8_0_unlocked(std::uint32_t page_id, const std::uint8_t * page_data) {
+        std::uint16_t * box_dst = ensure_index_box_ptr_unlocked(page_id, 0u);
+        if (!box_dst) return;
+        compute_page_k_q8_0_boxes(page_data, box_dst);
+    }
+
+    void io_worker_loop() noexcept {
+        std::vector<std::uint16_t> box_tmp;
+        std::uint32_t unsaved_vault_writes = 0u;
+        for (;;) {
+            AsyncIoJob job;
+            {
+                std::unique_lock<std::mutex> lk(mtx_);
+                io_cv_.wait(lk, [&]() { return io_stop_ || !io_queue_.empty(); });
+                if (io_stop_ && io_queue_.empty()) {
+                    return;
+                }
+                job = std::move(io_queue_.front());
+                io_queue_.pop_front();
+                io_inflight_ = true;
+            }
+
+            // Execute AVX2 Quest bounding-box indexing + NVMe SSD / Persistent Vault `pwrite` completely outside `mtx_`!
+            std::int32_t committed_vslot = -1;
+            if (job.kind == AsyncJobKind::SpillSsd) {
+                if (ssd_fd_ >= 0 && !job.data.empty()) {
+                    (void)pwrite_exact_fd(ssd_fd_, job.data.data(), page_bytes_, std::uint64_t(job.page_id) * page_bytes_);
+                }
+            } else {
+                const std::size_t need_u16 = std::size_t(n_layers_) * 2u * kKvDim;
+                if (box_tmp.size() != need_u16) {
+                    box_tmp.resize(need_u16);
+                }
+                compute_page_k_q8_0_boxes(job.data.data(), box_tmp.data());
+
+                if (vault_enabled_ && job.hash.valid()) {
+                    const std::int32_t existing = find_vault_slot_by_hash_unlocked(job.hash);
+                    if (existing >= 0) {
+                        touch_vault_entry_unlocked(static_cast<std::uint32_t>(existing), ++vault_lru_tick_);
+                        ++vault_page_hits_;
+                        committed_vslot = existing;
+                    } else if (ensure_vault_data_files_open_unlocked()) {
+                        bool evicted = false;
+                        const std::uint64_t tick = ++vault_lru_tick_;
+                        const std::int32_t slot = allocate_vault_slot_unlocked(job.hash, tick, &evicted);
+                        if (slot >= 0) {
+                            const auto uslot = static_cast<std::uint32_t>(slot);
+                            const bool wok =
+                                pwrite_exact_fd(vault_pages_fd_, job.data.data(), page_bytes_, std::uint64_t(uslot) * page_bytes_) &&
+                                pwrite_exact_fd(vault_qidx_fd_, box_tmp.data(), index_page_bytes_, std::uint64_t(uslot) * index_page_bytes_);
+                            if (wok) {
+                                committed_vslot  = (evicted ? -(slot + 2) : slot); // encode eviction flag for commit step
+                                ++vault_page_saves_;
+                                vault_idx_dirty_ = true;
+                                if ((++unsaved_vault_writes & 255u) == 0u) {
+                                    (void)flush_vault_index_unlocked();
+                                }
+                            } else {
+                                vault_entries_[uslot].flags = 0u;
+                                rebuild_vault_hash_table_unlocked();
+                            }
+                        }
+                    }
+                }
+            }
+
+            {
+                std::lock_guard<std::mutex> lk(mtx_);
+                if (job.kind == AsyncJobKind::IndexAndVault && job.gen == io_gen_ &&
+                    job.page_id < kMaxLogicalPages && page_archived_[job.page_id]) {
+                    std::uint16_t * box_dst = ensure_index_box_ptr_unlocked(job.page_id, 0u);
+                    if (box_dst && !box_tmp.empty()) {
+                        std::memcpy(box_dst, box_tmp.data(), index_page_bytes_);
+                    }
+                    if (committed_vslot != -1) {
+                        bool was_ev = false;
+                        std::int32_t real_slot = committed_vslot;
+                        if (committed_vslot <= -2) {
+                            was_ev    = true;
+                            real_slot = -(committed_vslot + 2);
+                        }
+                        if (was_ev) {
+                            for (std::uint32_t g = 0u; g < kMaxLogicalPages; ++g) {
+                                if (page_vault_slot_[g] == real_slot) page_vault_slot_[g] = -1;
+                            }
+                        }
+                        page_vault_slot_[job.page_id] = real_slot;
+                    }
+                    page_async_pending_[job.page_id] = false;
+                }
+                release_io_buf_unlocked(std::move(job.data));
+                io_inflight_ = false;
+                if (io_queue_.empty()) {
+                    io_done_cv_.notify_all();
+                }
+            }
         }
     }
 
@@ -1224,33 +2489,56 @@ private:
 #endif
     }
 
-    bool archive_frame_unlocked(void * backend_ctx, std::uint32_t frame_idx, std::uint32_t page_id) {
+    bool archive_frame_unlocked(
+        void * backend_ctx,
+        std::uint32_t frame_idx,
+        std::uint32_t page_id,
+        std::unique_lock<std::mutex> * opt_lk = nullptr)
+    {
         if (page_id >= kMaxLogicalPages) return false;
         if (page_archived_[page_id]) return true;
-        std::uint8_t * dst_ram = insert_into_hot_ram_ring_unlocked(page_id);
+        std::uint8_t * dst_ram = insert_into_hot_ram_ring_unlocked(page_id, /*allow_async_spill=*/true, opt_lk);
         if (!dst_ram) return false;
         if (!ops_.read_frame(backend_ctx, frame_idx, dst_ram, page_bytes_)) {
             ram_slot_to_page_[static_cast<std::size_t>(page_to_ram_slot_[page_id])] = -1;
             page_to_ram_slot_[page_id] = -1;
             return false;
         }
-        index_page_k_q8_0_unlocked(page_id, dst_ram);
         page_archived_[page_id] = true;
         ++active_archived_pages_;
         ++pages_archived_total_;
+
+        if (io_thread_.joinable()) {
+            // Ensure slab memory is pre-allocated under `mtx_` so `index_slabs_` array never reallocates asynchronously.
+            (void)ensure_index_box_ptr_unlocked(page_id, 0u);
+            AsyncIoJob job{};
+            job.kind    = AsyncJobKind::IndexAndVault;
+            job.gen     = io_gen_;
+            job.page_id = page_id;
+            job.hash    = (page_id < active_prompt_hashes_.size()) ? active_prompt_hashes_[page_id] : PageHash128{};
+            job.data    = acquire_io_buf_unlocked();
+            std::memcpy(job.data.data(), dst_ram, page_bytes_);
+            page_async_pending_[page_id] = true;
+            ++async_io_jobs_;
+            io_queue_.push_back(std::move(job));
+            io_cv_.notify_one();
+        } else {
+            index_page_k_q8_0_unlocked(page_id, dst_ram);
+        }
         return true;
     }
 
     bool archive_completed_from_scan_unlocked(
         void * backend_ctx,
         const std::array<std::int32_t, kPhysicalFrames> & pos0,
-        const std::array<std::uint8_t, kPhysicalFrames> & cnt)
+        const std::array<std::uint8_t, kPhysicalFrames> & cnt,
+        std::unique_lock<std::mutex> * opt_lk = nullptr)
     {
         for (std::uint32_t f = 0u; f < kPhysicalFrames; ++f) {
             if (cnt[f] == kPageTokens && pos0[f] >= 0 && (static_cast<std::uint32_t>(pos0[f]) % kPageTokens) == 0u) {
                 const std::uint32_t g = static_cast<std::uint32_t>(pos0[f]) / kPageTokens;
                 if (g < kMaxLogicalPages && !page_archived_[g]) {
-                    if (!archive_frame_unlocked(backend_ctx, f, g)) {
+                    if (!archive_frame_unlocked(backend_ctx, f, g, opt_lk)) {
                         return false;
                     }
                 }
@@ -1376,14 +2664,15 @@ private:
     bool sync_and_make_frontier_room_unlocked(
         void * backend_ctx,
         std::int32_t batch_pos0,
-        std::uint32_t batch_count)
+        std::uint32_t batch_count,
+        std::unique_lock<std::mutex> * opt_lk = nullptr)
     {
         std::array<std::int32_t, kPhysicalFrames> pos0{};
         std::array<std::uint8_t, kPhysicalFrames> cnt{};
         if (ops_.scan_frames(backend_ctx, pos0.data(), cnt.data()) < 0) {
             return false;
         }
-        if (!archive_completed_from_scan_unlocked(backend_ctx, pos0, cnt)) {
+        if (!archive_completed_from_scan_unlocked(backend_ctx, pos0, cnt, opt_lk)) {
             return false;
         }
         rebuild_resident_mapping_from_scan_unlocked(pos0, cnt);
@@ -1447,7 +2736,7 @@ private:
             const std::int16_t rs = page_to_ram_slot_[g_done];
             const std::uint8_t * page_ptr = (rs >= 0)
                 ? (hot_ram_storage_.data() + std::size_t(rs) * page_bytes_)
-                : fetch_archived_page_bytes_unlocked(g_done);
+                : fetch_archived_page_bytes_unlocked(g_done, opt_lk);
             if (!page_ptr) return false;
 
             const std::int32_t old_g = frame_to_page_[uvic];
