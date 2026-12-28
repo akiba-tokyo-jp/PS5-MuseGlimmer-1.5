@@ -32,6 +32,7 @@ struct GlimmerSamplingParams {
     float         presence_penalty  = 0.0f;
     std::uint32_t seed              = 0xFFFFFFFFu;
     bool          loop_breaker      = true;
+    std::uint32_t thought_token_budget = 0u; // Stage 3B (Plan 12B): s1 soft budget-forcing (0 = unlimited)
 
     bool is_pure_greedy() const noexcept {
         return temperature <= 0.0f &&
@@ -51,6 +52,13 @@ enum class GlimmerLoopAction : std::uint8_t {
 struct GlimmerCandidate {
     std::int32_t id    = 0;
     float        logit = -std::numeric_limits<float>::infinity();
+};
+
+struct GlimmerTreeRejectResult {
+    std::int32_t token_id           = 0;
+    int          accepted_slot      = -1; // -1 = all proposals rejected (residual sampled), 0..2 = accepted prop_ids[slot]
+    float        margin             = 0.0f;
+    bool         all_grammar_masked = false;
 };
 
 class GlimmerSamplerAndLoopController {
@@ -114,6 +122,8 @@ public:
         in_user_visible_msg_ = false;
         escape_steps_left_ = 0u;
         steps_since_trigger_ = 1000u;
+        thought_tokens_emitted_ = 0u;
+        thought_budget_triggered_ = false;
         thought_loop_triggers_ = 0u;
         content_loop_triggers_ = 0u;
         total_escapes_ = 0u;
@@ -185,6 +195,20 @@ public:
         return cfg_.is_pure_greedy() && escape_steps_left_ == 0u && forced_tokens_.empty() && banned_next_ids_.empty();
     }
 
+    bool allow_stochastic_speculative_drafting() const noexcept {
+        return escape_steps_left_ == 0u && forced_tokens_.empty() && banned_next_ids_.empty();
+    }
+
+    bool has_active_penalties() const noexcept {
+        return (cfg_.repeat_penalty != 1.0f || cfg_.frequency_penalty != 0.0f ||
+                cfg_.presence_penalty != 0.0f || escape_steps_left_ > 0u) &&
+               !active_ids_.empty();
+    }
+
+    const std::vector<std::int32_t> & active_penalty_ids() const noexcept {
+        return active_ids_;
+    }
+
     bool in_self_thought() const noexcept { return in_self_thought_; }
     bool in_user_visible_msg() const noexcept { return in_user_visible_msg_; }
     std::uint32_t escape_steps_left() const noexcept { return escape_steps_left_; }
@@ -206,14 +230,27 @@ public:
         forced_tokens_.clear();
     }
 
+    const std::deque<std::int32_t> & forced_tokens() const noexcept {
+        return forced_tokens_;
+    }
+
+    std::uint32_t thought_tokens_emitted() const noexcept {
+        return thought_tokens_emitted_;
+    }
+
     // GrammarFilterFn (optional): takes (GlimmerCandidate * data, std::size_t count) and sets invalid logits to -INFINITY.
-    std::int32_t sample_from_full_or_q4am(
+    // Multi-round lossless speculative tree rejection (Leviathan et al. 2023 / EAGLE-2 / SpecHub):
+    // Evaluates deterministic proposals `prop_ids[0..n_props-1]` sequentially against exact residual distributions p^(r),
+    // guaranteeing Pr(output == x) == p(x) for every token x in {0 .. n_vocab - 1} with zero distribution distortion.
+    GlimmerTreeRejectResult sample_tree_node_lossless(
         const float * lg,
         int n_vocab,
-        const std::function<void(GlimmerCandidate *, std::size_t)> & grammar_filter = nullptr,
-        float * out_margin = nullptr)
+        const std::int32_t * prop_ids,
+        std::size_t n_props,
+        const std::function<void(GlimmerCandidate *, std::size_t)> & grammar_filter = nullptr)
     {
-        if (!lg || n_vocab <= 0) return 0;
+        GlimmerTreeRejectResult res{};
+        if (!lg || n_vocab <= 0) return res;
 
         float eff_temp = cfg_.temperature;
         std::int32_t eff_top_k = cfg_.top_k;
@@ -242,7 +279,6 @@ public:
 
         std::vector<GlimmerCandidate> cands;
 
-        // Defensive Q4AM 4 KiB GPU Top-2 packet handling (if ever invoked on a Q4AM buffer)
         std::uint32_t hdr[4]{};
         if (n_vocab >= 1028) {
             std::memcpy(hdr, lg, sizeof(hdr));
@@ -252,7 +288,44 @@ public:
                               hdr[1] == 0x34514D41u &&
                               hdr[2] == static_cast<std::uint32_t>(n_vocab) &&
                               hdr[3] == 0xA55AA55Au);
-        if (is_q4am) {
+        const bool is_q4sk = (n_vocab >= 1556 &&
+                              hdr[0] == 0x5134534Bu &&
+                              hdr[1] == 0x4B533451u &&
+                              hdr[2] == static_cast<std::uint32_t>(n_vocab) &&
+                              hdr[3] >= 1u && hdr[3] <= 776u);
+        if (is_q4sk) {
+            const std::uint32_t count_k = hdr[3];
+            cands.reserve(count_k);
+            for (std::uint32_t i = 0u; i < count_k; ++i) {
+                float rv = 0.0f;
+                std::uint32_t id_u = 0xFFFFFFFFu;
+                std::memcpy(&rv, lg + 4u + 2u * i, sizeof(float));
+                std::memcpy(&id_u, lg + 4u + 2u * i + 1u, sizeof(std::uint32_t));
+                const std::int32_t cid = static_cast<std::int32_t>(id_u);
+                if (cid < 0 || cid >= n_vocab || is_banned(cid) || !std::isfinite(rv)) continue;
+                const std::uint32_t cnt = (static_cast<std::size_t>(cid) < tok_counts_.size())
+                    ? tok_counts_[static_cast<std::size_t>(cid)]
+                    : 0u;
+                const float sc = apply_penalties(scale_and_softcap_logit(rv), cnt, eff_rep, eff_freq, eff_pres);
+                cands.push_back(GlimmerCandidate{ cid, sc });
+            }
+            if (grammar_filter && !cands.empty()) {
+                std::sort(cands.begin(), cands.end(), [](const GlimmerCandidate & a, const GlimmerCandidate & b) {
+                    return a.id < b.id;
+                });
+                grammar_filter(cands.data(), cands.size());
+                cands.erase(
+                    std::remove_if(cands.begin(), cands.end(), [](const GlimmerCandidate & c) {
+                        return !std::isfinite(c.logit);
+                    }),
+                    cands.end());
+                if (cands.empty()) {
+                    // Signal caller to fetch full 202K logits row for GBNF fallback (preserve banned_next_ids_ for retry!)
+                    res.all_grammar_masked = true;
+                    return res;
+                }
+            }
+        } else if (is_q4am) {
             cands.reserve(256u);
             for (unsigned wg = 0; wg < 256u; ++wg) {
                 std::uint32_t pkt[4]{};
@@ -379,8 +452,7 @@ public:
         banned_next_ids_.clear();
 
         if (cands.empty()) {
-            if (out_margin) *out_margin = 0.0f;
-            return 0;
+            return res;
         }
 
         std::sort(cands.begin(), cands.end(), [](const GlimmerCandidate & a, const GlimmerCandidate & b) {
@@ -388,12 +460,19 @@ public:
             return a.id < b.id;
         });
 
-        if (out_margin) {
-            *out_margin = (cands.size() >= 2u) ? (cands[0].logit - cands[1].logit) : 0.0f;
-        }
+        res.margin = (cands.size() >= 2u) ? (cands[0].logit - cands[1].logit) : 0.0f;
 
         if (eff_temp <= 0.0f || cands.size() == 1u) {
-            return cands[0].id;
+            res.token_id = cands[0].id;
+            if (prop_ids) {
+                for (std::size_t s = 0u; s < n_props; ++s) {
+                    if (prop_ids[s] == res.token_id) {
+                        res.accepted_slot = static_cast<int>(s);
+                        break;
+                    }
+                }
+            }
+            return res;
         }
 
         if (eff_top_k > 0 && static_cast<std::size_t>(eff_top_k) < cands.size()) {
@@ -434,17 +513,88 @@ public:
         }
 
         if (cands.size() == 1u || !(total_w > 0.0)) {
-            return cands[0].id;
+            res.token_id = cands[0].id;
+            if (prop_ids) {
+                for (std::size_t s = 0u; s < n_props; ++s) {
+                    if (prop_ids[s] == res.token_id) {
+                        res.accepted_slot = static_cast<int>(s);
+                        break;
+                    }
+                }
+            }
+            return res;
         }
 
-        std::uniform_real_distribution<double> dist(0.0, total_w);
+        double rem_w = total_w;
+        if (prop_ids && n_props > 0u) {
+            for (std::size_t s = 0u; s < n_props; ++s) {
+                const std::int32_t did = prop_ids[s];
+                if (did < 0) continue;
+                std::size_t hit_i = cands.size();
+                for (std::size_t i = 0u; i < cands.size(); ++i) {
+                    if (cands[i].id == did) {
+                        hit_i = i;
+                        break;
+                    }
+                }
+                if (hit_i < cands.size() && weights[hit_i] > 0.0 && rem_w > 1e-18) {
+                    const double alpha = std::min(1.0, weights[hit_i] / rem_w);
+                    if (alpha >= 1.0 - 1e-12) {
+                        res.token_id = did;
+                        res.accepted_slot = static_cast<int>(s);
+                        return res;
+                    }
+                    std::uniform_real_distribution<double> udist(0.0, 1.0);
+                    if (udist(rng_) < alpha) {
+                        res.token_id = did;
+                        res.accepted_slot = static_cast<int>(s);
+                        return res;
+                    }
+                    rem_w -= weights[hit_i];
+                    weights[hit_i] = 0.0;
+                }
+            }
+        }
+
+        if (!(rem_w > 1e-18)) {
+            for (std::size_t i = 0u; i < cands.size(); ++i) {
+                if (weights[i] > 0.0) {
+                    res.token_id = cands[i].id;
+                    return res;
+                }
+            }
+            res.token_id = cands[0].id;
+            return res;
+        }
+
+        std::uniform_real_distribution<double> dist(0.0, rem_w);
         const double r = dist(rng_);
         double cum = 0.0;
+        std::int32_t last_nz = cands[0].id;
         for (std::size_t i = 0u; i < weights.size(); ++i) {
+            if (weights[i] <= 0.0) continue;
+            last_nz = cands[i].id;
             cum += weights[i];
-            if (r <= cum) return cands[i].id;
+            if (r <= cum) {
+                res.token_id = cands[i].id;
+                return res;
+            }
         }
-        return cands.back().id;
+        res.token_id = last_nz;
+        return res;
+    }
+
+    std::int32_t sample_from_full_or_q4am(
+        const float * lg,
+        int n_vocab,
+        const std::function<void(GlimmerCandidate *, std::size_t)> & grammar_filter = nullptr,
+        float * out_margin = nullptr,
+        bool * out_all_grammar_masked = nullptr)
+    {
+        const GlimmerTreeRejectResult r = sample_tree_node_lossless(lg, n_vocab, nullptr, 0u, grammar_filter);
+        if (out_margin) *out_margin = r.margin;
+        if (out_all_grammar_masked) *out_all_grammar_masked = r.all_grammar_masked;
+        return r.token_id;
     }
 
     // Observe every emitted token, update ATEM to=self state & penalty ring, and detect repetition loops.
@@ -462,6 +612,7 @@ public:
         ++steps_since_trigger_;
 
         // Track ATEM `to=self` private reasoning and `to=user` / `to=commentary` visible body boundaries
+        const bool was_in_self_thought = in_self_thought_;
         const bool was_in_user_msg = in_user_visible_msg_;
         if (tid == kGlimmerEomTokenId || tid == kGlimmerEotTokenId ||
             piece.find("<|eom|>") != std::string::npos ||
@@ -470,6 +621,9 @@ public:
             in_user_visible_msg_ = false;
             channel_tail_.clear();
         } else {
+            if (was_in_self_thought) {
+                ++thought_tokens_emitted_;
+            }
             if (was_in_user_msg) {
                 user_msg_ids_.push_back(tid);
             }
@@ -488,6 +642,25 @@ public:
                 user_msg_ids_.clear();
                 channel_tail_.clear();
             }
+        }
+
+        // Stage 3B (Plan 12B - s1 Soft Budget-Forcing):
+        // When `thought_token_budget` is reached inside `to=self`, cleanly transition into
+        // `<|eom|><|start|>assistant to=user<|message|>` WITHOUT setting `escape_steps_left_` perturbation,
+        // preserving 100% lossless target distribution and 40+ tok/s speculative decoding on the user reply!
+        if (!is_eog_token && in_self_thought_ && forced_tokens_.empty() &&
+            !thought_budget_triggered_ && cfg_.thought_token_budget > 0u &&
+            thought_tokens_emitted_ >= cfg_.thought_token_budget) {
+            thought_budget_triggered_ = true;
+            ++total_thought_closures_;
+            forced_tokens_.push_back(kGlimmerEomTokenId);
+            if (!has_gbnf_grammar && tokenize_special) {
+                const auto hdr_toks = tokenize_special("<|start|>assistant to=user<|message|>");
+                for (std::int32_t ht : hdr_toks) {
+                    if (ht >= 0 && ht < n_vocab_) forced_tokens_.push_back(ht);
+                }
+            }
+            return GlimmerLoopAction::ForceCloseThought;
         }
 
         if (!cfg_.loop_breaker || is_eog_token || !forced_tokens_.empty()) {
@@ -794,6 +967,8 @@ private:
     bool          in_user_visible_msg_      = false;
     std::uint32_t escape_steps_left_        = 0u;
     std::uint32_t steps_since_trigger_      = 1000u;
+    std::uint32_t thought_tokens_emitted_   = 0u;
+    bool          thought_budget_triggered_ = false;
     std::uint32_t thought_loop_triggers_    = 0u;
     std::uint32_t content_loop_triggers_    = 0u;
     std::uint32_t total_escapes_            = 0u;

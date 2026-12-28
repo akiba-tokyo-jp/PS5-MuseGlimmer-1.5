@@ -21,6 +21,7 @@ class TestDualPs5Pipeline(unittest.TestCase):
         harness_src = r"""
 #define GLIMMER15_NATIVE_TITLE 1
 #include "glimmer15_dual_pipeline.h"
+#include "../glimmer15/glimmer15_loop_and_sampler.h"
 #include "memory_admission.h"
 #include <cassert>
 #include <cmath>
@@ -694,6 +695,197 @@ int main() {
         assert(seen_ctree6_meta.load(std::memory_order_acquire) != 0u);
         c6.shutdown();
         ctree6_tail.join();
+    }
+
+    // 11. Stage 2 (Plans 5 & 6) + Stage 3B (Plans 12B, 12C, 12D):
+    //     - Q4SK 6,224-byte Top-512+Penalized codec & exact greedy/penalized agreement with full 202K logits
+    //     - Lossless multi-round stochastic tree rejection Monte Carlo distribution exactness (TVD < 0.015)
+    //     - DualStochCommitAck 48-byte deferred-commit loopback RPC + StrictFp16 flag propagation + auto-reconnect
+    //     - s1 soft thought_token_budget transition without escape_steps_left perturbation
+    {
+        std::vector<float> full_lg(kDualVocabSize, -12.0f);
+        for (uint32_t i = 0; i < 600u; ++i) {
+            full_lg[1000u + i] = 8.0f - 0.01f * float(i);
+        }
+        // Token 199999 is outside unpenalized Top-512 (logit = 1.5f < 2.88f cutoff), and token 1000 is inside Top-512
+        full_lg[199999] = 1.5f;
+        const int32_t pen_list[2] = { 1000, 199999 };
+        std::vector<float> q4sk_pkt(kDualQ4skFloats, 0.0f);
+        assert(encode_q4sk_packet_from_logits(full_lg.data(), kDualVocabSize, pen_list, 2u, q4sk_pkt.data()));
+
+        int32_t sk_gid = -1;
+        float sk_gmg = 0.0f;
+        assert(decode_q4am_greedy_id(q4sk_pkt.data(), kDualVocabSize, &sk_gid, &sk_gmg));
+        assert(sk_gid == 1000 && std::fabs(sk_gmg - 0.01f) < 1e-4f);
+
+        // Penalize top tokens 1000..1002 heavily and verify Q4SK matches full-202K penalized winner bit-for-bit
+        glimmer15::GlimmerSamplingParams gp{};
+        gp.temperature = 0.0f;
+        gp.repeat_penalty = 1.45f;
+        glimmer15::GlimmerSamplerAndLoopController s_full, s_q4sk;
+        s_full.reset(gp, int(kDualVocabSize), 7u);
+        s_q4sk.reset(gp, int(kDualVocabSize), 7u);
+        (void)s_full.on_token_emitted(1000, "a", false, false);
+        (void)s_q4sk.on_token_emitted(1000, "a", false, false);
+        const auto r_full = s_full.sample_tree_node_lossless(full_lg.data(), int(kDualVocabSize), nullptr, 0u);
+        const auto r_q4sk = s_q4sk.sample_tree_node_lossless(q4sk_pkt.data(), int(kDualVocabSize), nullptr, 0u);
+        assert(r_full.token_id == 1001 && r_q4sk.token_id == r_full.token_id);
+
+        // Monte Carlo verification that multi-round 3-branch tree rejection preserves exact target distribution!
+        std::vector<float> mc_lg(kDualVocabSize, -50.0f);
+        const int32_t supp[6] = { 10, 20, 30, 40, 50, 60 };
+        const float   raws[6] = { 7.5f, 6.8f, 6.2f, 5.4f, 4.9f, 4.1f };
+        for (int i = 0; i < 6; ++i) mc_lg[supp[i]] = raws[i];
+        std::vector<float> mc_q4sk(kDualQ4skFloats, 0.0f);
+        assert(encode_q4sk_packet_from_logits(mc_lg.data(), kDualVocabSize, &supp[0], 1u, mc_q4sk.data()));
+
+        glimmer15::GlimmerSamplingParams sp{};
+        sp.temperature = 0.75f;
+        sp.top_p = 0.94f;
+        sp.repeat_penalty = 1.12f;
+        sp.seed = 123456u;
+        glimmer15::GlimmerSamplerAndLoopController mc_base, mc_tree;
+        mc_base.reset(sp, int(kDualVocabSize), 1u);
+        mc_tree.reset(sp, int(kDualVocabSize), 1u);
+        (void)mc_base.on_token_emitted(10, "x", false, false);
+        (void)mc_tree.on_token_emitted(10, "x", false, false);
+
+        const int32_t tree_props[3] = { 30, 50, 20 }; // 3-branch CTree proposals
+        constexpr int kTrials = 24000;
+        std::array<int, 6> cnt_base{}, cnt_tree{};
+        for (int t = 0; t < kTrials; ++t) {
+            const auto rb = mc_base.sample_tree_node_lossless(mc_lg.data(), int(kDualVocabSize), nullptr, 0u);
+            const auto rt = mc_tree.sample_tree_node_lossless(mc_q4sk.data(), int(kDualVocabSize), tree_props, 3u);
+            for (int i = 0; i < 6; ++i) {
+                if (rb.token_id == supp[i]) ++cnt_base[i];
+                if (rt.token_id == supp[i]) ++cnt_tree[i];
+            }
+        }
+        double tvd = 0.0;
+        for (int i = 0; i < 6; ++i) {
+            tvd += 0.5 * std::fabs(double(cnt_base[i] - cnt_tree[i]) / double(kTrials));
+        }
+        assert(tvd < 0.015); // Mathematically lossless target distribution!
+
+        // Stage 3B (Plan 12B): s1 soft thought_token_budget closes to=self without escape_steps_left perturbation
+        glimmer15::GlimmerSamplingParams bp{};
+        bp.thought_token_budget = 4u;
+        glimmer15::GlimmerSamplerAndLoopController b_ctrl;
+        b_ctrl.reset(bp, int(kDualVocabSize), 9u);
+        auto tok_fn = [](const std::string &) -> std::vector<int32_t> { return { 200006, 501, 502, 200023 }; };
+        assert(b_ctrl.on_token_emitted(200006, "to=self<|message|>", false, false, tok_fn) == glimmer15::GlimmerLoopAction::None);
+        assert(b_ctrl.in_self_thought());
+        assert(b_ctrl.on_token_emitted(11, "t1 ", false, false, tok_fn) == glimmer15::GlimmerLoopAction::None);
+        assert(b_ctrl.on_token_emitted(12, "t2 ", false, false, tok_fn) == glimmer15::GlimmerLoopAction::None);
+        assert(b_ctrl.on_token_emitted(13, "t3 ", false, false, tok_fn) == glimmer15::GlimmerLoopAction::None);
+        assert(b_ctrl.on_token_emitted(14, "t4 ", false, false, tok_fn) == glimmer15::GlimmerLoopAction::ForceCloseThought);
+        assert(b_ctrl.escape_steps_left() == 0u); // Zero sampling perturbation!
+        assert(b_ctrl.forced_tokens().size() == 5u && b_ctrl.forced_tokens().front() == 200007);
+
+        // Stage 2 + Stage 3B Loopback RPC: DualStochCommitAck + StrictFp16 flag + kv_slot_restore auto-reconnect
+        const int lfd_s = ::socket(AF_INET, SOCK_STREAM, 0);
+        assert(lfd_s >= 0);
+        sockaddr_in as{};
+        as.sin_family = AF_INET;
+        as.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        as.sin_port = 0;
+        assert(::bind(lfd_s, reinterpret_cast<const sockaddr *>(&as), sizeof(as)) == 0);
+        socklen_t alens = sizeof(as);
+        assert(::getsockname(lfd_s, reinterpret_cast<sockaddr *>(&as), &alens) == 0);
+        const int ports = ntohs(as.sin_port);
+        assert(::listen(lfd_s, 4) == 0);
+
+        std::atomic<bool> saw_strict_flag{false};
+        std::atomic<uint32_t> saw_ack_commit{0u};
+        std::thread stoch_tail([&]() {
+            // Connection 1: handle PingStatus, then drop socket on first KvSlotRestore to test Plan 12D auto-reconnect!
+            int cf1 = ::accept(lfd_s, nullptr, nullptr);
+            assert(cf1 >= 0);
+            DualRpcReqHeader rq{};
+            assert(recv_all_exact(cf1, &rq, sizeof(rq)) && rq.cmd == kDualCmdPingStatus);
+            DualTailStatusPayload st{};
+            st.n_ctx = 131072u;
+            st.trunk_layers = 24u;
+            DualRpcRespHeader rp{ kDualRespMagic, rq.cmd, kDualStatusOk, rq.seq_no, sizeof(st), 0, 0, 0, 0 };
+            iovec iov0[2] = { { &rp, sizeof(rp) }, { &st, sizeof(st) } };
+            assert(send_iov_exact(cf1, iov0, 2));
+            // Drop cf1 right when KvSlotRestore arrives!
+            assert(recv_all_exact(cf1, &rq, sizeof(rq)) && rq.cmd == kDualCmdKvOp);
+            ::close(cf1);
+
+            // Connection 2: accept reconnected client, succeed on KvSlotRestore, and handle deferred-commit Q4SK DecodeVerify!
+            int cf2 = ::accept(lfd_s, nullptr, nullptr);
+            assert(cf2 >= 0);
+            assert(recv_all_exact(cf2, &rq, sizeof(rq)) && rq.cmd == kDualCmdKvOp && rq.arg0 == kDualKvSlotRestore);
+            DualKvSlotKeyPayload kp{};
+            assert(recv_all_exact(cf2, &kp, sizeof(kp)) && kp.token_count == 1280u);
+            DualRpcRespHeader rp_kv{ kDualRespMagic, rq.cmd, kDualStatusOk, rq.seq_no, 0u, 0, 0, 0, 0 };
+            assert(send_all_exact(cf2, &rp_kv, sizeof(rp_kv)));
+
+            assert(recv_all_exact(cf2, &rq, sizeof(rq)) && rq.cmd == kDualCmdDecodeVerify);
+            if ((rq.flags & kDualDecodeFlagStrictFp16) != 0u) {
+                saw_strict_flag.store(true, std::memory_order_release);
+            }
+            assert((rq.flags & kDualDecodeFlagCompactSample) != 0u);
+            assert((rq.flags & kDualDecodeFlagDeferCommit) != 0u);
+            std::vector<uint8_t> pl(rq.payload_bytes);
+            assert(recv_all_exact(cf2, pl.data(), pl.size()));
+            const uint32_t ncols = uint32_t(rq.arg1);
+            std::vector<float> sk_rows(size_t(ncols) * kDualQ4skFloats, 0.0f);
+            for (uint32_t c = 0; c < ncols; ++c) {
+                std::memcpy(sk_rows.data() + size_t(c) * kDualQ4skFloats, q4sk_pkt.data(), kDualQ4skBytes);
+            }
+            DualRpcRespHeader rp_dec{
+                kDualRespMagic, rq.cmd, kDualStatusOk, rq.seq_no,
+                uint32_t(sk_rows.size() * sizeof(float)), -1, 0, 0, 0
+            };
+            iovec iov_sk[2] = { { &rp_dec, sizeof(rp_dec) }, { sk_rows.data(), sk_rows.size() * sizeof(float) } };
+            assert(send_iov_exact(cf2, iov_sk, 2));
+
+            DualStochCommitAck ack{};
+            assert(recv_all_exact(cf2, &ack, sizeof(ack)) && ack.magic == kDualStochAckMagic);
+            saw_ack_commit.store(ack.n_committed_kv, std::memory_order_release);
+            if (ack.want_next_df != 0u) {
+                DualDraftBlockTail dt{};
+                dt.anchor_tok = ack.bonus_tok;
+                dt.n_draft = 2u;
+                dt.draft_ids[0] = 701;
+                dt.draft_ids[1] = 702;
+                assert(send_all_exact(cf2, &dt, sizeof(dt)));
+            }
+            ::close(cf2);
+            ::close(lfd_s);
+        });
+
+        DualPipelineConfig cfgs{};
+        cfgs.role = PipelineRole::Head;
+        cfgs.peer_host = "127.0.0.1";
+        cfgs.peer_port = ports;
+        DualPipelineClient cs;
+        assert(cs.init(cfgs));
+        assert(cs.kv_slot_restore(0x123456789ABCDEF0ull, 1280u)); // Transparently reconnects on connection drop!
+        assert(cs.consume_reconnected_flag());
+
+        cs.set_strict_fp16_determinism(true);
+        std::vector<uint8_t> pre_x(2u * kDualX27Q16Bytes, 0);
+        std::vector<uint8_t> pre_t(2u * kDualTapQ4Bytes, 0);
+        const int32_t d_in[1] = { 1000 };
+        uint32_t sk_stride = 0u;
+        const float * rx_sk = cs.decode_verify_step(
+            1280, 2u, d_in, nullptr, nullptr, nullptr, nullptr, false, true, kDualVocabSize, &sk_stride,
+            false, 1u, 0u, 0u, -1, 0u, -1.0f, true, -1, 0u, 0u, -1, pre_x.data(), pre_t.data(),
+            /*want_compact_sample=*/true, /*want_defer_commit=*/true, pen_list, 2u);
+        assert(rx_sk != nullptr && sk_stride == kDualQ4skFloats);
+        assert(cs.has_pending_stoch_ack());
+        const int32_t obs2[2] = { 1000, 1001 };
+        cs.commit_stoch_verify_step(1280, 2u, 0u, true, 1001, obs2, 2u);
+        assert(!cs.has_pending_stoch_ack());
+        int32_t next_d[16]{};
+        assert(cs.take_staged_draft(1001, 1282, 15u, next_d) == 2u && next_d[0] == 701 && next_d[1] == 702);
+        assert(saw_strict_flag.load(std::memory_order_acquire));
+        assert(saw_ack_commit.load(std::memory_order_acquire) == 2u);
+        cs.shutdown();
+        stoch_tail.join();
     }
 
     return 0;

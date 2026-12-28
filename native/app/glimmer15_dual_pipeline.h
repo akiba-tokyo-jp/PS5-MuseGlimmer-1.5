@@ -135,6 +135,12 @@ static constexpr std::uint32_t kDualQ4amFloats    = 1028u;
 static constexpr std::uint32_t kDualQ4amBytes     = kDualQ4amFloats * sizeof(float); // 4,112 B
 static constexpr std::uint32_t kDualQ4t2Floats    = 6u;
 static constexpr std::uint32_t kDualQ4t2Bytes     = kDualQ4t2Floats * sizeof(float); // 24 B (-99.4% return payload!)
+static constexpr std::uint32_t kDualQ4skMaxUnpen  = 512u;
+static constexpr std::uint32_t kDualMaxPenIds     = 264u; // <= 256 penalty window + <= 8 batch draft tokens
+static constexpr std::uint32_t kDualQ4skMaxPairs  = kDualQ4skMaxUnpen + kDualMaxPenIds; // 776 pairs
+static constexpr std::uint32_t kDualQ4skFloats    = 4u + 2u * kDualQ4skMaxPairs; // 1,556 floats
+static constexpr std::uint32_t kDualQ4skBytes     = kDualQ4skFloats * sizeof(float); // 6,224 B (-99.23% vs 808.2 KiB!)
+static constexpr std::uint32_t kDualStochAckMagic = 0x4B434153u; // "SACK"
 static constexpr std::uint32_t kDualX27Q16Blocks  = kDualEmbdDim / 32u;              // 208 Q16_0 blocks
 static constexpr std::uint32_t kDualX27Q16Bytes   = kDualX27Q16Blocks * 68u;         // 14,144 B/token (-46.9% vs FP32!)
 static constexpr std::uint32_t kDualTapFloats     = 3u * kDualEmbdDim;               // 19,968 floats
@@ -150,8 +156,9 @@ static constexpr std::uint32_t kDualMaxInject5Batch = 64u;
 // Wire commands
 static constexpr std::uint16_t kDualCmdPingStatus   = 1u;
 static constexpr std::uint16_t kDualCmdKvOp         = 2u;
-static constexpr std::uint16_t kDualCmdPrefillChunk = 3u;
-static constexpr std::uint16_t kDualCmdDecodeVerify = 4u;
+static constexpr std::uint16_t kDualCmdPrefillChunk    = 3u;
+static constexpr std::uint16_t kDualCmdDecodeVerify    = 4u;
+static constexpr std::uint16_t kDualCmdFetchLastLogits = 5u;
 static constexpr std::uint16_t kDualCmdVaultPing       = 10u;
 static constexpr std::uint16_t kDualCmdVaultPut        = 11u;
 static constexpr std::uint16_t kDualCmdVaultGet        = 12u;
@@ -171,6 +178,14 @@ static constexpr std::int32_t kDualKvRestoreLiveSwaAndTrim = 3;
 static constexpr std::int32_t kDualKvSlotSave              = 4;
 static constexpr std::int32_t kDualKvSlotRestore           = 5;
 static constexpr std::int32_t kDualKvFinishRequest         = 6;
+static constexpr std::int32_t kDualKvObserveTokens         = 7;
+static constexpr std::uint32_t kDualMaxObserveBatch        = 4096u;
+
+// Wire mode bits packed into upper 3 bits (0xE0) of `block_tokens` low byte (eff_bt occupies bits 0..4: 2..16):
+// Default (0x00) = Idle Lookahead OFF (proven faster: 2.39 vs 2.23 tok/step) + Auto Shortlist/Full LM Head!
+static constexpr std::uint32_t kDualWireBtEnableIdleLa     = 0x20u;
+static constexpr std::uint32_t kDualWireBtForceShortlist   = 0x40u;
+static constexpr std::uint32_t kDualWireBtForceFullLmh     = 0x80u;
 
 // Response status codes
 static constexpr std::uint16_t kDualStatusOk   = 0u;
@@ -183,16 +198,21 @@ static constexpr std::uint16_t kDualPrefillFlagFullLogits  = (1u << 1);
 static constexpr std::uint16_t kDualPrefillFlagSaveLiveSwa = (1u << 2);
 static constexpr std::uint16_t kDualPrefillFlagWantDflash  = (1u << 3);
 static constexpr std::uint16_t kDualPrefillFlagX27Q16      = (1u << 4);
-static constexpr std::uint16_t kDualPrefillFlagTapsQ4      = (1u << 5);
-static constexpr std::uint16_t kDualPrefillFlagTreeDraft   = (1u << 6);
+static constexpr std::uint16_t kDualPrefillFlagTapsQ4        = (1u << 5);
+static constexpr std::uint16_t kDualPrefillFlagTreeDraft     = (1u << 6);
+static constexpr std::uint16_t kDualPrefillFlagCompactSample = (1u << 7);
+static constexpr std::uint16_t kDualPrefillFlagStrictFp16    = (1u << 8);
 
 // DecodeVerify flags
-static constexpr std::uint16_t kDualDecodeFlagFullLogits  = (1u << 0);
-static constexpr std::uint16_t kDualDecodeFlagWantDflash  = (1u << 1);
-static constexpr std::uint16_t kDualDecodeFlagX27Q16      = (1u << 2);
-static constexpr std::uint16_t kDualDecodeFlagTapsQ4      = (1u << 3);
-static constexpr std::uint16_t kDualDecodeFlagCompactTop2 = (1u << 4);
-static constexpr std::uint16_t kDualDecodeFlagTreeVerify  = (1u << 5);
+static constexpr std::uint16_t kDualDecodeFlagFullLogits    = (1u << 0);
+static constexpr std::uint16_t kDualDecodeFlagWantDflash    = (1u << 1);
+static constexpr std::uint16_t kDualDecodeFlagX27Q16        = (1u << 2);
+static constexpr std::uint16_t kDualDecodeFlagTapsQ4        = (1u << 3);
+static constexpr std::uint16_t kDualDecodeFlagCompactTop2   = (1u << 4);
+static constexpr std::uint16_t kDualDecodeFlagTreeVerify    = (1u << 5);
+static constexpr std::uint16_t kDualDecodeFlagCompactSample = (1u << 6);
+static constexpr std::uint16_t kDualDecodeFlagDeferCommit   = (1u << 7);
+static constexpr std::uint16_t kDualDecodeFlagStrictFp16    = (1u << 8);
 
 #pragma pack(push, 1)
 struct DualRpcReqHeader {
@@ -241,6 +261,17 @@ struct DualDraftBlockTail {
     std::int32_t  draft_ids[kDualMaxVerifyCols];
 };
 static_assert(sizeof(DualDraftBlockTail) == 72, "DualDraftBlockTail must be 72 bytes");
+
+struct DualStochCommitAck {
+    std::uint32_t magic;          // kDualStochAckMagic ("SACK")
+    std::uint16_t n_committed_kv; // 1 .. kDualMaxVerifyCols
+    std::uint8_t  branch;         // 0 = linear/Branch A, 1 = Branch B, 2 = Branch C
+    std::uint8_t  want_next_df;   // 1 = run DFlash-2 on bonus_tok & send 72B dtail, 0 = skip dtail
+    std::int32_t  bonus_tok;      // Head's sampled next_pending (-1 if none)
+    std::uint32_t n_obs_toks;     // 0 .. 8 emitted tokens to observe into sl_live_bits
+    std::int32_t  obs_toks[8];    // actual emitted tokens on this step
+};
+static_assert(sizeof(DualStochCommitAck) == 48, "DualStochCommitAck must be 48 bytes");
 
 struct DualTailStatusPayload {
     std::uint32_t n_ctx;
@@ -808,6 +839,17 @@ inline bool is_q4t2_packet(const float * logits, std::uint32_t n_vocab) noexcept
            hdr[3] == 0xA55AA55Au;
 }
 
+inline bool is_q4sk_packet(const float * logits, std::uint32_t n_vocab) noexcept {
+    if (!logits || n_vocab < kDualQ4skFloats) return false;
+    std::uint32_t hdr[4]{};
+    std::memcpy(hdr, logits, sizeof(hdr));
+    return hdr[0] == 0x5134534Bu &&
+           hdr[1] == 0x4B533451u &&
+           hdr[2] == n_vocab &&
+           hdr[3] >= 1u &&
+           hdr[3] <= kDualQ4skMaxPairs;
+}
+
 inline bool decode_q4am_greedy_id(
     const float * logits,
     std::uint32_t n_vocab,
@@ -824,6 +866,32 @@ inline bool decode_q4am_greedy_id(
         }
         *out_id = bid;
         if (out_margin) *out_margin = logits[5];
+        return true;
+    }
+    if (is_q4sk_packet(logits, n_vocab)) {
+        std::uint32_t qhdr[4]{};
+        std::memcpy(qhdr, logits, sizeof(qhdr));
+        float b1 = -std::numeric_limits<float>::infinity();
+        float b2 = -std::numeric_limits<float>::infinity();
+        std::int32_t bid = 2147483647;
+        for (std::uint32_t i = 0u; i < qhdr[3]; ++i) {
+            float rv = 0.0f;
+            std::uint32_t id_u = 0xFFFFFFFFu;
+            std::memcpy(&rv, logits + 4u + 2u * i, sizeof(float));
+            std::memcpy(&id_u, logits + 4u + 2u * i + 1u, sizeof(std::uint32_t));
+            const std::int32_t cid = static_cast<std::int32_t>(id_u);
+            if (cid < 0 || static_cast<std::uint32_t>(cid) >= n_vocab || !std::isfinite(rv)) continue;
+            if (rv > b1 || (rv == b1 && cid < bid)) {
+                b2 = b1;
+                b1 = rv;
+                bid = cid;
+            } else if (rv > b2) {
+                b2 = rv;
+            }
+        }
+        if (!std::isfinite(b1) || bid < 0 || static_cast<std::uint32_t>(bid) >= n_vocab) return false;
+        *out_id = bid;
+        if (out_margin) *out_margin = std::isfinite(b2) ? (b1 - b2) : 0.0f;
         return true;
     }
     if (!is_q4am_packet(logits, n_vocab)) return false;
@@ -953,6 +1021,201 @@ inline bool encode_q4t2_packet_from_logits(
     out_6[5] = margin;
     if (out_best_id) *out_best_id = bid;
     if (out_margin)  *out_margin  = margin;
+    return true;
+}
+
+// =============================================================================
+// Exact Q4SK Top-512 Unpenalized + Active-Penalized Logit Packet Codec (6,224 B)
+// =============================================================================
+#if (defined(__x86_64__) || defined(_M_X64)) && defined(__AVX2__)
+__attribute__((target("avx2")))
+#endif
+inline bool encode_q4sk_packet_from_logits(
+    const float * raw_logits,
+    std::uint32_t n_vocab,
+    const std::int32_t * pen_ids,
+    std::uint32_t n_pen_ids,
+    float * out_1556) noexcept
+{
+    if (!raw_logits || !out_1556 || n_vocab < kDualQ4skFloats) return false;
+    if (is_q4sk_packet(raw_logits, n_vocab)) {
+        if (out_1556 != raw_logits) {
+            std::memcpy(out_1556, raw_logits, kDualQ4skBytes);
+        }
+        return true;
+    }
+
+    static thread_local std::array<std::uint64_t, 4096u> s_pen_bits{}; // covers up to 262,144 vocab
+    if (n_vocab > 262144u) return false;
+
+    std::int32_t uniq_pen[kDualMaxPenIds]{};
+    std::uint32_t n_uniq_pen = 0u;
+    if (pen_ids && n_pen_ids > 0u) {
+        const std::uint32_t lim = std::min<std::uint32_t>(n_pen_ids, kDualMaxPenIds);
+        for (std::uint32_t i = 0u; i < lim; ++i) {
+            const std::int32_t pid = pen_ids[i];
+            if (pid < 0 || static_cast<std::uint32_t>(pid) >= n_vocab) continue;
+            const std::uint32_t u = static_cast<std::uint32_t>(pid);
+            const std::uint64_t bit = (1ull << (u & 63u));
+            if ((s_pen_bits[u >> 6u] & bit) == 0ull) {
+                s_pen_bits[u >> 6u] |= bit;
+                uniq_pen[n_uniq_pen++] = pid;
+            }
+        }
+    }
+    struct PenBitsClearGuard {
+        std::array<std::uint64_t, 4096u> & bits;
+        const std::int32_t * ids;
+        std::uint32_t n;
+        ~PenBitsClearGuard() {
+            for (std::uint32_t i = 0u; i < n; ++i) {
+                const std::uint32_t u = static_cast<std::uint32_t>(ids[i]);
+                bits[u >> 6u] &= ~(1ull << (u & 63u));
+            }
+        }
+    } clear_guard{ s_pen_bits, uniq_pen, n_uniq_pen };
+
+    // Pass 1: Extract 8 distinct strided lane maxima per 256-float block (~6,312 subset floats) + check finiteness
+    static thread_local std::vector<float> s_sub;
+    const std::uint32_t n_blk256 = n_vocab >> 8u;
+    const std::size_t sub_cap = std::size_t(n_blk256) * 8u + 256u;
+    if (s_sub.size() < sub_cap) s_sub.resize(sub_cap);
+    std::size_t sub_n = 0u;
+
+#if (defined(__x86_64__) || defined(_M_X64)) && defined(__AVX2__)
+    const __m256i v_exp_mask = _mm256_set1_epi32(0x7F800000);
+    __m256i v_bad_any = _mm256_setzero_si256();
+    for (std::uint32_t b = 0u; b < n_blk256; ++b) {
+        const float * p = raw_logits + (std::size_t(b) << 8u);
+        __m256 vmax = _mm256_loadu_ps(p);
+        v_bad_any = _mm256_or_si256(v_bad_any, _mm256_cmpeq_epi32(_mm256_and_si256(_mm256_castps_si256(vmax), v_exp_mask), v_exp_mask));
+        for (std::uint32_t k = 8u; k < 256u; k += 8u) {
+            const __m256 v = _mm256_loadu_ps(p + k);
+            v_bad_any = _mm256_or_si256(v_bad_any, _mm256_cmpeq_epi32(_mm256_and_si256(_mm256_castps_si256(v), v_exp_mask), v_exp_mask));
+            vmax = _mm256_max_ps(vmax, v);
+        }
+        _mm256_storeu_ps(s_sub.data() + sub_n, vmax);
+        sub_n += 8u;
+    }
+    if (!_mm256_testz_si256(v_bad_any, v_bad_any)) {
+        return false;
+    }
+    for (std::uint32_t j = (n_blk256 << 8u); j < n_vocab; ++j) {
+        if (!std::isfinite(raw_logits[j])) return false;
+        s_sub[sub_n++] = raw_logits[j];
+    }
+#else
+    for (std::uint32_t b = 0u; b < n_blk256; ++b) {
+        const float * p = raw_logits + (std::size_t(b) << 8u);
+        float lmax[8];
+        for (unsigned l = 0u; l < 8u; ++l) {
+            if (!std::isfinite(p[l])) return false;
+            lmax[l] = p[l];
+        }
+        for (std::uint32_t k = 8u; k < 256u; k += 8u) {
+            for (unsigned l = 0u; l < 8u; ++l) {
+                const float v = p[k + l];
+                if (!std::isfinite(v)) return false;
+                if (v > lmax[l]) lmax[l] = v;
+            }
+        }
+        for (unsigned l = 0u; l < 8u; ++l) s_sub[sub_n++] = lmax[l];
+    }
+    for (std::uint32_t j = (n_blk256 << 8u); j < n_vocab; ++j) {
+        if (!std::isfinite(raw_logits[j])) return false;
+        s_sub[sub_n++] = raw_logits[j];
+    }
+#endif
+
+    const std::size_t want_unpen = std::min<std::size_t>(kDualQ4skMaxUnpen, n_vocab - n_uniq_pen);
+    float lb = -std::numeric_limits<float>::infinity();
+    if (sub_n > 0u && want_unpen > 0u) {
+        const std::size_t kth = std::min<std::size_t>(sub_n - 1u, want_unpen + n_uniq_pen + 32u);
+        std::nth_element(s_sub.begin(), s_sub.begin() + static_cast<std::ptrdiff_t>(kth),
+                         s_sub.begin() + static_cast<std::ptrdiff_t>(sub_n), std::greater<float>());
+        lb = s_sub[kth];
+    }
+
+    struct RawPair {
+        float         val;
+        std::uint32_t id;
+    };
+    static thread_local std::vector<RawPair> s_gt;
+    static thread_local std::vector<RawPair> s_eq;
+    s_gt.clear();
+    s_eq.clear();
+    if (s_gt.capacity() < 2048u) s_gt.reserve(2048u);
+    if (s_eq.capacity() < 516u)  s_eq.reserve(516u);
+
+#if (defined(__x86_64__) || defined(_M_X64)) && defined(__AVX2__)
+    const __m256 v_lb = _mm256_set1_ps(lb);
+    const std::uint32_t n_vec8 = n_vocab & ~7u;
+    for (std::uint32_t j = 0u; j < n_vec8; j += 8u) {
+        const __m256 v = _mm256_loadu_ps(raw_logits + j);
+        int mask = _mm256_movemask_ps(_mm256_cmp_ps(v, v_lb, _CMP_GE_OQ));
+        while (mask != 0) {
+            const unsigned bit = static_cast<unsigned>(__builtin_ctz(static_cast<unsigned>(mask)));
+            mask &= (mask - 1);
+            const std::uint32_t idx = j + bit;
+            if ((s_pen_bits[idx >> 6u] & (1ull << (idx & 63u))) != 0ull) continue;
+            const float rv = raw_logits[idx];
+            if (rv > lb) {
+                s_gt.push_back(RawPair{ rv, idx });
+            } else if (s_eq.size() < want_unpen) {
+                s_eq.push_back(RawPair{ rv, idx });
+            }
+        }
+    }
+    for (std::uint32_t idx = n_vec8; idx < n_vocab; ++idx) {
+        if ((s_pen_bits[idx >> 6u] & (1ull << (idx & 63u))) != 0ull) continue;
+        const float rv = raw_logits[idx];
+        if (rv > lb) {
+            s_gt.push_back(RawPair{ rv, idx });
+        } else if (rv == lb && s_eq.size() < want_unpen) {
+            s_eq.push_back(RawPair{ rv, idx });
+        }
+    }
+#else
+    for (std::uint32_t idx = 0u; idx < n_vocab; ++idx) {
+        if ((s_pen_bits[idx >> 6u] & (1ull << (idx & 63u))) != 0ull) continue;
+        const float rv = raw_logits[idx];
+        if (rv > lb) {
+            s_gt.push_back(RawPair{ rv, idx });
+        } else if (rv == lb && s_eq.size() < want_unpen) {
+            s_eq.push_back(RawPair{ rv, idx });
+        }
+    }
+#endif
+
+    auto pair_better = [](const RawPair & a, const RawPair & b) noexcept {
+        if (a.val != b.val) return a.val > b.val;
+        return a.id < b.id;
+    };
+    if (s_gt.size() > want_unpen) {
+        std::nth_element(s_gt.begin(), s_gt.begin() + static_cast<std::ptrdiff_t>(want_unpen), s_gt.end(), pair_better);
+        s_gt.resize(want_unpen);
+    } else if (s_gt.size() < want_unpen && !s_eq.empty()) {
+        const std::size_t need = std::min<std::size_t>(want_unpen - s_gt.size(), s_eq.size());
+        s_gt.insert(s_gt.end(), s_eq.begin(), s_eq.begin() + static_cast<std::ptrdiff_t>(need));
+    }
+
+    const std::uint32_t total_pairs = static_cast<std::uint32_t>(s_gt.size()) + n_uniq_pen;
+    if (total_pairs == 0u || total_pairs > kDualQ4skMaxPairs) return false;
+
+    const std::uint32_t hdr[4] = { 0x5134534Bu, 0x4B533451u, n_vocab, total_pairs };
+    std::memcpy(out_1556, hdr, sizeof(hdr));
+    std::uint32_t wp = 0u;
+    for (const auto & pr : s_gt) {
+        out_1556[4u + 2u * wp] = pr.val;
+        std::memcpy(out_1556 + 4u + 2u * wp + 1u, &pr.id, sizeof(std::uint32_t));
+        ++wp;
+    }
+    for (std::uint32_t i = 0u; i < n_uniq_pen; ++i) {
+        const std::uint32_t uid = static_cast<std::uint32_t>(uniq_pen[i]);
+        out_1556[4u + 2u * wp] = raw_logits[uid];
+        std::memcpy(out_1556 + 4u + 2u * wp + 1u, &uid, sizeof(std::uint32_t));
+        ++wp;
+    }
     return true;
 }
 
@@ -1137,6 +1400,9 @@ class DualPipelineClient {
     std::vector<std::uint8_t> dec_x27_q16_;
     std::vector<std::uint8_t> dec_taps_q4_;
     std::vector<float>        dec_rx_logits_;
+    std::vector<float>        fallback_full_logits_;
+    std::atomic<bool>         pf_compact_sample_{false};
+    bool                      stoch_ack_pending_ = false;
 
     // Early-flushed decode state: Tail flushes verified Q4T2/Q4AM logits BEFORE its ~14.5 ms DFlash-2 GPU pass,
     // then streams the 72-byte DualDraftBlockTail while Head concurrently trims KV, updates PLD, and emits SSE tokens!
@@ -1146,6 +1412,7 @@ class DualPipelineClient {
 
     // Staged next-step DFlash-2 Dynamic CTree-5 / Tree-8 / linear draft block returned by Tail
     bool          staged_valid_      = false;
+    bool          staged_from_la_    = false;
     std::int32_t  staged_anchor_tok_ = -1;
     std::int32_t  staged_anchor_pos_ = -1;
     std::uint32_t staged_na_         = 0u;
@@ -1163,6 +1430,7 @@ class DualPipelineClient {
     bool                  have_tail_status_ = false;
 
     void close_locked() noexcept {
+        stoch_ack_pending_ = false;
         dtail_pending_ = false;
         dtail_discard_.store(false, std::memory_order_relaxed);
         if (fd_ >= 0) {
@@ -1171,7 +1439,7 @@ class DualPipelineClient {
         }
     }
 
-    void unpack_dtail_into_staged(const DualDraftBlockTail & dtail, std::int32_t anchor_pos) noexcept {
+    void unpack_dtail_into_staged(const DualDraftBlockTail & dtail, std::int32_t anchor_pos, bool from_idle_la = false) noexcept {
         const std::uint32_t na      = dtail.n_draft & 0xFFu;
         const std::uint32_t split_b = (dtail.n_draft >> 8u) & 0xFFu;
         const std::uint32_t nb      = (dtail.n_draft >> 16u) & 0xFFu;
@@ -1179,6 +1447,7 @@ class DualPipelineClient {
         const std::uint32_t nc      = (dtail.n_draft >> 28u) & 0xFu;
         if (na > 0u && na < kDualMaxVerifyCols && dtail.anchor_tok >= 0) {
             staged_valid_      = true;
+            staged_from_la_    = from_idle_la;
             staged_anchor_tok_ = dtail.anchor_tok;
             staged_anchor_pos_ = anchor_pos;
             staged_na_         = na;
@@ -1216,6 +1485,10 @@ class DualPipelineClient {
     }
 
     bool drain_pending_dtail_locked() noexcept {
+        if (stoch_ack_pending_) {
+            close_locked();
+            return false;
+        }
         if (!dtail_pending_) return true;
         dtail_pending_ = false;
         const bool discard = dtail_discard_.exchange(false, std::memory_order_acq_rel);
@@ -1331,6 +1604,8 @@ public:
     std::atomic<std::uint64_t> last_decode_rpc_us{0};
     std::atomic<std::uint64_t> total_decode_rpc_us{0};
     std::atomic<std::uint64_t> dflash2_steps{0};
+    std::atomic<std::uint64_t> idle_la_hit_steps{0};
+    std::atomic<bool>          strict_fp16_det_{false};
 
     DualPipelineClient() = default;
     ~DualPipelineClient() { shutdown(); }
@@ -1405,9 +1680,22 @@ public:
 #endif
     }
 
+    void set_prefill_compact_sample(bool en) noexcept {
+#if !defined(_WIN32)
+        pf_compact_sample_.store(en, std::memory_order_release);
+#else
+        (void)en;
+#endif
+    }
+
+    void set_strict_fp16_determinism(bool en) noexcept {
+        strict_fp16_det_.store(en, std::memory_order_relaxed);
+    }
+
     void clear_staged_draft() noexcept {
 #if !defined(_WIN32)
         staged_valid_      = false;
+        staged_from_la_    = false;
         staged_na_         = 0u;
         staged_split_b_    = 0u;
         staged_nb_         = 0u;
@@ -1419,6 +1707,14 @@ public:
         staged_anchor_tok_ = -1;
         staged_anchor_pos_ = -1;
         dtail_discard_.store(true, std::memory_order_release);
+#endif
+    }
+
+    bool is_staged_from_idle_lookahead() const noexcept {
+#if !defined(_WIN32)
+        return staged_valid_ && staged_from_la_;
+#else
+        return false;
 #endif
     }
 
@@ -1676,34 +1972,40 @@ public:
         }
         clear_staged_draft();
         std::lock_guard<std::mutex> lk(sock_mtx_);
-        if (!drain_pending_dtail_locked()) close_locked();
-        if (!ensure_connected_locked()) return false;
+        for (int attempt = 0; attempt < 2; ++attempt) {
+            if (!drain_pending_dtail_locked()) close_locked();
+            if (!ensure_connected_locked()) return false;
 
-        DualKvSlotKeyPayload key{ token_hash, token_count, 0u };
-        DualRpcReqHeader req{};
-        req.magic         = kDualReqMagic;
-        req.cmd           = kDualCmdKvOp;
-        req.seq_no        = ++seq_no_;
-        req.payload_bytes = sizeof(key);
-        req.arg0          = subop;
-        req.arg1          = static_cast<std::int32_t>(token_count);
+            DualKvSlotKeyPayload key{ token_hash, token_count, 0u };
+            DualRpcReqHeader req{};
+            req.magic         = kDualReqMagic;
+            req.cmd           = kDualCmdKvOp;
+            req.seq_no        = ++seq_no_;
+            req.payload_bytes = sizeof(key);
+            req.arg0          = subop;
+            req.arg1          = static_cast<std::int32_t>(token_count);
 
-        struct iovec iov[2] = {
-            { &req, sizeof(req) },
-            { &key, sizeof(key) },
-        };
-        DualRpcRespHeader resp{};
-        if (send_iov_exact(fd_, iov, 2) &&
-            recv_all_exact(fd_, &resp, sizeof(resp)) &&
-            resp.magic == kDualRespMagic &&
-            resp.cmd == kDualCmdKvOp &&
-            resp.seq_no == req.seq_no &&
-            resp.payload_bytes == 0u) {
-            bytes_tx.fetch_add(sizeof(req) + sizeof(key), std::memory_order_relaxed);
-            bytes_rx.fetch_add(sizeof(resp), std::memory_order_relaxed);
-            return resp.status == kDualStatusOk;
+            struct iovec iov[2] = {
+                { &req, sizeof(req) },
+                { &key, sizeof(key) },
+            };
+            DualRpcRespHeader resp{};
+            if (send_iov_exact(fd_, iov, 2) &&
+                recv_all_exact(fd_, &resp, sizeof(resp)) &&
+                resp.magic == kDualRespMagic &&
+                resp.cmd == kDualCmdKvOp &&
+                resp.seq_no == req.seq_no &&
+                resp.payload_bytes == 0u) {
+                bytes_tx.fetch_add(sizeof(req) + sizeof(key), std::memory_order_relaxed);
+                bytes_rx.fetch_add(sizeof(resp), std::memory_order_relaxed);
+                return resp.status == kDualStatusOk;
+            }
+            close_locked();
+            if (subop == kDualKvSlotSave) {
+                // Reconnecting invalidates live unsaved Tail KV; only kDualKvSlotRestore can retry on Tail SSD/RAM!
+                return false;
+            }
         }
-        close_locked();
         return false;
 #else
         (void)subop; (void)token_hash; (void)token_count;
@@ -1717,6 +2019,67 @@ public:
 
     bool kv_slot_restore(std::uint64_t token_hash, std::uint32_t token_count) noexcept {
         return kv_slot_op(kDualKvSlotRestore, token_hash, token_count);
+    }
+
+    bool kv_observe_tokens(const std::int32_t * ids, std::uint32_t n_ids) noexcept {
+#if !defined(_WIN32)
+        if (!ids || n_ids == 0u || !cfg_.dflash2_enabled) return true;
+        try {
+            flush_prefill_pipeline();
+        } catch (...) {
+            return false;
+        }
+        std::array<std::uint64_t, (kDualVocabSize + 63u) / 64u> seen{};
+        std::vector<std::int32_t> uniq;
+        uniq.reserve(std::min<std::uint32_t>(n_ids, 1024u));
+        for (std::uint32_t i = 0u; i < n_ids && uniq.size() < kDualMaxObserveBatch; ++i) {
+            const std::int32_t tid = ids[i];
+            if (tid < 0 || static_cast<std::uint32_t>(tid) >= kDualVocabSize) continue;
+            const std::uint32_t u = static_cast<std::uint32_t>(tid);
+            const std::uint64_t bit = 1ull << (u & 63u);
+            if ((seen[u >> 6u] & bit) == 0ull) {
+                seen[u >> 6u] |= bit;
+                uniq.push_back(tid);
+            }
+        }
+        if (uniq.empty()) return true;
+
+        std::lock_guard<std::mutex> lk(sock_mtx_);
+        for (int attempt = 0; attempt < 2; ++attempt) {
+            if (!drain_pending_dtail_locked()) close_locked();
+            if (!ensure_connected_locked()) return false;
+
+            const std::size_t pbytes = uniq.size() * sizeof(std::int32_t);
+            DualRpcReqHeader req{};
+            req.magic         = kDualReqMagic;
+            req.cmd           = kDualCmdKvOp;
+            req.seq_no        = ++seq_no_;
+            req.payload_bytes = static_cast<std::uint32_t>(pbytes);
+            req.arg0          = kDualKvObserveTokens;
+            req.arg1          = static_cast<std::int32_t>(uniq.size());
+
+            struct iovec iov[2] = {
+                { &req, sizeof(req) },
+                { uniq.data(), pbytes },
+            };
+            DualRpcRespHeader resp{};
+            if (send_iov_exact(fd_, iov, 2) &&
+                recv_all_exact(fd_, &resp, sizeof(resp)) &&
+                resp.magic == kDualRespMagic &&
+                resp.cmd == kDualCmdKvOp &&
+                resp.seq_no == req.seq_no &&
+                resp.payload_bytes == 0u) {
+                bytes_tx.fetch_add(sizeof(req) + pbytes, std::memory_order_relaxed);
+                bytes_rx.fetch_add(sizeof(resp), std::memory_order_relaxed);
+                return resp.status == kDualStatusOk;
+            }
+            close_locked();
+        }
+        return false;
+#else
+        (void)ids; (void)n_ids;
+        return false;
+#endif
     }
 
     void submit_prefill_chunk(
@@ -1736,20 +2099,25 @@ public:
         std::uint32_t n_vocab,
         std::uint32_t block_tokens_override = 0u,
         float p_min_override = -1.0f,
-        bool allow_tree_draft = true)
+        bool allow_tree_draft = true,
+        bool (*copy_prepacked_wire_fn)(std::uint32_t, std::uint32_t, std::uint32_t, std::uint8_t *, std::uint8_t *) noexcept = nullptr)
     {
 #if !defined(_WIN32)
-        if (!x27_f32 || count == 0u || count > kDualMaxPrefill) {
+        if ((!x27_f32 && !copy_prepacked_wire_fn) || count == 0u || count > kDualMaxPrefill) {
             throw std::invalid_argument("Invalid Dual-PS5 prefill chunk dimensions");
         }
-        if (tap_count > 0u && (!tap1_f32 || !tap13_f32 || !tap25_f32 || tap_col_offset + tap_count > count)) {
+        if (tap_count > 0u && (tap_col_offset + tap_count > count ||
+                               (!copy_prepacked_wire_fn && (!tap1_f32 || !tap13_f32 || !tap25_f32)))) {
             throw std::invalid_argument("Invalid Dual-PS5 prefill DFlash-2 tap slice");
         }
+        const bool use_pf_q4sk = is_final_chunk && !need_full_logits && pf_compact_sample_.load(std::memory_order_acquire);
         std::uint16_t flags = kDualPrefillFlagX27Q16 | kDualPrefillFlagTapsQ4;
         if (is_final_chunk)  flags |= kDualPrefillFlagFinalChunk;
         if (need_full_logits) flags |= kDualPrefillFlagFullLogits;
+        if (use_pf_q4sk)     flags |= kDualPrefillFlagCompactSample;
         if (save_live_swa)   flags |= kDualPrefillFlagSaveLiveSwa;
-        if (want_init_dflash && cfg_.dflash2_enabled) {
+        if (strict_fp16_det_.load(std::memory_order_relaxed)) flags |= kDualPrefillFlagStrictFp16;
+        if (want_init_dflash && !use_pf_q4sk && cfg_.dflash2_enabled) {
             flags |= kDualPrefillFlagWantDflash;
             if (allow_tree_draft) flags |= kDualPrefillFlagTreeDraft;
         }
@@ -1776,9 +2144,21 @@ public:
             s.tap_col_offset = tap_col_offset;
             s.tap_count      = tap_count;
             s.flags          = flags;
-            quantize_q16_0_span_f32(x27_f32, count * kDualEmbdDim, s.x27_q16.data());
-            if (tap_count > 0u) {
-                quantize_taps_3x6656_q4_0(tap1_f32, tap13_f32, tap25_f32, tap_col_offset, tap_count, s.taps_q4.data());
+            bool copied_wire = false;
+            if (copy_prepacked_wire_fn) {
+                copied_wire = copy_prepacked_wire_fn(
+                    count, tap_col_offset, tap_count,
+                    s.x27_q16.data(), (tap_count > 0u) ? s.taps_q4.data() : nullptr);
+            }
+            if (!copied_wire) {
+                if (!x27_f32) {
+                    pf_slots_[free_slot].busy = false;
+                    throw std::runtime_error("Dual-PS5 prefill prepacked wire copy failed without FP32 fallback");
+                }
+                quantize_q16_0_span_f32(x27_f32, count * kDualEmbdDim, s.x27_q16.data());
+                if (tap_count > 0u) {
+                    quantize_taps_3x6656_q4_0(tap1_f32, tap13_f32, tap25_f32, tap_col_offset, tap_count, s.taps_q4.data());
+                }
             }
             {
                 std::lock_guard<std::mutex> lk(pf_mtx_);
@@ -1794,71 +2174,85 @@ public:
         if (!dst_final_logits || n_vocab < kDualQ4amFloats) {
             throw std::runtime_error("Missing destination buffer for Dual-PS5 final prefill logits");
         }
-        quantize_q16_0_span_f32(x27_f32, count * kDualEmbdDim, pf_slots_[0].x27_q16.data());
-        if (tap_count > 0u) {
-            quantize_taps_3x6656_q4_0(tap1_f32, tap13_f32, tap25_f32, tap_col_offset, tap_count, pf_slots_[0].taps_q4.data());
+        bool copied_final_wire = false;
+        if (copy_prepacked_wire_fn) {
+            copied_final_wire = copy_prepacked_wire_fn(
+                count, tap_col_offset, tap_count,
+                pf_slots_[0].x27_q16.data(), (tap_count > 0u) ? pf_slots_[0].taps_q4.data() : nullptr);
+        }
+        if (!copied_final_wire) {
+            if (!x27_f32) {
+                throw std::runtime_error("Dual-PS5 final prefill prepacked wire copy failed without FP32 fallback");
+            }
+            quantize_q16_0_span_f32(x27_f32, count * kDualEmbdDim, pf_slots_[0].x27_q16.data());
+            if (tap_count > 0u) {
+                quantize_taps_3x6656_q4_0(tap1_f32, tap13_f32, tap25_f32, tap_col_offset, tap_count, pf_slots_[0].taps_q4.data());
+            }
         }
 
         std::lock_guard<std::mutex> lk(sock_mtx_);
-        if (!drain_pending_dtail_locked()) close_locked();
-        if (!ensure_connected_locked()) {
-            throw std::runtime_error("Failed to connect to Dual-PS5 Tail RPC server");
-        }
         const std::size_t x27_bytes = std::size_t(count) * kDualX27Q16Bytes;
         const std::size_t tap_bytes = std::size_t(tap_count) * kDualTapQ4Bytes;
-        const std::uint32_t eff_bt = (block_tokens_override >= 2u && block_tokens_override <= 16u)
-            ? block_tokens_override
-            : cfg_.dflash2_block_tokens;
+        const std::uint32_t raw_pf_bt   = block_tokens_override & 0x1Fu;
+        const std::uint32_t pf_wire_flg = block_tokens_override & 0xE0u;
+        const std::uint32_t eff_bt = (raw_pf_bt >= 2u && raw_pf_bt <= 16u)
+            ? raw_pf_bt
+            : std::max<std::uint32_t>(5u, cfg_.dflash2_block_tokens);
+        const std::uint32_t bt_wire = (eff_bt & 0x1Fu) | pf_wire_flg;
         const float eff_pmin = (p_min_override >= 0.0f && p_min_override <= 0.95f)
             ? p_min_override
             : cfg_.dflash2_p_min;
         std::uint32_t p_min_bits = 0u;
         std::memcpy(&p_min_bits, &eff_pmin, sizeof(float));
 
-        DualRpcReqHeader req{};
-        req.magic         = kDualReqMagic;
-        req.cmd           = kDualCmdPrefillChunk;
-        req.flags         = flags;
-        req.seq_no        = ++seq_no_;
-        req.payload_bytes = static_cast<std::uint32_t>(x27_bytes + tap_bytes);
-        req.arg0          = pos_base;
-        req.arg1          = static_cast<std::int32_t>(count);
-        req.arg2          = (tap_col_offset & 0xFFFu) | ((tap_count & 0xFFFu) << 12u) | ((eff_bt & 0xFFu) << 24u);
-        req.arg3          = p_min_bits;
-
-        struct iovec iov[3]{};
-        int niov = 0;
-        iov[niov++] = { &req, sizeof(req) };
-        iov[niov++] = { pf_slots_[0].x27_q16.data(), x27_bytes };
-        if (tap_bytes > 0u) {
-            iov[niov++] = { pf_slots_[0].taps_q4.data(), tap_bytes };
-        }
-        DualRpcRespHeader resp{};
-        if (!send_iov_exact(fd_, iov, niov) ||
-            !recv_all_exact(fd_, &resp, sizeof(resp)) ||
-            resp.magic != kDualRespMagic ||
-            resp.cmd != kDualCmdPrefillChunk ||
-            resp.seq_no != req.seq_no ||
-            resp.status != kDualStatusOk) {
-            close_locked();
-            throw std::runtime_error("Dual-PS5 final prefill chunk RPC failed");
-        }
         const std::size_t logit_bytes = need_full_logits
             ? (std::size_t(n_vocab) * sizeof(float))
-            : kDualQ4amBytes;
+            : (use_pf_q4sk ? kDualQ4skBytes : kDualQ4amBytes);
         const std::size_t expected_payload = logit_bytes + sizeof(DualDraftBlockTail);
-        if (resp.payload_bytes != expected_payload) {
-            close_locked();
-            throw std::runtime_error("Dual-PS5 final prefill chunk payload size mismatch");
-        }
         DualDraftBlockTail dtail{};
-        if (!recv_all_exact(fd_, dst_final_logits, logit_bytes) ||
-            !recv_all_exact(fd_, &dtail, sizeof(dtail))) {
+        const int max_attempts = (pos_base == 0) ? 2 : 1;
+        bool rpc_ok = false;
+        for (int attempt = 0; attempt < max_attempts; ++attempt) {
+            if (!drain_pending_dtail_locked()) close_locked();
+            if (!ensure_connected_locked()) break;
+            DualRpcReqHeader req{};
+            req.magic         = kDualReqMagic;
+            req.cmd           = kDualCmdPrefillChunk;
+            req.flags         = flags;
+            req.seq_no        = ++seq_no_;
+            req.payload_bytes = static_cast<std::uint32_t>(x27_bytes + tap_bytes);
+            req.arg0          = pos_base;
+            req.arg1          = static_cast<std::int32_t>(count);
+            req.arg2          = (tap_col_offset & 0xFFFu) | ((tap_count & 0xFFFu) << 12u) | ((bt_wire & 0xFFu) << 24u);
+            req.arg3          = p_min_bits;
+
+            struct iovec iov[3]{};
+            int niov = 0;
+            iov[niov++] = { &req, sizeof(req) };
+            iov[niov++] = { pf_slots_[0].x27_q16.data(), x27_bytes };
+            if (tap_bytes > 0u) {
+                iov[niov++] = { pf_slots_[0].taps_q4.data(), tap_bytes };
+            }
+            DualRpcRespHeader resp{};
+            if (send_iov_exact(fd_, iov, niov) &&
+                recv_all_exact(fd_, &resp, sizeof(resp)) &&
+                resp.magic == kDualRespMagic &&
+                resp.cmd == kDualCmdPrefillChunk &&
+                resp.seq_no == req.seq_no &&
+                resp.status == kDualStatusOk &&
+                resp.payload_bytes == expected_payload &&
+                recv_all_exact(fd_, dst_final_logits, logit_bytes) &&
+                recv_all_exact(fd_, &dtail, sizeof(dtail))) {
+                rpc_ok = true;
+                break;
+            }
             close_locked();
-            throw std::runtime_error("Dual-PS5 final prefill chunk readback failed");
         }
-        bytes_tx.fetch_add(sizeof(req) + x27_bytes + tap_bytes, std::memory_order_relaxed);
-        bytes_rx.fetch_add(sizeof(resp) + expected_payload, std::memory_order_relaxed);
+        if (!rpc_ok) {
+            throw std::runtime_error("Dual-PS5 final prefill chunk RPC failed");
+        }
+        bytes_tx.fetch_add(sizeof(DualRpcReqHeader) + x27_bytes + tap_bytes, std::memory_order_relaxed);
+        bytes_rx.fetch_add(sizeof(DualRpcRespHeader) + expected_payload, std::memory_order_relaxed);
         prefill_chunks_sent.fetch_add(1u, std::memory_order_relaxed);
 
         dtail_discard_.store(false, std::memory_order_relaxed);
@@ -1867,7 +2261,7 @@ public:
         (void)pos_base; (void)count; (void)x27_f32; (void)tap1_f32; (void)tap13_f32; (void)tap25_f32;
         (void)tap_col_offset; (void)tap_count; (void)is_final_chunk; (void)need_full_logits;
         (void)save_live_swa; (void)want_init_dflash; (void)dst_final_logits; (void)n_vocab;
-        (void)block_tokens_override; (void)p_min_override; (void)allow_tree_draft;
+        (void)block_tokens_override; (void)p_min_override; (void)allow_tree_draft; (void)copy_prepacked_wire_fn;
 #endif
     }
 
@@ -1897,7 +2291,11 @@ public:
         std::uint32_t tree_nc = 0u,
         std::int32_t tree_c0 = -1,
         const std::uint8_t * prepacked_x27_q16 = nullptr,
-        const std::uint8_t * prepacked_taps_q4 = nullptr)
+        const std::uint8_t * prepacked_taps_q4 = nullptr,
+        bool want_compact_sample = false,
+        bool want_defer_commit = false,
+        const std::int32_t * pen_ids = nullptr,
+        std::uint32_t n_pen_ids = 0u)
     {
 #if !defined(_WIN32)
         if ((!x27_f32 && !prepacked_x27_q16) || n_cols == 0u || n_cols > kDualMaxVerifyCols || !out_row_stride) {
@@ -1919,8 +2317,9 @@ public:
             tx_taps_ptr = dec_taps_q4_.data();
         }
 
-        const std::uint32_t ov_bt  = block_and_cap_override & 0xFFu;
-        const std::uint32_t ov_cap = (block_and_cap_override >> 8u) & 0x3Fu;
+        const std::uint32_t ov_bt       = block_and_cap_override & 0x1Fu;
+        const std::uint32_t wire_bt_flg = block_and_cap_override & 0xE0u;
+        const std::uint32_t ov_cap      = (block_and_cap_override >> 8u) & 0x0Fu;
         const std::uint32_t eff_bt = (ov_bt >= 2u && ov_bt <= 16u) ? ov_bt : cfg_.dflash2_block_tokens;
         const std::uint32_t eff_mv = (ov_cap >= 1u && ov_cap <= 15u)
             ? ov_cap
@@ -1938,7 +2337,7 @@ public:
 
         DualDecodeMetaPayload meta{};
         meta.block_tokens =
-            (eff_bt & 0xFFu) |
+            ((eff_bt & 0x1Fu) | wire_bt_flg) |
             ((eff_mv & 0x7Fu) << 8u) |
             (allow_next_tree ? 0u : (1u << 15u)) |
             ((eff_na & 0xFu) << 16u) |
@@ -1962,7 +2361,12 @@ public:
 
         const std::size_t x27_bytes = std::size_t(n_cols) * kDualX27Q16Bytes;
         const std::size_t tap_bytes = send_taps ? (std::size_t(n_cols) * kDualTapQ4Bytes) : 0u;
-        const bool use_compact = (!need_full_logits && want_compact_top2);
+        const bool use_q4sk    = (!need_full_logits && want_compact_sample && n_pen_ids <= kDualMaxPenIds);
+        const bool use_defer   = (use_q4sk && want_defer_commit);
+        const bool use_compact = (!need_full_logits && !use_q4sk && want_compact_top2);
+        const std::uint32_t eff_n_pen = (use_q4sk && pen_ids != nullptr) ? n_pen_ids : 0u;
+        const std::uint32_t pen_hdr[2] = { eff_n_pen, 0u };
+        const std::size_t pen_bytes = use_q4sk ? (sizeof(pen_hdr) + std::size_t(eff_n_pen) * sizeof(std::int32_t)) : 0u;
 
         std::lock_guard<std::mutex> lk(sock_mtx_);
         if (!drain_pending_dtail_locked()) close_locked();
@@ -1974,23 +2378,32 @@ public:
         if (send_taps)        flags |= kDualDecodeFlagWantDflash;
         if (use_compact)      flags |= kDualDecodeFlagCompactTop2;
         if (is_tree)          flags |= kDualDecodeFlagTreeVerify;
+        if (use_q4sk)         flags |= kDualDecodeFlagCompactSample;
+        if (use_defer)        flags |= kDualDecodeFlagDeferCommit;
+        if (strict_fp16_det_.load(std::memory_order_relaxed)) flags |= kDualDecodeFlagStrictFp16;
 
         DualRpcReqHeader req{};
         req.magic         = kDualReqMagic;
         req.cmd           = kDualCmdDecodeVerify;
         req.flags         = flags;
         req.seq_no        = ++seq_no_;
-        req.payload_bytes = static_cast<std::uint32_t>(sizeof(meta) + x27_bytes + tap_bytes);
+        req.payload_bytes = static_cast<std::uint32_t>(sizeof(meta) + x27_bytes + tap_bytes + pen_bytes);
         req.arg0          = cur_pos;
         req.arg1          = static_cast<std::int32_t>(n_cols);
 
-        struct iovec iov[4]{};
+        struct iovec iov[6]{};
         int niov = 0;
         iov[niov++] = { &req, sizeof(req) };
         iov[niov++] = { &meta, sizeof(meta) };
         iov[niov++] = { const_cast<std::uint8_t *>(tx_x27_ptr), x27_bytes };
         if (tap_bytes > 0u) {
             iov[niov++] = { const_cast<std::uint8_t *>(tx_taps_ptr), tap_bytes };
+        }
+        if (use_q4sk) {
+            iov[niov++] = { const_cast<std::uint32_t *>(pen_hdr), sizeof(pen_hdr) };
+            if (eff_n_pen > 0u) {
+                iov[niov++] = { const_cast<std::int32_t *>(pen_ids), std::size_t(eff_n_pen) * sizeof(std::int32_t) };
+            }
         }
 
         DualRpcRespHeader resp{};
@@ -2006,9 +2419,9 @@ public:
 
         const std::uint32_t row_floats = need_full_logits
             ? n_vocab
-            : (use_compact ? kDualQ4t2Floats : kDualQ4amFloats);
+            : (use_q4sk ? kDualQ4skFloats : (use_compact ? kDualQ4t2Floats : kDualQ4amFloats));
         const std::size_t logits_bytes = std::size_t(n_cols) * row_floats * sizeof(float);
-        const std::size_t expected_payload = logits_bytes + sizeof(DualDraftBlockTail);
+        const std::size_t expected_payload = logits_bytes + (use_defer ? 0u : sizeof(DualDraftBlockTail));
         if (resp.payload_bytes != expected_payload) {
             close_locked();
             throw std::runtime_error("Dual-PS5 decode_verify payload size mismatch");
@@ -2023,7 +2436,7 @@ public:
 
         const std::uint64_t us = static_cast<std::uint64_t>(
             std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - t0).count());
-        bytes_tx.fetch_add(sizeof(req) + sizeof(meta) + x27_bytes + tap_bytes, std::memory_order_relaxed);
+        bytes_tx.fetch_add(sizeof(req) + sizeof(meta) + x27_bytes + tap_bytes + pen_bytes, std::memory_order_relaxed);
         bytes_rx.fetch_add(sizeof(resp) + logits_bytes, std::memory_order_relaxed);
         decode_steps.fetch_add(1u, std::memory_order_relaxed);
         last_decode_rpc_us.store(us, std::memory_order_relaxed);
@@ -2032,12 +2445,38 @@ public:
             dflash2_steps.fetch_add(1u, std::memory_order_relaxed);
         }
 
-        // Defer reading the 72-byte DualDraftBlockTail until Head finishes CPU token acceptance, KV trim/promotion,
-        // Suffix Automaton update, and HTTP SSE chunk emission — overlapping 100% with Tail's GPU DFlash-2 pass!
+        if (use_defer) {
+            stoch_ack_pending_  = true;
+            dtail_pending_      = false;
+            dtail_expected_pos_ = -1;
+            dtail_discard_.store(false, std::memory_order_relaxed);
+            *out_row_stride = row_floats;
+            return dec_rx_logits_.data();
+        }
+
         const std::int32_t tail_n_acc = resp.res0 & 0xFF;
-        dtail_pending_      = true;
-        dtail_expected_pos_ = (resp.res0 >= 0) ? (cur_pos + 1 + tail_n_acc) : -1;
-        dtail_discard_.store(resp.res0 < 0, std::memory_order_release);
+        const bool bundled_la_hit     = ((resp.res1 & 1) != 0);
+        if (bundled_la_hit) {
+            DualDraftBlockTail dtail{};
+            if (!recv_all_exact(fd_, &dtail, sizeof(dtail))) {
+                close_locked();
+                throw std::runtime_error("Dual-PS5 decode_verify bundled lookahead draft readback failed");
+            }
+            bytes_rx.fetch_add(sizeof(dtail), std::memory_order_relaxed);
+            idle_la_hit_steps.fetch_add(1u, std::memory_order_relaxed);
+            dtail_pending_      = false;
+            dtail_expected_pos_ = -1;
+            dtail_discard_.store(false, std::memory_order_relaxed);
+            if (resp.res0 >= 0) {
+                unpack_dtail_into_staged(dtail, cur_pos + 1 + tail_n_acc, /*from_idle_la=*/true);
+            }
+        } else {
+            // Defer reading the 72-byte DualDraftBlockTail until Head finishes CPU token acceptance, KV trim/promotion,
+            // Suffix Automaton update, and HTTP SSE chunk emission — overlapping 100% with Tail's GPU DFlash-2 pass!
+            dtail_pending_      = true;
+            dtail_expected_pos_ = (resp.res0 >= 0) ? (cur_pos + 1 + tail_n_acc) : -1;
+            dtail_discard_.store(resp.res0 < 0, std::memory_order_release);
+        }
 
         *out_row_stride = row_floats;
         return dec_rx_logits_.data();
@@ -2047,6 +2486,107 @@ public:
         (void)want_compact_top2; (void)tree_na; (void)tree_split_b; (void)tree_nb; (void)tree_b0;
         (void)block_and_cap_override; (void)p_min_override; (void)allow_next_tree; (void)tree_b1;
         (void)tree_split_c; (void)tree_nc; (void)tree_c0; (void)prepacked_x27_q16; (void)prepacked_taps_q4;
+        (void)want_compact_sample; (void)want_defer_commit; (void)pen_ids; (void)n_pen_ids;
+        return nullptr;
+#endif
+    }
+
+    bool has_pending_stoch_ack() const noexcept {
+#if !defined(_WIN32)
+        return stoch_ack_pending_;
+#else
+        return false;
+#endif
+    }
+
+    void commit_stoch_verify_step(
+        std::int32_t cur_pos,
+        std::uint32_t n_committed_kv,
+        std::uint8_t branch,
+        bool want_next_df,
+        std::int32_t bonus_tok,
+        const std::int32_t * obs_toks,
+        std::uint32_t n_obs_toks)
+    {
+#if !defined(_WIN32)
+        std::lock_guard<std::mutex> lk(sock_mtx_);
+        if (!stoch_ack_pending_) return;
+        stoch_ack_pending_ = false;
+        if (fd_ < 0) {
+            throw std::runtime_error("Dual-PS5 Tail socket closed before stochastic commit ack");
+        }
+        DualStochCommitAck ack{};
+        ack.magic          = kDualStochAckMagic;
+        ack.n_committed_kv = static_cast<std::uint16_t>(n_committed_kv);
+        ack.branch         = branch;
+        ack.want_next_df   = (want_next_df && bonus_tok >= 0) ? 1u : 0u;
+        ack.bonus_tok      = bonus_tok;
+        const std::uint32_t n_obs = std::min<std::uint32_t>(n_obs_toks, 8u);
+        ack.n_obs_toks     = n_obs;
+        for (std::uint32_t i = 0u; i < n_obs; ++i) {
+            ack.obs_toks[i] = obs_toks ? obs_toks[i] : -1;
+        }
+        if (!send_all_exact(fd_, &ack, sizeof(ack))) {
+            close_locked();
+            throw std::runtime_error("Dual-PS5 failed to send DualStochCommitAck");
+        }
+        bytes_tx.fetch_add(sizeof(ack), std::memory_order_relaxed);
+        if (ack.want_next_df != 0u) {
+            dtail_pending_      = true;
+            dtail_expected_pos_ = cur_pos + static_cast<std::int32_t>(n_committed_kv);
+            dtail_discard_.store(false, std::memory_order_release);
+        } else {
+            dtail_pending_      = false;
+            dtail_expected_pos_ = -1;
+        }
+#else
+        (void)cur_pos; (void)n_committed_kv; (void)branch; (void)want_next_df;
+        (void)bonus_tok; (void)obs_toks; (void)n_obs_toks;
+#endif
+    }
+
+    void abort_pending_stoch_verify() noexcept {
+#if !defined(_WIN32)
+        std::lock_guard<std::mutex> lk(sock_mtx_);
+        if (stoch_ack_pending_) {
+            close_locked();
+        }
+#endif
+    }
+
+    const float * fetch_last_full_logits(std::int32_t col_idx, std::uint32_t n_vocab) {
+#if !defined(_WIN32)
+        std::lock_guard<std::mutex> lk(sock_mtx_);
+        if (!drain_pending_dtail_locked()) close_locked();
+        if (!ensure_connected_locked()) {
+            throw std::runtime_error("Dual-PS5 Tail disconnected during GBNF full-logits fallback");
+        }
+        DualRpcReqHeader req{};
+        req.magic  = kDualReqMagic;
+        req.cmd    = kDualCmdFetchLastLogits;
+        req.seq_no = ++seq_no_;
+        req.arg0   = col_idx;
+        DualRpcRespHeader resp{};
+        const std::size_t need_b = std::size_t(n_vocab) * sizeof(float);
+        if (fallback_full_logits_.size() < n_vocab) {
+            fallback_full_logits_.resize(n_vocab);
+        }
+        if (!send_all_exact(fd_, &req, sizeof(req)) ||
+            !recv_all_exact(fd_, &resp, sizeof(resp)) ||
+            resp.magic != kDualRespMagic ||
+            resp.cmd != kDualCmdFetchLastLogits ||
+            resp.seq_no != req.seq_no ||
+            resp.status != kDualStatusOk ||
+            resp.payload_bytes != need_b ||
+            !recv_all_exact(fd_, fallback_full_logits_.data(), need_b)) {
+            close_locked();
+            throw std::runtime_error("Dual-PS5 fetch_last_full_logits RPC failed");
+        }
+        bytes_tx.fetch_add(sizeof(req), std::memory_order_relaxed);
+        bytes_rx.fetch_add(sizeof(resp) + need_b, std::memory_order_relaxed);
+        return fallback_full_logits_.data();
+#else
+        (void)col_idx; (void)n_vocab;
         return nullptr;
 #endif
     }

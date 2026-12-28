@@ -1,7 +1,9 @@
 // SPDX-License-Identifier: MIT
 // PS5 gfx1013 4-Wave64 (256-thread, 4 shortlisted row4_groups = 16 vocab rows/WG) Coalesced SOA4
 // Indexed Shortlist LM Head for 5-Layer DFlash-2 Block-Diffusion Drafter (IQ3_XXS & IQ4_XS).
-// Supports K = 1..15 draft columns via consecutive-WG 4-column swizzle (2 WGs/WGP occupancy, GL2 weight reuse).
+// - Supports K = 1..15 draft columns via consecutive-WG 4-column swizzle (GL2 weight reuse).
+// - IQ4_XS uses 1 KiB 32-bank LDS 2-nibble FP16x2 LUT, uvec4 coalesced loads, and GLIM_PK_FP16
+//   cooperative [2][2][4][64] LDS activation tiling (2x dot throughput via f16vec2 V_PK_FMA_F16).
 #version 450
 #extension GL_EXT_control_flow_attributes : enable
 #extension GL_EXT_shader_16bit_storage : require
@@ -13,6 +15,10 @@
 #if defined(DATA_A_IQ3_XXS)
 #define GLIM_IQ3_XXS 1
 #undef DATA_A_IQ3_XXS
+#elif defined(DATA_A_IQ4_XS)
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#define GLIM_PK_FP16 1
+#define N_CP 2
 #endif
 
 #define FLOAT_TYPE float
@@ -35,6 +41,9 @@ layout(push_constant) uniform Parameters {
 } p;
 
 layout(binding = 0) readonly  buffer ABuf    { uint  a_u32[];     };
+#if defined(DATA_A_IQ4_XS)
+layout(binding = 0) readonly  buffer ABuf4   { uvec4 a_u4[];      };
+#endif
 layout(binding = 1) readonly  buffer XBuf4   { vec4  data_b_v4[]; };
 layout(binding = 2) readonly  buffer GrpBuf  { uint  grp_u32[];   };
 layout(binding = 3) writeonly buffer DstBuf  { float data_d[];    };
@@ -43,9 +52,29 @@ layout(binding = 4) readonly  buffer LutBuf4 { uvec4 lut4[];      };
 #endif
 
 #if defined(DATA_A_IQ4_XS)
+shared uint    s_iq4nl_pair_f16[256];
+shared f16vec2 s_hb_lo[2][N_CP][4][64];
+shared f16vec2 s_hb_hi[2][N_CP][4][64];
+shared float   s_inv_cp[2][N_CP][64];
+
 float iq4nl_val(const uint idx) {
     const uvec4 lut = uvec4(0xBFAD9881u, 0xF6EADDCFu, 0x26190D01u, 0x71594535u);
     return float(bitfieldExtract(int(lut[idx >> 2u]), int((idx & 3u) << 3u), 8));
+}
+
+void decode_iq4nl_byte4(const uint w, out vec4 g0, out vec4 g1) {
+    const vec2 p0 = unpackHalf2x16(s_iq4nl_pair_f16[w & 0xFFu]);
+    const vec2 p1 = unpackHalf2x16(s_iq4nl_pair_f16[(w >> 8u) & 0xFFu]);
+    const vec2 p2 = unpackHalf2x16(s_iq4nl_pair_f16[(w >> 16u) & 0xFFu]);
+    const vec2 p3 = unpackHalf2x16(s_iq4nl_pair_f16[w >> 24u]);
+    g0 = vec4(p0.x, p1.x, p2.x, p3.x);
+    g1 = vec4(p0.y, p1.y, p2.y, p3.y);
+}
+
+void pk_fp16_pow2_scale(const float m, out float sc, out float inv_sc) {
+    const uint eb = clamp((floatBitsToUint(m) >> 23u) & 0xFFu, 96u, 150u);
+    sc     = uintBitsToFloat((259u - eb) << 23u);
+    inv_sc = uintBitsToFloat((eb - 5u) << 23u);
 }
 #endif
 
@@ -53,6 +82,9 @@ void main() {
     const uint tid = gl_LocalInvocationID.x;
 #if defined(GLIM_IQ3_XXS)
     load_ps5_iq3_lds_64(tid, (tid < 64u) ? lut4[tid] : uvec4(0u));
+#elif defined(DATA_A_IQ4_XS)
+    s_iq4nl_pair_f16[tid] = packHalf2x16(vec2(iq4nl_val(tid & 15u), iq4nl_val(tid >> 4u)));
+    barrier();
 #endif
 
     const uint lane    = gl_SubgroupInvocationID;
@@ -72,10 +104,21 @@ void main() {
     }
 
     const uint compact_group = row_wg * 4u + wave_id;
+#if defined(DATA_A_IQ4_XS)
+    if (row_wg * 4u >= p.n_groups || col_base >= p.n_cols) {
+        return;
+    }
+    const bool grp_in_range = (compact_group < p.n_groups);
+    uint row4_group = 0u;
+    if (grp_in_range) {
+        const uint pair_u32 = grp_u32[p.grp_u32_off + (compact_group >> 1u)];
+        row4_group = (pair_u32 >> ((compact_group & 1u) << 4u)) & 0xFFFFu;
+    }
+    const bool row_valid = grp_in_range && ((row4_group << 2u) < 202048u);
+#else
     if (compact_group >= p.n_groups || col_base >= p.n_cols) {
         return;
     }
-
     const uint pair_u32   = grp_u32[p.grp_u32_off + (compact_group >> 1u)];
     const uint row4_group = (pair_u32 >> ((compact_group & 1u) << 4u)) & 0xFFFFu;
     if ((row4_group << 2u) >= 202048u) {
@@ -92,6 +135,7 @@ void main() {
         }
         return;
     }
+#endif
 
     const uint n_pairs = p.ncols >> 9u;
     const uint itid32  = lane & 31u;
@@ -99,8 +143,6 @@ void main() {
     const uint ib32    = itid32 >> 2u;
 #if defined(GLIM_IQ3_XXS)
     const uint row4_u32_base = row4_group * n_pairs * 196u;
-#elif defined(DATA_A_IQ4_XS)
-    const uint row4_u32_base = row4_group * n_pairs * 272u;
 #endif
 
     vec4 acc[4];
@@ -131,37 +173,18 @@ void main() {
         db_arr[1] = d01.y * 0.5f * (0.5f + float(ss_arr[1] >> 28u));
         db_arr[2] = d23.x * 0.5f * (0.5f + float(ss_arr[2] >> 28u));
         db_arr[3] = d23.y * 0.5f * (0.5f + float(ss_arr[3] >> 28u));
-#elif defined(DATA_A_IQ4_XS)
-        const uint tbase = row4_u32_base + p_idx * 272u;
-        [[unroll]] for (uint r = 0u; r < 4u; ++r) {
-            q_arr[r]        = a_u32[tbase + 4u * lane + r];
-            const uint dsh  = a_u32[tbase + 256u + 4u * ix2 + r];
-            const uint sl32 = a_u32[tbase + 264u + 4u * ix2 + r];
-            const float d_r = unpackHalf2x16(dsh & 0xFFFFu).x;
-            const uint  sh  = (dsh  >> (16u + 2u * ib32)) & 3u;
-            const uint  sl  = (sl32 >> (4u * ib32)) & 0xFu;
-            db_arr[r] = d_r * float(int(sl | (sh << 4u)) - 32);
-        }
-#endif
 
-#if defined(DATA_A_IQ4_XS)
-        const uint b_v4_idx = (p_idx << 7u) + (ix2 << 6u) + (ib32 << 3u) + (itid32 & 3u);
-        const uint b1_off   = 4u;
-#else
         const uint b_v4_idx = (p_idx << 7u) + (ix2 << 6u) + (itid32 << 1u);
-        const uint b1_off   = 1u;
-#endif
         vec4 b0[4];
         vec4 b1[4];
         [[unroll]] for (uint c = 0u; c < 4u; ++c) {
             const uint c_eff = col_base + min(c, active_cols - 1u);
             const uint base  = p.x_v4_off + c_eff * p.x_v4_stride + b_v4_idx;
             b0[c] = data_b_v4[base];
-            b1[c] = data_b_v4[base + b1_off];
+            b1[c] = data_b_v4[base + 1u];
         }
 
         [[unroll]] for (uint r = 0u; r < 4u; ++r) {
-#if defined(GLIM_IQ3_XXS)
             const uint q16   = q_arr[r];
             const uint sign  = bitfieldExtract(ss_arr[r], 7 * int(itid32 & 3u), 7);
             const uint sign7 = bitCount(sign);
@@ -175,29 +198,122 @@ void main() {
                       (sign & 32u) != 0u ? -g1.y : g1.y,
                       (sign & 64u) != 0u ? -g1.z : g1.z,
                       (sign7 & 1u) != 0u ? -g1.w : g1.w);
-#elif defined(DATA_A_IQ4_XS)
-            const uint w = q_arr[r];
-            const u8vec4 q0 = unpack8(w & 0x0F0F0F0Fu);
-            const u8vec4 q1 = unpack8((w >> 4u) & 0x0F0F0F0Fu);
-            const vec4 g0 = vec4(iq4nl_val(uint(q0.x)), iq4nl_val(uint(q0.y)), iq4nl_val(uint(q0.z)), iq4nl_val(uint(q0.w)));
-            const vec4 g1 = vec4(iq4nl_val(uint(q1.x)), iq4nl_val(uint(q1.y)), iq4nl_val(uint(q1.z)), iq4nl_val(uint(q1.w)));
-#endif
             [[unroll]] for (uint c = 0u; c < 4u; ++c) {
                 acc[c][r] = fma(db_arr[r], dot(b0[c], g0) + dot(b1[c], g1), acc[c][r]);
             }
         }
+#elif defined(DATA_A_IQ4_XS)
+        if (row_valid) {
+            const uint  tbase4 = row4_group * n_pairs * 68u + p_idx * 68u;
+            const uvec4 q4     = a_u4[tbase4 + lane];
+            const uvec4 dsh4   = a_u4[tbase4 + 64u + ix2];
+            const uvec4 sl4    = a_u4[tbase4 + 66u + ix2];
+            [[unroll]] for (uint r = 0u; r < 4u; ++r) {
+                q_arr[r]        = q4[r];
+                const uint dsh  = dsh4[r];
+                const uint sl32 = sl4[r];
+                const float d_r = unpackHalf2x16(dsh & 0xFFFFu).x;
+                const uint  sh  = (dsh  >> (16u + 2u * ib32)) & 3u;
+                const uint  sl  = (sl32 >> (4u * ib32)) & 0xFu;
+                db_arr[r] = d_r * float(int(sl | (sh << 4u)) - 32);
+            }
+        } else {
+            [[unroll]] for (uint r = 0u; r < 4u; ++r) {
+                q_arr[r]  = 0u;
+                db_arr[r] = 0.0f;
+            }
+        }
+
+        const uint b_v4_idx = (p_idx << 7u) + (ix2 << 6u) + (ib32 << 3u) + (itid32 & 3u);
+        const uint buf_sel  = p_idx & 1u;
+        if (wave_id < uint(N_CP)) {
+            const uint cp = wave_id;
+            const uint c0 = 2u * cp;
+            const uint c1 = c0 + 1u;
+            vec4 b0_0 = vec4(0.0f), b1_0 = vec4(0.0f);
+            vec4 b0_1 = vec4(0.0f), b1_1 = vec4(0.0f);
+            if (c0 < active_cols) {
+                const uint base0 = p.x_v4_off + (col_base + c0) * p.x_v4_stride + b_v4_idx;
+                b0_0 = data_b_v4[base0];
+                b1_0 = data_b_v4[base0 + 4u];
+            }
+            if (c1 < active_cols) {
+                const uint base1 = p.x_v4_off + (col_base + c1) * p.x_v4_stride + b_v4_idx;
+                b0_1 = data_b_v4[base1];
+                b1_1 = data_b_v4[base1 + 4u];
+            }
+            const vec4  am   = max(max(abs(b0_0), abs(b1_0)), max(abs(b0_1), abs(b1_1)));
+            const float m_cp = max(max(am.x, am.y), max(am.z, am.w));
+            float sc = 1.0f, inv_s = 1.0f;
+            pk_fp16_pow2_scale(m_cp, sc, inv_s);
+            s_inv_cp[buf_sel][cp][lane] = inv_s;
+            [[unroll]] for (uint k = 0u; k < 4u; ++k) {
+                s_hb_lo[buf_sel][cp][k][lane] = f16vec2(float16_t(b0_0[k] * sc), float16_t(b0_1[k] * sc));
+                s_hb_hi[buf_sel][cp][k][lane] = f16vec2(float16_t(b1_0[k] * sc), float16_t(b1_1[k] * sc));
+            }
+        }
+        barrier();
+
+        f16vec2 hb_lo[N_CP][4];
+        f16vec2 hb_hi[N_CP][4];
+        float   inv_cp[N_CP];
+        [[unroll]] for (uint cp = 0u; cp < uint(N_CP); ++cp) {
+            inv_cp[cp] = s_inv_cp[buf_sel][cp][lane];
+            [[unroll]] for (uint k = 0u; k < 4u; ++k) {
+                hb_lo[cp][k] = s_hb_lo[buf_sel][cp][k][lane];
+                hb_hi[cp][k] = s_hb_hi[buf_sel][cp][k][lane];
+            }
+        }
+
+        for (uint r = 0u; r < 4u; ++r) {
+            vec4 g0, g1;
+            decode_iq4nl_byte4(q_arr[r], g0, g1);
+            const vec4 w0 = g0 * db_arr[r];
+            const vec4 w1 = g1 * db_arr[r];
+            f16vec2 hw0[4];
+            f16vec2 hw1[4];
+            [[unroll]] for (uint k = 0u; k < 4u; ++k) {
+                hw0[k] = f16vec2(float16_t(w0[k]));
+                hw1[k] = f16vec2(float16_t(w1[k]));
+            }
+            [[unroll]] for (uint cp = 0u; cp < uint(N_CP); ++cp) {
+                f16vec2 s16 = hw0[0] * hb_lo[cp][0];
+                s16 = fma(hw0[1], hb_lo[cp][1], s16);
+                s16 = fma(hw0[2], hb_lo[cp][2], s16);
+                s16 = fma(hw0[3], hb_lo[cp][3], s16);
+                s16 = fma(hw1[0], hb_hi[cp][0], s16);
+                s16 = fma(hw1[1], hb_hi[cp][1], s16);
+                s16 = fma(hw1[2], hb_hi[cp][2], s16);
+                s16 = fma(hw1[3], hb_hi[cp][3], s16);
+                const vec2 dp = vec2(s16) * inv_cp[cp];
+                acc[2u * cp][r]      += dp.x;
+                acc[2u * cp + 1u][r] += dp.y;
+            }
+        }
+#endif
     }
 
-    const uint d_stride = p.n_groups * 4u;
+#if defined(DATA_A_IQ4_XS)
+    if (!grp_in_range) {
+        return;
+    }
+#endif
+    const uint d_stride          = p.n_groups * 4u;
     const uint first_compact_row = compact_group * 4u;
     const uint first_real_row    = row4_group << 2u;
     [[unroll]] for (uint c = 0u; c < 4u; ++c) {
         if (c < active_cols) {
             [[unroll]] for (uint r = 0u; r < 4u; ++r) {
                 float s = subgroupAdd(acc[c][r]);
+#if defined(DATA_A_IQ4_XS)
+                if (!row_valid || first_real_row + r >= 202048u) {
+                    s = -1.0e30f;
+                }
+#else
                 if (first_real_row + r >= 202048u) {
                     s = -1.0e30f;
                 }
+#endif
                 if (lane == 0u) {
                     data_d[p.d_off + (col_base + c) * d_stride + first_compact_row + r] = s;
                 }

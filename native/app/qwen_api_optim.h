@@ -105,6 +105,8 @@ extern "C" std::uint32_t qwen_glim_eagle1l_draft(
 extern "C" bool glimmer15_decode_needs_full_logits() noexcept __attribute__((weak));
 extern "C" void qwen_glim_head_tap_arm(bool, bool) noexcept __attribute__((weak));
 extern "C" void qwen_glim_head_tap_arm_decode_wire(bool, bool) noexcept __attribute__((weak));
+extern "C" bool qwen_glim_head_tap_is_wire_packed() noexcept __attribute__((weak));
+extern "C" bool qwen_glim_head_tap_copy_prefill_wire_packets(std::uint32_t, std::uint32_t, std::uint32_t, std::uint8_t *, std::uint8_t *) noexcept __attribute__((weak));
 extern "C" bool qwen_glim_head_tap_copy_wire_packets(std::uint32_t, bool, std::uint8_t *, std::uint8_t *) noexcept __attribute__((weak));
 extern "C" const float * qwen_glim_head_tap_slot_ptr(std::uint32_t, std::uint32_t) noexcept __attribute__((weak));
 extern "C" void qwen_glim_tail_tap_arm(bool) noexcept __attribute__((weak));
@@ -123,7 +125,16 @@ extern "C" std::uint32_t qwen_glim_dflash2_draft_tree8(std::int32_t, std::int32_
 extern "C" std::uint32_t qwen_glim_dflash2_inject_and_draft_tree8(std::int32_t, std::uint32_t, const float *, std::uint32_t, const std::uint32_t *, std::int32_t, std::int32_t, std::uint32_t, float, std::int32_t *) noexcept __attribute__((weak));
 extern "C" std::uint32_t qwen_glim_dflash2_draft_tree8_with_cands(std::int32_t, std::int32_t, std::uint32_t, float, std::int32_t *, std::int32_t *) noexcept __attribute__((weak));
 extern "C" void qwen_glim_dflash2_observe_tokens(const std::int32_t *, std::uint32_t) noexcept __attribute__((weak));
+extern "C" std::uint32_t qwen_glim_dflash2_observe_and_count_hits(const std::int32_t *, std::uint32_t) noexcept __attribute__((weak));
 extern "C" void qwen_glim_dflash2_stats(std::uint64_t *) noexcept __attribute__((weak));
+extern "C" bool qwen_glim_dflash2_try_resolve_idle_lookahead(
+    std::int32_t, std::int32_t, bool, bool, const std::int32_t *, std::int32_t,
+    std::uint32_t, float, bool, std::int32_t *) noexcept __attribute__((weak));
+extern "C" void qwen_glim_dflash2_run_idle_lookahead(
+    bool, std::int32_t, std::uint32_t, const float *, const std::uint32_t *,
+    std::int32_t, std::int32_t, std::uint32_t, const std::int32_t *,
+    bool, std::uint32_t, float) noexcept __attribute__((weak));
+extern "C" void qwen_glim_dflash2_idle_la_stats(std::uint64_t *) noexcept __attribute__((weak));
 #endif
 extern "C" void qwen_app_protection_commit();
 
@@ -2065,6 +2076,34 @@ public:
                 throw std::runtime_error("Non-finite compact Top-2 logits");
             }
             if (out_margin) *out_margin = logits[5];
+            *out_id = static_cast<llama_token>(bid);
+            return true;
+        }
+        if (hdr[0] == 0x5134534Bu && hdr[1] == 0x4B533451u &&
+            count >= 1556 && hdr[2] == static_cast<std::uint32_t>(count) &&
+            hdr[3] >= 1u && hdr[3] <= 776u) {
+            float b1 = -std::numeric_limits<float>::infinity();
+            float b2 = -std::numeric_limits<float>::infinity();
+            int bid = 2147483647;
+            for (std::uint32_t i = 0u; i < hdr[3]; ++i) {
+                float rv = 0.0f;
+                std::uint32_t id_u = 0xFFFFFFFFu;
+                std::memcpy(&rv, logits + 4u + 2u * i, sizeof(float));
+                std::memcpy(&id_u, logits + 4u + 2u * i + 1u, sizeof(std::uint32_t));
+                const int cid = static_cast<int>(id_u);
+                if (cid < 0 || cid >= count || !std::isfinite(rv)) continue;
+                if (rv > b1 || (rv == b1 && cid < bid)) {
+                    b2 = b1;
+                    b1 = rv;
+                    bid = cid;
+                } else if (rv > b2) {
+                    b2 = rv;
+                }
+            }
+            if (!std::isfinite(b1) || bid < 0 || bid >= count) {
+                throw std::runtime_error("Non-finite Q4SK logits");
+            }
+            if (out_margin) *out_margin = std::isfinite(b2) ? (b1 - b2) : 0.0f;
             *out_id = static_cast<llama_token>(bid);
             return true;
         }
@@ -4116,6 +4155,8 @@ struct PrefixCacheHelper {
         if (dual_head_ != nullptr) {
             const std::uint64_t slot_hash = fnv1a64_bytes(slot.tokens.data(), slot.tokens.size() * sizeof(llama_token));
             if (!dual_head_->kv_slot_restore(slot_hash, static_cast<std::uint32_t>(slot.tokens.size()))) {
+                // Self-heal Head/Tail desync: invalidate Head's stale RAM slot so fallback prefill re-saves to Tail RAM + SSD!
+                slot.invalidate();
                 llama_memory_clear(mem, true);
                 llama_sampler_reset(engine.sampler_);
                 return false;
@@ -4264,7 +4305,9 @@ struct PrefixCacheHelper {
                         std::uint32_t max_out = 2u,
                         const std::string & rendered_system_prefix = "",
                         bool force_cold = false,
-                        std::uint8_t spec_mode = 2u) {
+                        std::uint8_t spec_mode = 2u,
+                        std::uint32_t dflash2_block_override = 0u,
+                        float dflash2_p_min_override = -1.0f) {
         engine.require_healthy();
         if (engine.speculative_stats_.enabled && (engine.ready_ || engine.speculative_bonus_ready_)) {
             throw std::invalid_argument("A speculative request cannot prefill again before cleanup");
@@ -4676,6 +4719,16 @@ struct PrefixCacheHelper {
                     }
                 }
             }
+#if defined(GLIMMER15_NATIVE_TITLE)
+            // Stage 3B: Live-KV Slot-Capture Hysteresis (>= 512 tokens)!
+            // When Follow-up Turn 2/3 hits Live-KV directly (`used_live_kv == true`) and the workspace
+            // system/tool prefix slot (`protected_sys_slot_idx`) is already cached, skip redundant ~680 ms
+            // 170 MiB mid-turn KV slot serialization unless context advanced by >= 512 tokens!
+            if (want_prefix_capture && used_live_kv && protected_sys_slot_idx >= 0 &&
+                snap_pos < slots_[static_cast<std::size_t>(protected_sys_slot_idx)].tokens.size() + 512u) {
+                want_prefix_capture = false;
+            }
+#endif
 
             std::size_t tail_canon_pos = 0;
 #if defined(GLIMMER15_NATIVE_TITLE)
@@ -4726,6 +4779,16 @@ struct PrefixCacheHelper {
 #endif
 
             engine.inside_prefill_ = true;
+#if defined(GLIMMER15_NATIVE_TITLE) && QWEN_HAS_GLIMMER15_DUAL_PIPELINE && defined(__ELF__)
+            if (dual_head_ != nullptr && (spec_mode >= 2u) && dual_head_->dflash2_enabled() &&
+                std::size_t(engine.position_) < prompt_len && !engine.prompt_.empty()) {
+                static_assert(sizeof(llama_token) == sizeof(std::int32_t), "llama_token int32");
+                const std::size_t obs_off = (std::size_t(engine.position_) > 0u) ? std::size_t(engine.position_) : 0u;
+                (void)dual_head_->kv_observe_tokens(
+                    reinterpret_cast<const std::int32_t *>(engine.prompt_.data() + obs_off),
+                    static_cast<std::uint32_t>(prompt_len - obs_off));
+            }
+#endif
             for (std::size_t i = std::size_t(engine.position_); i < prompt_len;) {
                 std::size_t step_limit = prompt_len - i;
                 if (want_prefix_capture && i < snap_pos && i + step_limit > snap_pos) {
@@ -4735,6 +4798,30 @@ struct PrefixCacheHelper {
                     step_limit = tail_canon_pos - i;
                 }
                 std::size_t raw_count = std::min<std::size_t>(engine.prefill_tokens_, step_limit);
+#if defined(GLIMMER15_NATIVE_TITLE) && QWEN_HAS_GLIMMER15_DUAL_PIPELINE && defined(__ELF__)
+                // Stage 3A (Plan 7B): Async Dual-GPU Pipelined Micro-Chunking!
+                // Instead of leaving Tail GPU 100% idle for the entire 96..512-token Head pass, kick off a fast 64-tok
+                // (short/delta prompt) or 128-tok (long prompt) leading chunk so Head & Tail GPUs run in parallel!
+                if (dual_head_ != nullptr) {
+                    const std::size_t rem_all = prompt_len - i;
+                    std::size_t dual_pf_cap = engine.prefill_tokens_;
+                    if (i == cur_pos) {
+                        if (rem_all >= 96u && rem_all <= 320u) {
+                            dual_pf_cap = 64u;
+                        } else if (rem_all > 320u) {
+                            dual_pf_cap = 128u;
+                        }
+                    } else {
+                        dual_pf_cap = (rem_all <= 224u) ? 64u : engine.prefill_tokens_;
+                    }
+                    if (raw_count > dual_pf_cap) {
+                        // Avoid leaving a tiny < 24-token sliver right before a snap_pos / prompt_len boundary
+                        if (step_limit > dual_pf_cap + 24u) {
+                            raw_count = dual_pf_cap;
+                        }
+                    }
+                }
+#endif
 #if !defined(GLIMMER15_NATIVE_TITLE)
                 if (raw_count > chunk) {
                     raw_count = (raw_count / chunk) * chunk;
@@ -4777,7 +4864,9 @@ struct PrefixCacheHelper {
                         dual_tap_col_off = static_cast<std::uint32_t>(eff_start - engine.position_);
                         dual_tap_cnt     = count - dual_tap_col_off;
                     }
-                    if (qwen_glim_head_tap_arm) {
+                    if (qwen_glim_head_tap_arm_decode_wire) {
+                        qwen_glim_head_tap_arm_decode_wire(true, dual_tap_cnt > 0u);
+                    } else if (qwen_glim_head_tap_arm) {
                         qwen_glim_head_tap_arm(true, dual_tap_cnt > 0u);
                     }
                 }
@@ -4823,19 +4912,31 @@ struct PrefixCacheHelper {
 #endif
 #if defined(GLIMMER15_NATIVE_TITLE) && QWEN_HAS_GLIMMER15_DUAL_PIPELINE && defined(__ELF__)
                 if (dual_head_ != nullptr) {
-                    if (qwen_glim_head_tap_arm) {
+                    if (qwen_glim_head_tap_arm_decode_wire) {
+                        qwen_glim_head_tap_arm_decode_wire(false, false);
+                    } else if (qwen_glim_head_tap_arm) {
                         qwen_glim_head_tap_arm(false, false);
                     }
-                    const float * x27_ptr = qwen_glim_head_tap_slot_ptr ? qwen_glim_head_tap_slot_ptr(3u, count) : nullptr;
-                    if (!x27_ptr) {
-                        throw std::runtime_error("Dual-PS5 Head pnpf_27 UMA capture missing during prefill");
-                    }
-                    const float * t1_ptr  = (dual_tap_cnt > 0u && qwen_glim_head_tap_slot_ptr) ? qwen_glim_head_tap_slot_ptr(0u, count) : nullptr;
-                    const float * t13_ptr = (dual_tap_cnt > 0u && qwen_glim_head_tap_slot_ptr) ? qwen_glim_head_tap_slot_ptr(1u, count) : nullptr;
-                    const float * t25_ptr = (dual_tap_cnt > 0u && qwen_glim_head_tap_slot_ptr) ? qwen_glim_head_tap_slot_ptr(2u, count) : nullptr;
-                    if (dual_tap_cnt > 0u && (!t1_ptr || !t13_ptr || !t25_ptr)) {
-                        dual_tap_col_off = 0u;
-                        dual_tap_cnt     = 0u;
+                    const bool pf_gpu_wire_ready =
+                        (qwen_glim_head_tap_is_wire_packed != nullptr) &&
+                        qwen_glim_head_tap_is_wire_packed() &&
+                        (qwen_glim_head_tap_copy_prefill_wire_packets != nullptr);
+                    const float * x27_ptr = nullptr;
+                    const float * t1_ptr  = nullptr;
+                    const float * t13_ptr = nullptr;
+                    const float * t25_ptr = nullptr;
+                    if (!pf_gpu_wire_ready) {
+                        x27_ptr = qwen_glim_head_tap_slot_ptr ? qwen_glim_head_tap_slot_ptr(3u, count) : nullptr;
+                        if (!x27_ptr) {
+                            throw std::runtime_error("Dual-PS5 Head pnpf_27 UMA capture missing during prefill");
+                        }
+                        t1_ptr  = (dual_tap_cnt > 0u && qwen_glim_head_tap_slot_ptr) ? qwen_glim_head_tap_slot_ptr(0u, count) : nullptr;
+                        t13_ptr = (dual_tap_cnt > 0u && qwen_glim_head_tap_slot_ptr) ? qwen_glim_head_tap_slot_ptr(1u, count) : nullptr;
+                        t25_ptr = (dual_tap_cnt > 0u && qwen_glim_head_tap_slot_ptr) ? qwen_glim_head_tap_slot_ptr(2u, count) : nullptr;
+                        if (dual_tap_cnt > 0u && (!t1_ptr || !t13_ptr || !t25_ptr)) {
+                            dual_tap_col_off = 0u;
+                            dual_tap_cnt     = 0u;
+                        }
                     }
                     const bool need_full_pf = (glimmer15_decode_needs_full_logits != nullptr) && glimmer15_decode_needs_full_logits();
                     const bool save_tail_swa = is_final_prompt_step && (max_out > 224u) && (prompt_len + std::size_t(max_out) > 2304u);
@@ -4850,6 +4951,14 @@ struct PrefixCacheHelper {
                             dst_final_lg = engine.restored_logits_.data();
                         }
                     }
+                    const std::uint32_t pf_raw_cap   = (dflash2_block_override >> 8u) & 0xFFu;
+                    const bool pf_force_linear       = ((pf_raw_cap & 0x80u) != 0u);
+                    const std::uint32_t pf_wire_flg  =
+                        ((pf_raw_cap & 0x20u) ? glimmer15_dual::kDualWireBtEnableIdleLa   : 0u) |
+                        ((pf_raw_cap & 0x40u) ? glimmer15_dual::kDualWireBtForceShortlist : 0u) |
+                        ((pf_raw_cap & 0x10u) ? glimmer15_dual::kDualWireBtForceFullLmh   : 0u);
+                    const std::uint32_t pf_ov_bt     = dflash2_block_override & 0x1Fu;
+                    const std::uint32_t pf_bt_wire   = ((pf_ov_bt >= 2u && pf_ov_bt <= 16u) ? pf_ov_bt : 4u) | pf_wire_flg;
                     dual_head_->submit_prefill_chunk(
                         static_cast<std::int32_t>(engine.position_),
                         count,
@@ -4864,7 +4973,11 @@ struct PrefixCacheHelper {
                         save_tail_swa,
                         want_init_df,
                         dst_final_lg,
-                        vocab_u);
+                        vocab_u,
+                        pf_bt_wire,
+                        dflash2_p_min_override,
+                        !pf_force_linear,
+                        pf_gpu_wire_ready ? qwen_glim_head_tap_copy_prefill_wire_packets : nullptr);
                     if (want_prefix_capture && std::size_t(engine.position_ + count) == snap_pos) {
                         dual_head_->flush_prefill_pipeline();
                     }
@@ -5208,7 +5321,20 @@ struct PrefixCacheHelper {
                 pld_stats->cross_turn_escapes += d;
             }
         }
-        bool cur_full_logits_mode = (gram_guard.raw_grammar != nullptr) || sampler_ctrl.is_sampling_or_escape_active();
+        auto dual_can_use_q4sk = [&]() noexcept -> bool {
+#if QWEN_HAS_GLIMMER15_DUAL_PIPELINE && defined(__ELF__)
+            if (dual_head != nullptr) {
+                const std::size_t pen_cnt = sampler_ctrl.has_active_penalties()
+                    ? sampler_ctrl.active_penalty_ids().size()
+                    : 0u;
+                return pen_cnt <= 256u;
+            }
+#endif
+            return false;
+        };
+        bool cur_full_logits_mode =
+            ((gram_guard.raw_grammar != nullptr) || sampler_ctrl.is_sampling_or_escape_active()) &&
+            !dual_can_use_q4sk();
 #if defined(__ELF__)
         if (qwen_context_set_full_logits_mode) {
             qwen_context_set_full_logits_mode(engine.context_, cur_full_logits_mode);
@@ -5236,7 +5362,9 @@ struct PrefixCacheHelper {
                 constexpr llama_token kGlimmerEomTokenId = 200007;
 
                 auto sync_full_logits_mode = [&]() noexcept {
-                    const bool want_full = (gram_guard.raw_grammar != nullptr) || sampler_ctrl.is_sampling_or_escape_active();
+                    const bool want_full =
+                        ((gram_guard.raw_grammar != nullptr) || sampler_ctrl.is_sampling_or_escape_active()) &&
+                        !dual_can_use_q4sk();
                     if (want_full != cur_full_logits_mode) {
                         cur_full_logits_mode = want_full;
 #if defined(__ELF__)
@@ -5278,7 +5406,7 @@ struct PrefixCacheHelper {
                     return out;
                 };
 
-                auto sample_and_accept_exact = [&](const float * lg, float * out_margin = nullptr) -> llama_token {
+                auto sample_and_accept_exact = [&](const float * lg, float * out_margin = nullptr, std::int32_t dual_col_idx = -1) -> llama_token {
                     // 1. Forced ATEM thought-closure token queue (`<|eom|>` + optional `to=user` header)
                     if (sampler_ctrl.has_forced_token()) {
                         const llama_token ftok = static_cast<llama_token>(sampler_ctrl.peek_forced_token());
@@ -5298,21 +5426,38 @@ struct PrefixCacheHelper {
                         sampler_ctrl.clear_forced_tokens();
                     }
 
-                    // 2. Stochastic / Penalized / Loop-Escape Sampling Path (exact softcapped logits + optional GBNF)
+                    // 2. Stochastic / Penalized / Loop-Escape Sampling Path (exact softcapped logits + Q4SK + optional GBNF)
                     if (sampler_ctrl.is_sampling_or_escape_active()) {
-                        const llama_token chosen = static_cast<llama_token>(
+                        bool all_masked = false;
+                        llama_token chosen = static_cast<llama_token>(
                             sampler_ctrl.sample_from_full_or_q4am(
                                 lg,
                                 n_vocab,
                                 gram_guard.raw_grammar
                                     ? std::function<void(glimmer15::GlimmerCandidate *, std::size_t)>(grammar_filter_cb)
                                     : nullptr,
-                                out_margin));
+                                out_margin,
+                                &all_masked));
+#if QWEN_HAS_GLIMMER15_DUAL_PIPELINE && defined(__ELF__)
+                        if (all_masked && dual_head != nullptr) {
+                            const float * full_lg = dual_head->fetch_last_full_logits(
+                                dual_col_idx, static_cast<std::uint32_t>(n_vocab));
+                            chosen = static_cast<llama_token>(
+                                sampler_ctrl.sample_from_full_or_q4am(
+                                    full_lg,
+                                    n_vocab,
+                                    gram_guard.raw_grammar
+                                        ? std::function<void(glimmer15::GlimmerCandidate *, std::size_t)>(grammar_filter_cb)
+                                        : nullptr,
+                                    out_margin,
+                                    nullptr));
+                        }
+#endif
                         accept_both_grammars(chosen);
                         return chosen;
                     }
 
-                    // 3. Fast Pure-Greedy Path (`4 KiB` GPU `Q4AM` Top-2 packet)
+                    // 3. Fast Pure-Greedy Path (`4 KiB` GPU `Q4AM` / `24 B` `Q4T2` Top-2 packet)
                     if (!gram_guard.chain) {
                         if (out_margin) {
                             return qwen_api_opt::MtpSpeculativeDecoder::greedy_argmax_with_margin_any(lg, n_vocab, out_margin);
@@ -5320,44 +5465,82 @@ struct PrefixCacheHelper {
                         return qwen_api_opt::MtpSpeculativeDecoder::greedy_argmax(lg, n_vocab);
                     }
 
-                    // 4. Fast GBNF-Constrained Greedy Top-64 Shortlist Path
+                    // 4. Fast GBNF-Constrained Greedy Top-K Shortlist Path (supports Q4SK Top-512 & full 202K logits)
                     if (out_margin) *out_margin = 0.0f;
                     llama_token tok_id = LLAMA_TOKEN_NULL;
-                    constexpr std::size_t kShortlistK = 64u;
-                    if (static_cast<std::size_t>(n_vocab) > kShortlistK) {
-                        llama_token_data topk[kShortlistK];
-                        std::size_t min_pos = 0u;
-                        float min_val = lg[0];
-                        for (std::size_t j = 0u; j < kShortlistK; ++j) {
-                            const float v = lg[j];
-                            topk[j] = llama_token_data{ static_cast<llama_token>(j), v, 0.0f };
-                            if (v < min_val) {
-                                min_val = v;
-                                min_pos = j;
+#if QWEN_HAS_GLIMMER15_DUAL_PIPELINE
+                    const bool lg_is_q4sk = glimmer15_dual::is_q4sk_packet(lg, static_cast<std::uint32_t>(n_vocab));
+#else
+                    const bool lg_is_q4sk = false;
+#endif
+                    if (lg_is_q4sk) {
+                        std::uint32_t qhdr[4]{};
+                        std::memcpy(qhdr, lg, sizeof(qhdr));
+                        const std::size_t cnt_k = std::min<std::size_t>(qhdr[3], 776u);
+                        std::vector<llama_token_data> qtop;
+                        qtop.reserve(cnt_k);
+                        for (std::size_t i = 0u; i < cnt_k; ++i) {
+                            float rv = 0.0f;
+                            std::uint32_t id_u = 0xFFFFFFFFu;
+                            std::memcpy(&rv, lg + 4u + 2u * i, sizeof(float));
+                            std::memcpy(&id_u, lg + 4u + 2u * i + 1u, sizeof(std::uint32_t));
+                            if (id_u < static_cast<std::uint32_t>(n_vocab) && std::isfinite(rv)) {
+                                qtop.push_back(llama_token_data{ static_cast<llama_token>(id_u), rv, 0.0f });
                             }
                         }
-                        for (int vi = static_cast<int>(kShortlistK); vi < n_vocab; ++vi) {
-                            const float v = lg[vi];
-                            if (v > min_val) {
-                                topk[min_pos] = llama_token_data{ static_cast<llama_token>(vi), v, 0.0f };
-                                min_val = topk[0].logit;
-                                min_pos = 0u;
-                                for (std::size_t j = 1u; j < kShortlistK; ++j) {
-                                    if (topk[j].logit < min_val) {
-                                        min_val = topk[j].logit;
-                                        min_pos = j;
+                        if (!qtop.empty()) {
+                            std::sort(qtop.begin(), qtop.end(), [](const llama_token_data & a, const llama_token_data & b) {
+                                return a.id < b.id;
+                            });
+                            llama_token_data_array top_p = { qtop.data(), qtop.size(), -1, false };
+                            llama_sampler_apply(gram_guard.chain, &top_p);
+                            if (top_p.selected >= 0 && static_cast<std::size_t>(top_p.selected) < qtop.size() &&
+                                std::isfinite(top_p.data[top_p.selected].logit)) {
+                                tok_id = top_p.data[top_p.selected].id;
+                            }
+                        }
+#if QWEN_HAS_GLIMMER15_DUAL_PIPELINE && defined(__ELF__)
+                        if (tok_id == LLAMA_TOKEN_NULL && dual_head != nullptr) {
+                            lg = dual_head->fetch_last_full_logits(dual_col_idx, static_cast<std::uint32_t>(n_vocab));
+                        }
+#endif
+                    } else {
+                        constexpr std::size_t kShortlistK = 64u;
+                        if (static_cast<std::size_t>(n_vocab) > kShortlistK) {
+                            llama_token_data topk[kShortlistK];
+                            std::size_t min_pos = 0u;
+                            float min_val = lg[0];
+                            for (std::size_t j = 0u; j < kShortlistK; ++j) {
+                                const float v = lg[j];
+                                topk[j] = llama_token_data{ static_cast<llama_token>(j), v, 0.0f };
+                                if (v < min_val) {
+                                    min_val = v;
+                                    min_pos = j;
+                                }
+                            }
+                            for (int vi = static_cast<int>(kShortlistK); vi < n_vocab; ++vi) {
+                                const float v = lg[vi];
+                                if (v > min_val) {
+                                    topk[min_pos] = llama_token_data{ static_cast<llama_token>(vi), v, 0.0f };
+                                    min_val = topk[0].logit;
+                                    min_pos = 0u;
+                                    for (std::size_t j = 1u; j < kShortlistK; ++j) {
+                                        if (topk[j].logit < min_val) {
+                                            min_val = topk[j].logit;
+                                            min_pos = j;
+                                        }
                                     }
                                 }
                             }
-                        }
-                        std::sort(topk, topk + kShortlistK, [](const llama_token_data & a, const llama_token_data & b) {
-                            return a.id < b.id;
-                        });
-                        llama_token_data_array top_p = { topk, kShortlistK, -1, false };
-                        llama_sampler_apply(gram_guard.chain, &top_p);
-                        if (top_p.selected >= 0 && static_cast<std::size_t>(top_p.selected) < kShortlistK &&
-                            std::isfinite(top_p.data[top_p.selected].logit)) {
-                            tok_id = top_p.data[top_p.selected].id;
+                            std::sort(topk, topk + kShortlistK, [](const llama_token_data & a, const llama_token_data & b) {
+                                return a.id < b.id;
+                            });
+                            llama_token_data_array top_p = { topk, kShortlistK, -1, false };
+                            llama_sampler_apply(gram_guard.chain, &top_p);
+                            if (top_p.selected >= 0 && static_cast<std::size_t>(top_p.selected) < kShortlistK &&
+                                std::isfinite(top_p.data[top_p.selected].logit)) {
+                                tok_id = top_p.data[top_p.selected].id;
+                            }
                         }
                     }
                     if (tok_id == LLAMA_TOKEN_NULL) {
@@ -5383,8 +5566,14 @@ struct PrefixCacheHelper {
                 };
 
                 auto & pld = qwen_api_opt::glimmer15_session_drafter();
-                const bool allow_suffix_cfg = (spec_mode >= 1u) && sampling.is_pure_greedy();
-                const bool allow_eagle_cfg  = (spec_mode >= 2u) && sampling.is_pure_greedy();
+                const bool dual_spec_capable =
+#if QWEN_HAS_GLIMMER15_DUAL_PIPELINE && defined(__ELF__)
+                    (dual_head != nullptr);
+#else
+                    false;
+#endif
+                const bool allow_suffix_cfg = (spec_mode >= 1u) && (sampling.is_pure_greedy() || dual_spec_capable);
+                const bool allow_eagle_cfg  = (spec_mode >= 2u) && (sampling.is_pure_greedy() || dual_spec_capable);
                 if (allow_suffix_cfg) {
                     pld.begin_request(engine.vocabulary_, engine.prompt_.data(), engine.prompt_.size(), max_out + 8u);
                 } else if (allow_eagle_cfg) {
@@ -5680,10 +5869,20 @@ struct PrefixCacheHelper {
                         }
                     } dual_tree_scope(dual_bhdr, kv_mem_dual, can_tree_dual);
 
-                    const std::uint32_t raw_ov_cap_d = (dflash2_block_override >> 8u) & 0xFFu;
-                    const bool force_linear_dual     = ((raw_ov_cap_d & 0x80u) != 0u);
-                    const std::uint32_t ov_mv_cap_d  = raw_ov_cap_d & 0x3Fu;
-                    const std::uint32_t ov_bt_cap_d  = (dflash2_block_override & 0xFFu) | (ov_mv_cap_d << 8u);
+                    const std::uint32_t raw_ov_cap_d  = (dflash2_block_override >> 8u) & 0xFFu;
+                    const bool force_linear_dual      = ((raw_ov_cap_d & 0x80u) != 0u);
+                    const std::uint32_t dual_wire_flg =
+                        ((raw_ov_cap_d & 0x20u) ? glimmer15_dual::kDualWireBtEnableIdleLa   : 0u) |
+                        ((raw_ov_cap_d & 0x40u) ? glimmer15_dual::kDualWireBtForceShortlist : 0u) |
+                        ((raw_ov_cap_d & 0x10u) ? glimmer15_dual::kDualWireBtForceFullLmh   : 0u);
+                    const std::uint32_t ov_bt_fixed_d = dflash2_block_override & 0x1Fu;
+                    const std::uint32_t ov_mv_cap_d   = raw_ov_cap_d & 0x0Fu;
+
+                    // Plan 3: Parity-Aligned N_CP=2 (`_c4`, mv=3) Verification + Online Confidence & Shortlist-Coverage Auto-Calibration:
+                    // - Keeps DFlash-2 tree verification strictly inside 4 columns (`N_CP = 2` = 2 full f16vec2 pairs, 101.5 KiB wire)
+                    //   while allowing 5-column Suffix Fast-Fire bursts (`c6_draft_cap = 4..5`) on >= 4-gram verbatim matches!
+                    float dual_df_acc_ema   = 0.72f;
+                    float dual_df_yield_ema = 2.10f;
 
                     alignas(32) std::array<std::uint8_t, glimmer15_dual::kDualMaxVerifyCols * glimmer15_dual::kDualX27Q16Bytes> wire_x27_q16{};
                     alignas(32) std::array<std::uint8_t, glimmer15_dual::kDualMaxVerifyCols * glimmer15_dual::kDualTapQ4Bytes>  wire_taps_q4{};
@@ -5694,10 +5893,33 @@ struct PrefixCacheHelper {
                     while (generated < max_out && std::uint64_t(cur_pos) + 1u <= n_ctx_live) {
                         abort_spec_batch = false;
                         sync_full_logits_mode();
-                        const bool spec_allowed_now = sampler_ctrl.allow_speculative_drafting();
+                        const bool use_stoch_spec =
+                            !cur_full_logits_mode &&
+                            (gram_guard.raw_grammar == nullptr) &&
+                            sampler_ctrl.is_sampling_or_escape_active();
+                        const bool spec_allowed_now = cur_full_logits_mode
+                            ? false
+                            : (use_stoch_spec
+                                ? sampler_ctrl.allow_stochastic_speculative_drafting()
+                                : sampler_ctrl.allow_speculative_drafting());
                         const std::uint32_t rem_out = max_out - generated;
                         const std::uint32_t rem_ctx = static_cast<std::uint32_t>(n_ctx_live - std::uint32_t(cur_pos));
-                        const std::uint32_t c6_draft_cap = (ov_mv_cap_d >= 1u && ov_mv_cap_d <= 7u) ? ov_mv_cap_d : 5u;
+
+                        // Strict N_CP=2 parity: B=4 (4 cols inside DFlash-2) + mv=3 (4 cols inside 52L verify)!
+                        // At temperature >= 0.5, raise p_min slightly (0.48 -> 0.53) so CTree-4 prioritizes sibling Branch B/C slots!
+                        std::uint32_t auto_bt = 4u;
+                        std::uint32_t auto_mv = 3u;
+                        float         auto_pm = (sampling.temperature >= 0.50f)
+                            ? 0.53f
+                            : ((dual_df_acc_ema < 0.52f) ? 0.52f : 0.48f);
+                        const std::uint32_t cur_bt_d = (ov_bt_fixed_d >= 2u && ov_bt_fixed_d <= 16u) ? ov_bt_fixed_d : auto_bt;
+                        const std::uint32_t cur_mv_d = (ov_mv_cap_d >= 1u && ov_mv_cap_d <= 7u) ? ov_mv_cap_d : auto_mv;
+                        const float         cur_pm_d = (dflash2_p_min_override >= 0.0f && dflash2_p_min_override <= 0.95f)
+                            ? dflash2_p_min_override
+                            : auto_pm;
+                        const std::uint32_t ov_bt_cap_d = ((cur_bt_d & 0x1Fu) | dual_wire_flg) | (cur_mv_d << 8u);
+
+                        const std::uint32_t c6_draft_cap = std::max<std::uint32_t>(cur_mv_d, (ov_mv_cap_d == 0u) ? 5u : cur_mv_d);
                         const std::uint32_t max_draft_dual = (spec_allowed_now && rem_out > 1u && rem_ctx > 1u)
                             ? std::min<std::uint32_t>({c6_draft_cap, rem_out - 1u, rem_ctx - 1u})
                             : 0u;
@@ -5711,11 +5933,27 @@ struct PrefixCacheHelper {
                         std::uint32_t m_c = 0u;
                         std::int32_t  c_tok0 = -1;
                         bool drafted_by_dflash2 = false;
+                        bool forced_batch_step  = false;
                         const bool allow_tree_now = can_tree_dual && !force_linear_dual && (qwen_kv_set_tree_prefix_end_pos != nullptr);
+
+                        // Stage 3B (Plan 12B): Batch up to 5 deterministic forced transition tokens
+                        // (`<|eom|><|start|>assistant to=user<|message|>`) into ONE single verify pass!
+                        if (use_stoch_spec && sampler_ctrl.has_forced_token() && rem_out > 1u && rem_ctx > 1u) {
+                            dual_head->clear_staged_draft();
+                            const auto & fq = sampler_ctrl.forced_tokens();
+                            const std::uint32_t f_cap = std::min<std::uint32_t>({
+                                5u, static_cast<std::uint32_t>(fq.size()), rem_out - 1u, rem_ctx - 1u });
+                            while (m_a < f_cap && fq[m_a] >= 0 && fq[m_a] < n_vocab &&
+                                   !llama_vocab_is_eog(engine.vocabulary_, static_cast<llama_token>(fq[m_a]))) {
+                                draft_buf[m_a] = fq[m_a];
+                                ++m_a;
+                            }
+                            forced_batch_step = (m_a > 0u);
+                        }
 
                         const bool can_use_df_draft =
                             (max_draft_dual >= 1u && spec_mode >= 2u && dual_head->dflash2_enabled() &&
-                             sampling.is_pure_greedy() && gram_guard.chain == nullptr);
+                             !cur_full_logits_mode && gram_guard.chain == nullptr);
                         const bool suffix_eligible_now =
                             (max_draft_dual >= 1u && spec_mode >= 1u && allow_suffix_cfg &&
                              (!gram_guard.chain || pending_tok != kGlimmerEomTokenId));
@@ -5733,14 +5971,19 @@ struct PrefixCacheHelper {
                             }
                         }
 
-                        // Plan C: Zero-wait Suffix Automaton Fast-Fire ONLY on unambiguous >= 6-token verbatim
-                        // session matches (`primary_match_len >= 6, primary_disagree == 0`) when Tail's async
-                        // DFlash-2 draft packet hasn't arrived yet (0% false positives on natural prose!).
-                        const bool high_conf_suffix =
+                        // Plan 2 (PEARL / Verbatim-Priority & Miss-Only Zero-Wait Suffix Fallback):
+                        // - Unanimous >= 6-gram verbatim Suffix match (93.6% empirical acceptance!) supersedes un-injected Idle Lookahead!
+                        // - On Lookahead Miss (`!is_staged_draft_ready_nonblocking()`), fire Suffix immediately on unanimous >= 4-gram match!
+                        const bool graft_conf_suffix =
                             (td_fast.primary_match_len >= 6u && td_fast.primary_disagree == 0u);
+                        const bool miss_fast_suffix =
+                            (td_fast.primary_match_len >= 4u && td_fast.primary_disagree == 0u);
                         const bool suffix_fast_fire =
-                            (can_use_df_draft && high_conf_suffix && td_fast_valid_a >= 4u &&
-                             !dual_head->is_staged_draft_ready_nonblocking());
+                            can_use_df_draft &&
+                            ((graft_conf_suffix && td_fast_valid_a >= 4u &&
+                              (!dual_head->is_staged_draft_ready_nonblocking() || dual_head->is_staged_from_idle_lookahead())) ||
+                             (miss_fast_suffix && td_fast_valid_a >= 3u &&
+                              !dual_head->is_staged_draft_ready_nonblocking()));
 
                         if (suffix_fast_fire) {
                             dual_head->clear_staged_draft();
@@ -5804,7 +6047,7 @@ struct PrefixCacheHelper {
                                 }
                                 // Plan C: Hybrid DFlash-2 + Suffix Tree Synthesis — graft 1 distinct root token ONLY
                                 // when Suffix has a >= 6-token unanimous match and a spare column slot remains!
-                                if (allow_tree_now && high_conf_suffix && td_fast_valid_a >= 2u &&
+                                if (allow_tree_now && graft_conf_suffix && td_fast_valid_a >= 2u &&
                                     (m_a + m_b + m_c) < max_draft_dual) {
                                     const std::int32_t s0 = static_cast<std::int32_t>(td_fast.a[0]);
                                     if (s0 != draft_buf[0] &&
@@ -5858,14 +6101,46 @@ struct PrefixCacheHelper {
                         const bool want_df_now =
                             dual_head->dflash2_enabled() &&
                             (spec_mode >= 2u) &&
-                            sampling.is_pure_greedy() &&
                             (gram_guard.chain == nullptr) &&
                             !cur_full_logits_mode &&
-                            spec_allowed_now;
+                            (spec_allowed_now || (forced_batch_step && sampler_ctrl.escape_steps_left() == 0u));
+                        const bool want_compact_sample =
+                            !cur_full_logits_mode &&
+                            (sampler_ctrl.is_sampling_or_escape_active() || gram_guard.raw_grammar != nullptr);
+                        const bool want_defer_commit =
+                            want_compact_sample && (n_cols > 1u || want_df_now);
                         const bool want_compact_top2 =
                             !cur_full_logits_mode &&
-                            !sampler_ctrl.is_sampling_or_escape_active() &&
+                            !want_compact_sample &&
                             (gram_guard.chain == nullptr);
+
+                        std::int32_t step_pen_ids[glimmer15_dual::kDualMaxPenIds]{};
+                        std::uint32_t n_step_pen = 0u;
+                        if (want_compact_sample && sampler_ctrl.has_active_penalties()) {
+                            const auto & act_p = sampler_ctrl.active_penalty_ids();
+                            for (std::size_t pi = 0u; pi < act_p.size() && n_step_pen < 256u; ++pi) {
+                                step_pen_ids[n_step_pen++] = act_p[pi];
+                            }
+                            for (std::uint32_t j = 0u; j < m_a && n_step_pen < glimmer15_dual::kDualMaxPenIds; ++j) {
+                                step_pen_ids[n_step_pen++] = draft_buf[j];
+                            }
+                            if (use_tree_step) {
+                                for (std::uint32_t jb = 0u; jb < m_b && n_step_pen < glimmer15_dual::kDualMaxPenIds; ++jb) {
+                                    step_pen_ids[n_step_pen++] = b_tok[jb];
+                                }
+                                if (m_c > 0u && n_step_pen < glimmer15_dual::kDualMaxPenIds) {
+                                    step_pen_ids[n_step_pen++] = c_tok0;
+                                }
+                            }
+                        } else if (want_compact_sample &&
+                                   (sampling.repeat_penalty != 1.0f || sampling.frequency_penalty != 0.0f ||
+                                    sampling.presence_penalty != 0.0f)) {
+                            // First step before any prior active_ids_: include pending_tok & current batch drafts for col 1..N!
+                            step_pen_ids[n_step_pen++] = static_cast<std::int32_t>(pending_tok);
+                            for (std::uint32_t j = 0u; j < m_a && n_step_pen < glimmer15_dual::kDualMaxPenIds; ++j) {
+                                step_pen_ids[n_step_pen++] = draft_buf[j];
+                            }
+                        }
 
                         struct DualTreePrefGuard {
                             bool active;
@@ -6026,17 +6301,30 @@ struct PrefixCacheHelper {
                             use_tree_step ? m_b : 0u,
                             b_tok[0],
                             ov_bt_cap_d,
-                            dflash2_p_min_override,
+                            cur_pm_d,
                             allow_tree_now,
                             b_tok[1],
                             split_c,
                             use_tree_step ? m_c : 0u,
                             c_tok0,
                             have_prepacked_wire ? wire_x27_q16.data() : nullptr,
-                            (have_prepacked_wire && want_df_now) ? wire_taps_q4.data() : nullptr);
+                            (have_prepacked_wire && want_df_now) ? wire_taps_q4.data() : nullptr,
+                            want_compact_sample,
+                            want_defer_commit,
+                            step_pen_ids,
+                            n_step_pen);
                         if (!rx_logits || rx_stride == 0u) {
                             throw std::runtime_error("Dual-PS5 Tail decode_verify returned null logits");
                         }
+
+                        struct StochVerifyAbortGuard {
+                            glimmer15_dual::DualPipelineClient * cli;
+                            ~StochVerifyAbortGuard() {
+                                if (cli && cli->has_pending_stoch_ack()) {
+                                    cli->abort_pending_stoch_verify();
+                                }
+                            }
+                        } stoch_abort_guard{ dual_head };
 
                         std::uint32_t n_acc = 0u;
                         std::uint32_t n_committed_kv = 0u;
@@ -6046,153 +6334,365 @@ struct PrefixCacheHelper {
                         llama_token next_pending = LLAMA_TOKEN_NULL;
                         const std::uint8_t lin_cols = static_cast<std::uint8_t>(n_cols);
                         const std::uint8_t lin_src_tag = drafted_by_dflash2 ? 4u : (m_a > 0u ? 1u : 0u);
-
-                        for (std::uint32_t k = 0u; k <= m_a; ++k) {
-                            const float * lg_k = rx_logits + std::size_t(k) * rx_stride;
-                            float mg_k = 0.0f;
-                            const llama_token tgt_k = sample_and_accept_exact(lg_k, on_trace ? &mg_k : nullptr);
-                            if (k < m_a && pld_stats) {
-                                ++pld_stats->drafts;
-                                if (drafted_by_dflash2) ++pld_stats->dflash2_drafts;
-                                else ++pld_stats->ngram_drafts;
+                        std::int32_t step_emitted_ids[8]{};
+                        std::uint32_t n_step_emitted = 0u;
+                        auto emit_and_track = [&](llama_token tid, float tr_margin, std::uint8_t tr_cols, std::uint8_t tr_src) -> bool {
+                            if (!llama_vocab_is_eog(engine.vocabulary_, tid) && n_step_emitted < 8u) {
+                                step_emitted_ids[n_step_emitted++] = static_cast<std::int32_t>(tid);
                             }
-                            if (k < m_a && tgt_k == static_cast<llama_token>(draft_buf[k])) {
-                                ++n_acc;
-                                if (pld_stats) {
-                                    ++pld_stats->accepted;
-                                    if (drafted_by_dflash2) ++pld_stats->dflash2_accepted;
-                                    else ++pld_stats->ngram_accepted;
-                                }
-                                if (!emit_checked(tgt_k, mg_k, lin_cols, lin_src_tag)) {
-                                    n_committed_kv = 1u + n_acc;
-                                    done_loop = true;
-                                    break;
-                                }
-                                if (abort_spec_batch) {
-                                    n_committed_kv = n_acc;
-                                    next_pending = tgt_k;
-                                    dual_head->clear_staged_draft();
-                                    break;
-                                }
-                            } else if (use_tree_step && k < m_a && k == split_b &&
-                                       tgt_k == static_cast<llama_token>(b_tok[0])) {
-                                rescued_b = true;
-                                ++n_acc;
-                                if (pld_stats) {
-                                    ++pld_stats->accepted;
-                                    ++pld_stats->tree_branch_rescues;
-                                    if (drafted_by_dflash2) ++pld_stats->dflash2_accepted;
-                                    else ++pld_stats->ngram_accepted;
-                                }
-                                if (!emit_checked(tgt_k, mg_k, lin_cols, lin_src_tag)) {
-                                    n_committed_kv = 1u + n_acc;
-                                    done_loop = true;
-                                    break;
-                                }
-                                if (abort_spec_batch) {
-                                    n_committed_kv = n_acc;
-                                    next_pending = tgt_k;
-                                    dual_head->clear_staged_draft();
-                                    break;
-                                }
-                                const float * lg_b0 = rx_logits + std::size_t(1u + m_a) * rx_stride;
-                                float mg_b0 = 0.0f;
-                                const llama_token tgt_b0 = sample_and_accept_exact(lg_b0, on_trace ? &mg_b0 : nullptr);
-                                if (m_b >= 2u) {
-                                    if (pld_stats) {
-                                        ++pld_stats->drafts;
-                                        if (drafted_by_dflash2) ++pld_stats->dflash2_drafts;
-                                        else ++pld_stats->ngram_drafts;
+                            return emit_checked(tid, tr_margin, tr_cols, tr_src);
+                        };
+
+                        if (use_stoch_spec) {
+                            // Stage 2 (Plan 6): Lossless Multi-Round Stochastic Tree Speculative Rejection (EAGLE-2 / SpecHub)!
+                            auto sample_tree_step = [&](const float * lg_row, const std::int32_t * props, std::size_t n_p) {
+                                if (sampler_ctrl.has_forced_token()) {
+                                    const std::int32_t ft = sampler_ctrl.peek_forced_token();
+                                    sampler_ctrl.pop_forced_token();
+                                    glimmer15::GlimmerTreeRejectResult fr{};
+                                    fr.token_id = ft;
+                                    for (std::size_t si = 0u; si < n_p; ++si) {
+                                        if (props[si] == ft) { fr.accepted_slot = static_cast<int>(si); break; }
                                     }
-                                    if (tgt_b0 == static_cast<llama_token>(b_tok[1])) {
-                                        ++n_acc;
-                                        if (pld_stats) {
-                                            ++pld_stats->accepted;
-                                            if (drafted_by_dflash2) ++pld_stats->dflash2_accepted;
-                                            else ++pld_stats->ngram_accepted;
-                                        }
-                                        if (!emit_checked(tgt_b0, mg_b0, lin_cols, lin_src_tag)) {
-                                            n_committed_kv = 1u + n_acc;
-                                            done_loop = true;
-                                            break;
-                                        }
-                                        if (abort_spec_batch) {
-                                            n_committed_kv = n_acc;
-                                            next_pending = tgt_b0;
-                                            dual_head->clear_staged_draft();
-                                            break;
-                                        }
-                                        const float * lg_b1 = rx_logits + std::size_t(1u + m_a + 1u) * rx_stride;
-                                        float mg_b1 = 0.0f;
-                                        next_pending = sample_and_accept_exact(lg_b1, on_trace ? &mg_b1 : nullptr);
+                                    return fr;
+                                }
+                                return sampler_ctrl.sample_tree_node_lossless(lg_row, n_vocab, props, n_p, nullptr);
+                            };
+
+                            for (std::uint32_t k = 0u; k <= m_a; ++k) {
+                                const float * lg_k = rx_logits + std::size_t(k) * rx_stride;
+                                if (k == m_a) {
+                                    const auto sr_end = sample_tree_step(lg_k, nullptr, 0u);
+                                    n_committed_kv = 1u + n_acc;
+                                    next_pending = static_cast<llama_token>(sr_end.token_id);
+                                    if (!emit_and_track(next_pending, sr_end.margin, lin_cols, (m_a > 0u) ? 3u : 0u)) {
+                                        done_loop = true;
+                                    }
+                                    if (abort_spec_batch) dual_head->clear_staged_draft();
+                                    break;
+                                }
+
+                                if (pld_stats && !forced_batch_step) {
+                                    ++pld_stats->drafts;
+                                    if (drafted_by_dflash2) ++pld_stats->dflash2_drafts;
+                                    else ++pld_stats->ngram_drafts;
+                                }
+                                std::int32_t props[3]{ draft_buf[k], -1, -1 };
+                                std::size_t n_p = 1u;
+                                int slot_b = -1, slot_c = -1;
+                                if (use_tree_step && k == split_b) {
+                                    slot_b = static_cast<int>(n_p);
+                                    props[n_p++] = b_tok[0];
+                                }
+                                if (use_tree_step && m_c > 0u && k == split_c) {
+                                    slot_c = static_cast<int>(n_p);
+                                    props[n_p++] = c_tok0;
+                                }
+                                const auto sr = sample_tree_step(lg_k, props, n_p);
+                                const llama_token tgt_k = static_cast<llama_token>(sr.token_id);
+
+                                if (sr.accepted_slot == 0) {
+                                    ++n_acc;
+                                    if (pld_stats && !forced_batch_step) {
+                                        ++pld_stats->accepted;
+                                        if (drafted_by_dflash2) ++pld_stats->dflash2_accepted;
+                                        else ++pld_stats->ngram_accepted;
+                                    }
+                                    if (!emit_and_track(tgt_k, sr.margin, lin_cols, lin_src_tag)) {
                                         n_committed_kv = 1u + n_acc;
-                                        if (!emit_checked(next_pending, mg_b1, lin_cols, 3u)) {
-                                            done_loop = true;
-                                        }
-                                        if (abort_spec_batch) {
-                                            dual_head->clear_staged_draft();
-                                        }
+                                        done_loop = true;
                                         break;
                                     }
+                                    if (abort_spec_batch) {
+                                        n_committed_kv = n_acc;
+                                        next_pending = tgt_k;
+                                        dual_head->clear_staged_draft();
+                                        break;
+                                    }
+                                } else if (slot_b >= 0 && sr.accepted_slot == slot_b) {
+                                    rescued_b = true;
+                                    ++n_acc;
                                     if (pld_stats) {
+                                        ++pld_stats->accepted;
+                                        ++pld_stats->tree_branch_rescues;
+                                        if (drafted_by_dflash2) ++pld_stats->dflash2_accepted;
+                                        else ++pld_stats->ngram_accepted;
+                                    }
+                                    if (!emit_and_track(tgt_k, sr.margin, lin_cols, lin_src_tag)) {
+                                        n_committed_kv = 1u + n_acc;
+                                        done_loop = true;
+                                        break;
+                                    }
+                                    if (abort_spec_batch) {
+                                        n_committed_kv = n_acc;
+                                        next_pending = tgt_k;
+                                        dual_head->clear_staged_draft();
+                                        break;
+                                    }
+                                    const float * lg_b0 = rx_logits + std::size_t(1u + m_a) * rx_stride;
+                                    if (m_b >= 2u) {
+                                        if (pld_stats) {
+                                            ++pld_stats->drafts;
+                                            if (drafted_by_dflash2) ++pld_stats->dflash2_drafts;
+                                            else ++pld_stats->ngram_drafts;
+                                        }
+                                        const auto sr_b0 = sample_tree_step(lg_b0, &b_tok[1], 1u);
+                                        const llama_token tgt_b0 = static_cast<llama_token>(sr_b0.token_id);
+                                        if (sr_b0.accepted_slot == 0) {
+                                            ++n_acc;
+                                            if (pld_stats) {
+                                                ++pld_stats->accepted;
+                                                if (drafted_by_dflash2) ++pld_stats->dflash2_accepted;
+                                                else ++pld_stats->ngram_accepted;
+                                            }
+                                            if (!emit_and_track(tgt_b0, sr_b0.margin, lin_cols, lin_src_tag)) {
+                                                n_committed_kv = 1u + n_acc;
+                                                done_loop = true;
+                                                break;
+                                            }
+                                            if (abort_spec_batch) {
+                                                n_committed_kv = n_acc;
+                                                next_pending = tgt_b0;
+                                                dual_head->clear_staged_draft();
+                                                break;
+                                            }
+                                            const float * lg_b1 = rx_logits + std::size_t(1u + m_a + 1u) * rx_stride;
+                                            const auto sr_b1 = sample_tree_step(lg_b1, nullptr, 0u);
+                                            next_pending = static_cast<llama_token>(sr_b1.token_id);
+                                            n_committed_kv = 1u + n_acc;
+                                            if (!emit_and_track(next_pending, sr_b1.margin, lin_cols, 3u)) {
+                                                done_loop = true;
+                                            }
+                                            if (abort_spec_batch) dual_head->clear_staged_draft();
+                                            break;
+                                        }
+                                        if (pld_stats) ++pld_stats->rejected;
+                                        next_pending = tgt_b0;
+                                        n_committed_kv = 1u + n_acc;
+                                        if (!emit_and_track(next_pending, sr_b0.margin, lin_cols, 3u)) {
+                                            done_loop = true;
+                                        }
+                                        if (abort_spec_batch) dual_head->clear_staged_draft();
+                                        break;
+                                    }
+                                    const auto sr_b0_only = sample_tree_step(lg_b0, nullptr, 0u);
+                                    next_pending = static_cast<llama_token>(sr_b0_only.token_id);
+                                    n_committed_kv = 1u + n_acc;
+                                    if (!emit_and_track(next_pending, sr_b0_only.margin, lin_cols, 3u)) {
+                                        done_loop = true;
+                                    }
+                                    if (abort_spec_batch) dual_head->clear_staged_draft();
+                                    break;
+                                } else if (slot_c >= 0 && sr.accepted_slot == slot_c) {
+                                    rescued_c = true;
+                                    ++n_acc;
+                                    if (pld_stats) {
+                                        ++pld_stats->accepted;
+                                        ++pld_stats->tree_branch_rescues;
+                                        if (drafted_by_dflash2) ++pld_stats->dflash2_accepted;
+                                        else ++pld_stats->ngram_accepted;
+                                    }
+                                    if (!emit_and_track(tgt_k, sr.margin, lin_cols, lin_src_tag)) {
+                                        n_committed_kv = 1u + n_acc;
+                                        done_loop = true;
+                                        break;
+                                    }
+                                    if (abort_spec_batch) {
+                                        n_committed_kv = n_acc;
+                                        next_pending = tgt_k;
+                                        dual_head->clear_staged_draft();
+                                        break;
+                                    }
+                                    const float * lg_c0 = rx_logits + std::size_t(1u + m_a + m_b) * rx_stride;
+                                    const auto sr_c0 = sample_tree_step(lg_c0, nullptr, 0u);
+                                    next_pending = static_cast<llama_token>(sr_c0.token_id);
+                                    n_committed_kv = 1u + n_acc;
+                                    if (!emit_and_track(next_pending, sr_c0.margin, lin_cols, 3u)) {
+                                        done_loop = true;
+                                    }
+                                    if (abort_spec_batch) dual_head->clear_staged_draft();
+                                    break;
+                                } else {
+                                    if (pld_stats) ++pld_stats->rejected;
+                                    n_committed_kv = 1u + n_acc;
+                                    next_pending = tgt_k;
+                                    if (!emit_and_track(next_pending, sr.margin, lin_cols, (m_a > 0u) ? 3u : 0u)) {
+                                        done_loop = true;
+                                    }
+                                    if (abort_spec_batch) dual_head->clear_staged_draft();
+                                    break;
+                                }
+                            }
+                        } else {
+                            for (std::uint32_t k = 0u; k <= m_a; ++k) {
+                                const float * lg_k = rx_logits + std::size_t(k) * rx_stride;
+                                float mg_k = 0.0f;
+                                const llama_token tgt_k = sample_and_accept_exact(
+                                    lg_k, on_trace ? &mg_k : nullptr, static_cast<std::int32_t>(k));
+                                if (k < m_a && pld_stats) {
+                                    ++pld_stats->drafts;
+                                    if (drafted_by_dflash2) ++pld_stats->dflash2_drafts;
+                                    else ++pld_stats->ngram_drafts;
+                                }
+                                if (k < m_a && tgt_k == static_cast<llama_token>(draft_buf[k])) {
+                                    ++n_acc;
+                                    if (pld_stats) {
+                                        ++pld_stats->accepted;
+                                        if (drafted_by_dflash2) ++pld_stats->dflash2_accepted;
+                                        else ++pld_stats->ngram_accepted;
+                                    }
+                                    if (!emit_and_track(tgt_k, mg_k, lin_cols, lin_src_tag)) {
+                                        n_committed_kv = 1u + n_acc;
+                                        done_loop = true;
+                                        break;
+                                    }
+                                    if (abort_spec_batch) {
+                                        n_committed_kv = n_acc;
+                                        next_pending = tgt_k;
+                                        dual_head->clear_staged_draft();
+                                        break;
+                                    }
+                                } else if (use_tree_step && k < m_a && k == split_b &&
+                                           tgt_k == static_cast<llama_token>(b_tok[0])) {
+                                    rescued_b = true;
+                                    ++n_acc;
+                                    if (pld_stats) {
+                                        ++pld_stats->accepted;
+                                        ++pld_stats->tree_branch_rescues;
+                                        if (drafted_by_dflash2) ++pld_stats->dflash2_accepted;
+                                        else ++pld_stats->ngram_accepted;
+                                    }
+                                    if (!emit_and_track(tgt_k, mg_k, lin_cols, lin_src_tag)) {
+                                        n_committed_kv = 1u + n_acc;
+                                        done_loop = true;
+                                        break;
+                                    }
+                                    if (abort_spec_batch) {
+                                        n_committed_kv = n_acc;
+                                        next_pending = tgt_k;
+                                        dual_head->clear_staged_draft();
+                                        break;
+                                    }
+                                    const float * lg_b0 = rx_logits + std::size_t(1u + m_a) * rx_stride;
+                                    float mg_b0 = 0.0f;
+                                    const llama_token tgt_b0 = sample_and_accept_exact(
+                                        lg_b0, on_trace ? &mg_b0 : nullptr, static_cast<std::int32_t>(1u + m_a));
+                                    if (m_b >= 2u) {
+                                        if (pld_stats) {
+                                            ++pld_stats->drafts;
+                                            if (drafted_by_dflash2) ++pld_stats->dflash2_drafts;
+                                            else ++pld_stats->ngram_drafts;
+                                        }
+                                        if (tgt_b0 == static_cast<llama_token>(b_tok[1])) {
+                                            ++n_acc;
+                                            if (pld_stats) {
+                                                ++pld_stats->accepted;
+                                                if (drafted_by_dflash2) ++pld_stats->dflash2_accepted;
+                                                else ++pld_stats->ngram_accepted;
+                                            }
+                                            if (!emit_and_track(tgt_b0, mg_b0, lin_cols, lin_src_tag)) {
+                                                n_committed_kv = 1u + n_acc;
+                                                done_loop = true;
+                                                break;
+                                            }
+                                            if (abort_spec_batch) {
+                                                n_committed_kv = n_acc;
+                                                next_pending = tgt_b0;
+                                                dual_head->clear_staged_draft();
+                                                break;
+                                            }
+                                            const float * lg_b1 = rx_logits + std::size_t(1u + m_a + 1u) * rx_stride;
+                                            float mg_b1 = 0.0f;
+                                            next_pending = sample_and_accept_exact(
+                                                lg_b1, on_trace ? &mg_b1 : nullptr, static_cast<std::int32_t>(1u + m_a + 1u));
+                                            n_committed_kv = 1u + n_acc;
+                                            if (!emit_and_track(next_pending, mg_b1, lin_cols, 3u)) {
+                                                done_loop = true;
+                                            }
+                                            if (abort_spec_batch) {
+                                                dual_head->clear_staged_draft();
+                                            }
+                                            break;
+                                        }
+                                        if (pld_stats) {
+                                            ++pld_stats->rejected;
+                                        }
+                                    }
+                                    next_pending = tgt_b0;
+                                    n_committed_kv = 1u + n_acc;
+                                    if (!emit_and_track(next_pending, mg_b0, lin_cols, 3u)) {
+                                        done_loop = true;
+                                    }
+                                    if (abort_spec_batch) {
+                                        dual_head->clear_staged_draft();
+                                    }
+                                    break;
+                                } else if (use_tree_step && m_c > 0u && k < m_a && k == split_c &&
+                                           tgt_k == static_cast<llama_token>(c_tok0)) {
+                                    rescued_c = true;
+                                    ++n_acc;
+                                    if (pld_stats) {
+                                        ++pld_stats->accepted;
+                                        ++pld_stats->tree_branch_rescues;
+                                        if (drafted_by_dflash2) ++pld_stats->dflash2_accepted;
+                                        else ++pld_stats->ngram_accepted;
+                                    }
+                                    if (!emit_and_track(tgt_k, mg_k, lin_cols, lin_src_tag)) {
+                                        n_committed_kv = 1u + n_acc;
+                                        done_loop = true;
+                                        break;
+                                    }
+                                    if (abort_spec_batch) {
+                                        n_committed_kv = n_acc;
+                                        next_pending = tgt_k;
+                                        dual_head->clear_staged_draft();
+                                        break;
+                                    }
+                                    const float * lg_c0 = rx_logits + std::size_t(1u + m_a + m_b) * rx_stride;
+                                    float mg_c0 = 0.0f;
+                                    next_pending = sample_and_accept_exact(
+                                        lg_c0, on_trace ? &mg_c0 : nullptr, static_cast<std::int32_t>(1u + m_a + m_b));
+                                    n_committed_kv = 1u + n_acc;
+                                    if (!emit_and_track(next_pending, mg_c0, lin_cols, 3u)) {
+                                        done_loop = true;
+                                    }
+                                    if (abort_spec_batch) {
+                                        dual_head->clear_staged_draft();
+                                    }
+                                    break;
+                                } else {
+                                    if (k < m_a && pld_stats) {
                                         ++pld_stats->rejected;
                                     }
-                                }
-                                next_pending = tgt_b0;
-                                n_committed_kv = 1u + n_acc;
-                                if (!emit_checked(next_pending, mg_b0, lin_cols, 3u)) {
-                                    done_loop = true;
-                                }
-                                if (abort_spec_batch) {
-                                    dual_head->clear_staged_draft();
-                                }
-                                break;
-                            } else if (use_tree_step && m_c > 0u && k < m_a && k == split_c &&
-                                       tgt_k == static_cast<llama_token>(c_tok0)) {
-                                rescued_c = true;
-                                ++n_acc;
-                                if (pld_stats) {
-                                    ++pld_stats->accepted;
-                                    ++pld_stats->tree_branch_rescues;
-                                    if (drafted_by_dflash2) ++pld_stats->dflash2_accepted;
-                                    else ++pld_stats->ngram_accepted;
-                                }
-                                if (!emit_checked(tgt_k, mg_k, lin_cols, lin_src_tag)) {
                                     n_committed_kv = 1u + n_acc;
-                                    done_loop = true;
-                                    break;
-                                }
-                                if (abort_spec_batch) {
-                                    n_committed_kv = n_acc;
                                     next_pending = tgt_k;
-                                    dual_head->clear_staged_draft();
+                                    if (!emit_and_track(next_pending, mg_k, lin_cols, (m_a > 0u) ? 3u : 0u)) {
+                                        done_loop = true;
+                                    }
+                                    if (abort_spec_batch) {
+                                        dual_head->clear_staged_draft();
+                                    }
                                     break;
                                 }
-                                const float * lg_c0 = rx_logits + std::size_t(1u + m_a + m_b) * rx_stride;
-                                float mg_c0 = 0.0f;
-                                next_pending = sample_and_accept_exact(lg_c0, on_trace ? &mg_c0 : nullptr);
-                                n_committed_kv = 1u + n_acc;
-                                if (!emit_checked(next_pending, mg_c0, lin_cols, 3u)) {
-                                    done_loop = true;
-                                }
-                                if (abort_spec_batch) {
-                                    dual_head->clear_staged_draft();
-                                }
-                                break;
-                            } else {
-                                if (k < m_a && pld_stats) {
-                                    ++pld_stats->rejected;
-                                }
-                                n_committed_kv = 1u + n_acc;
-                                next_pending = tgt_k;
-                                if (!emit_checked(next_pending, mg_k, lin_cols, (m_a > 0u) ? 3u : 0u)) {
-                                    done_loop = true;
-                                }
-                                if (abort_spec_batch) {
-                                    dual_head->clear_staged_draft();
-                                }
-                                break;
                             }
+                        }
+
+                        if (dual_head->has_pending_stoch_ack()) {
+                            const std::uint8_t commit_br = rescued_b ? 1u : (rescued_c ? 2u : 0u);
+                            const bool want_next_df_ack =
+                                want_df_now &&
+                                !done_loop &&
+                                !abort_spec_batch &&
+                                (next_pending != LLAMA_TOKEN_NULL) &&
+                                sampler_ctrl.allow_stochastic_speculative_drafting();
+                            dual_head->commit_stoch_verify_step(
+                                static_cast<std::int32_t>(cur_pos),
+                                (n_committed_kv > 0u) ? n_committed_kv : 1u,
+                                commit_br,
+                                want_next_df_ack,
+                                want_next_df_ack ? static_cast<std::int32_t>(next_pending) : -1,
+                                step_emitted_ids,
+                                n_step_emitted);
                         }
 
                         if (!rescued_b && !rescued_c) {
@@ -6234,7 +6734,11 @@ struct PrefixCacheHelper {
                         cur_pos += static_cast<llama_pos>(n_committed_kv);
                         engine.position_ = cur_pos;
 
-                        if (!drafted_by_dflash2 && m_a > 0u) {
+                        if (drafted_by_dflash2 && m_a > 0u) {
+                            const float step_acc_rate = std::min<float>(1.0f, float(n_acc) / float(m_a));
+                            dual_df_acc_ema   = 0.85f * dual_df_acc_ema   + 0.15f * step_acc_rate;
+                            dual_df_yield_ema = 0.85f * dual_df_yield_ema + 0.15f * float(n_acc);
+                        } else if (!drafted_by_dflash2 && m_a > 0u) {
                             pld.on_verify_result(m_a, n_acc);
                         }
                         if (pld_stats) {

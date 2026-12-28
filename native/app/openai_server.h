@@ -117,6 +117,7 @@ struct ApiRequest {
     float ps5_dflash2_p_min = -1.0f; // < 0 = server default, [0.0, 0.95] = per-request DFlash-2 confidence cutoff override
     bool ps5_reset_session = false;
     bool ps5_return_token_trace = false;
+    bool ps5_strict_determinism = false;
     glimmer15::GlimmerSamplingParams sampling{};
     std::vector<std::string> prior_assistant_replies;
     std::string latest_user_content;
@@ -797,8 +798,8 @@ inline void serve_openai_api(
                     throw std::invalid_argument("ps5_dflash2_max_verify must be an integer in [0, 255]");
                 }
                 const auto mv = body["ps5_dflash2_max_verify"].get<std::int64_t>();
-                if (mv < 0 || mv > 255 || ((mv & 0x3F) > 15)) {
-                    throw std::invalid_argument("ps5_dflash2_max_verify must lie in [0, 255] with low 6 bits in [0, 15]");
+                if (mv < 0 || mv > 255 || ((mv & 0x0F) > 15)) {
+                    throw std::invalid_argument("ps5_dflash2_max_verify must lie in [0, 255] with low 4 bits in [0, 15]");
                 }
                 job->req.ps5_dflash2_max_verify = static_cast<std::uint32_t>(mv);
             }
@@ -823,6 +824,24 @@ inline void serve_openai_api(
                     throw std::invalid_argument("ps5_return_token_trace must be a boolean");
                 }
                 job->req.ps5_return_token_trace = body["ps5_return_token_trace"].get<bool>();
+            }
+            if (body.contains("ps5_strict_determinism") && !body["ps5_strict_determinism"].is_null()) {
+                if (!body["ps5_strict_determinism"].is_boolean()) {
+                    throw std::invalid_argument("ps5_strict_determinism must be a boolean");
+                }
+                job->req.ps5_strict_determinism = body["ps5_strict_determinism"].get<bool>();
+            }
+            bool explicit_thought_budget = false;
+            if (body.contains("ps5_thought_token_budget") && !body["ps5_thought_token_budget"].is_null()) {
+                if (body["ps5_thought_token_budget"].is_boolean() || !body["ps5_thought_token_budget"].is_number_integer()) {
+                    throw std::invalid_argument("ps5_thought_token_budget must be an integer in [0, 32768]");
+                }
+                const auto tb = body["ps5_thought_token_budget"].get<std::int64_t>();
+                if (tb < 0 || tb > 32768) {
+                    throw std::invalid_argument("ps5_thought_token_budget must lie in [0, 32768]");
+                }
+                job->req.sampling.thought_token_budget = static_cast<std::uint32_t>(tb);
+                explicit_thought_budget = true;
             }
 
             if (is_chat) {
@@ -910,10 +929,28 @@ inline void serve_openai_api(
                         }
                     }
                 }
+                const bool has_explicit_direct_prefill =
+                    body.contains("direct_user_prefill") && body["direct_user_prefill"].is_boolean();
+                const bool effort_is_none =
+                    (reasoning_strength == "none" || reasoning_strength == "minimal" || reasoning_strength == "off");
                 const bool direct_user_prefill =
-                    is_atem && body.contains("direct_user_prefill") &&
-                    body["direct_user_prefill"].is_boolean() &&
-                    body["direct_user_prefill"].get<bool>();
+                    is_atem &&
+                    (has_explicit_direct_prefill
+                        ? body["direct_user_prefill"].get<bool>()
+                        : (effort_is_none && (req_tools.empty() || tool_choice_none)));
+
+                // Stage 3B (Plan 12B): s1 soft budget-forcing prevents `to=self` private reasoning from
+                // starving user-visible `content` on bounded `max_tokens` requests when effort is low/medium.
+                if (is_atem && !direct_user_prefill && !explicit_thought_budget && !tool_choice_required) {
+                    const std::uint32_t mt = job->req.max_tokens;
+                    if ((effort_is_none || reasoning_strength == "low") && mt >= 48u && mt <= 2048u) {
+                        const std::uint32_t cap = std::clamp<std::uint32_t>(mt / 2u, 32u, 192u);
+                        job->req.sampling.thought_token_budget = std::min<std::uint32_t>(cap, mt - 16u);
+                    } else if (reasoning_strength == "medium" && mt >= 64u && mt <= 1024u) {
+                        const std::uint32_t cap = std::clamp<std::uint32_t>((mt * 3u) / 5u, 48u, 384u);
+                        job->req.sampling.thought_token_budget = std::min<std::uint32_t>(cap, mt - 24u);
+                    }
+                }
 
                 auto render_for_msgs = [&](const Json & mlist) -> std::string {
 #if QWEN_HAS_GLIMMER15_ATEM

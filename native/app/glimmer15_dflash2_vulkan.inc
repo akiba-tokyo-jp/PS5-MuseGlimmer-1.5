@@ -189,12 +189,40 @@ struct GlimmerDFlash2VkState {
     std::array<uint64_t, 790> sl_live_bits{};
     uint32_t sl_active_groups = kGlimmerEagleStaticShortlistGroups;
 
+    struct Df2SavedLattice {
+        bool     valid = false;
+        uint32_t req_gen = 0u;
+        int32_t  anchor_pos = -1;
+        int32_t  root_tok = -1;
+        int32_t  last_unmasked_tok = -1;
+        uint32_t prefix_na = 0u;
+        int32_t  prefix_a[7]{};
+        uint32_t n_cols = 0u;
+        bool     has_gpu_pw = false;
+        alignas(32) uint32_t top16[8u * 32u]{};
+        alignas(32) float    pw[8u * 256u]{};
+        alignas(32) float    gate[8u * 256u]{};
+    };
+    struct Df2IdleLookaheadCache {
+        Df2SavedLattice pass_a;
+        Df2SavedLattice pass_b;
+        void clear() noexcept {
+            pass_a.valid = false;
+            pass_b.valid = false;
+        }
+    } idle_la;
+
     std::atomic<uint64_t> inject_calls{0};
     std::atomic<uint64_t> inject_tokens{0};
     std::atomic<uint64_t> draft_calls{0};
     std::atomic<uint64_t> drafted_tokens{0};
     std::atomic<uint64_t> inject_us{0};
     std::atomic<uint64_t> draft_us{0};
+    std::atomic<uint64_t> idle_la_runs{0};
+    std::atomic<uint64_t> idle_la_tries{0};
+    std::atomic<uint64_t> idle_la_hits_a{0};
+    std::atomic<uint64_t> idle_la_hits_b{0};
+    std::atomic<uint64_t> idle_la_us{0};
 };
 
 static GlimmerDFlash2VkState g_glim_dflash2;
@@ -337,7 +365,7 @@ static inline void qwen_glim_prepare_pnpf_direct_tap(
         if (hslot >= 0) {
             const bool use_gpu_wire_pack =
                 (*out_tap_enable == 0u) &&
-                (n_cols <= 16u) &&
+                (n_cols <= kHeadTapMaxCols) &&
                 (g_glim_head_tap.head_n_layer >= 26u) &&
                 g_glim_head_tap.want_wire_pack.load(std::memory_order_relaxed);
             if (use_gpu_wire_pack) {
@@ -501,23 +529,21 @@ static void qwen_df2_dispatch_iq4_matmul(
     uint32_t d_f32_stride,
     uint32_t n_cols)
 {
-    const bool multi_c4 = (n_cols >= 13u && n_cols <= 16u);
+    // Note: _c8 (N_CP=4) and _c12 (N_CP=6) disable GLIM_IQ4_COOP_LDS in ps5_glim_mmv.comp;
+    // swizzled multi_c4 (N_CP=2, GLIM_IQ4_COOP_LDS=1) is ~1.8x faster for n_cols = 7..16!
+    const bool multi_c4 = (n_cols >= 7u && n_cols <= 16u);
     const bool use_gemm = (n_cols >= 17u);
     const uint32_t col_blks = multi_c4 ? ((n_cols + 3u) >> 2u) : 1u;
     vk_pipeline * pipe_ptr = nullptr;
     if (use_gemm) {
         pipe_ptr = (n_cols <= 96u) ? &g_qwen_gdn_pipes.glim_gemm_m_iq4_xs : &g_qwen_gdn_pipes.glim_gemm_iq4_xs;
-    } else if (n_cols <= 6u || multi_c4) {
+    } else {
         pipe_ptr = (n_cols == 1u) ? &g_qwen_gdn_pipes.glim_mmv_iq4_xs_c1
                                   : ((n_cols == 2u) ? &g_qwen_gdn_pipes.glim_mmv_iq4_xs_c2
                                                     : ((n_cols == 3u) ? &g_qwen_gdn_pipes.glim_mmv_iq4_xs_c3
                                                                       : ((n_cols == 4u || multi_c4) ? &g_qwen_gdn_pipes.glim_mmv_iq4_xs_c4
                                                                                                     : ((n_cols == 5u) ? &g_qwen_gdn_pipes.glim_mmv_iq4_xs_c5
                                                                                                                       : &g_qwen_gdn_pipes.glim_mmv_iq4_xs_c6))));
-    } else if (n_cols <= 8u) {
-        pipe_ptr = &g_qwen_gdn_pipes.glim_mmv_iq4_xs_c8;
-    } else {
-        pipe_ptr = &g_qwen_gdn_pipes.glim_mmv_iq4_xs_c12;
     }
     _Z37ggml_pipeline_request_descriptor_setsP23ggml_backend_vk_contextRNSt3__110shared_ptrI18vk_pipeline_structEEj(
         ctx, *pipe_ptr, 1u);
@@ -602,14 +628,20 @@ extern "C" __attribute__((visibility("default"))) void qwen_glim_head_tap_arm_de
     g_glim_head_tap.active.store(active, std::memory_order_release);
 }
 
-extern "C" __attribute__((visibility("default"))) bool qwen_glim_head_tap_copy_wire_packets(
+extern "C" __attribute__((visibility("default"))) bool qwen_glim_head_tap_is_wire_packed() noexcept {
+    return g_glim_head_tap.initialized && g_glim_head_tap.wire_packed_decode;
+}
+
+extern "C" __attribute__((visibility("default"))) bool qwen_glim_head_tap_copy_prefill_wire_packets(
     uint32_t expected_cols,
-    bool want_taps,
+    uint32_t tap_col_offset,
+    uint32_t tap_count,
     uint8_t * dst_x27_q16,
     uint8_t * dst_taps_q4) noexcept
 {
     if (!g_glim_head_tap.initialized || !g_glim_head_tap.wire_packed_decode ||
-        expected_cols == 0u || expected_cols > 16u || !dst_x27_q16 ||
+        expected_cols == 0u || expected_cols > kHeadTapMaxCols ||
+        tap_col_offset + tap_count > expected_cols || !dst_x27_q16 ||
         !g_glim_head_tap.capture_buf || !g_glim_head_tap.capture_buf->ptr) {
         return false;
     }
@@ -617,7 +649,7 @@ extern "C" __attribute__((visibility("default"))) bool qwen_glim_head_tap_copy_w
         g_glim_head_tap.captured_cols[3] != expected_cols) {
         return false;
     }
-    if (want_taps) {
+    if (tap_count > 0u) {
         if (!dst_taps_q4 || (g_glim_head_tap.captured_mask & 7u) != 7u ||
             g_glim_head_tap.captured_cols[0] != expected_cols ||
             g_glim_head_tap.captured_cols[1] != expected_cols ||
@@ -633,15 +665,25 @@ extern "C" __attribute__((visibility("default"))) bool qwen_glim_head_tap_copy_w
         3ull * kHeadTapSlotBytes,
         size_t(expected_cols) * 14144ull,
         kHeadTapBufBytes);
-    if (want_taps && dst_taps_q4) {
+    if (tap_count > 0u && dst_taps_q4) {
         qwen_wc_stream_copy_span(
             dst_taps_q4,
             base,
-            0ull,
-            size_t(expected_cols) * 11232ull,
+            size_t(tap_col_offset) * 11232ull,
+            size_t(tap_count) * 11232ull,
             kHeadTapBufBytes);
     }
     return true;
+}
+
+extern "C" __attribute__((visibility("default"))) bool qwen_glim_head_tap_copy_wire_packets(
+    uint32_t expected_cols,
+    bool want_taps,
+    uint8_t * dst_x27_q16,
+    uint8_t * dst_taps_q4) noexcept
+{
+    return qwen_glim_head_tap_copy_prefill_wire_packets(
+        expected_cols, 0u, want_taps ? expected_cols : 0u, dst_x27_q16, dst_taps_q4);
 }
 
 extern "C" __attribute__((visibility("default"))) const float * qwen_glim_head_tap_slot_ptr(
@@ -1137,6 +1179,7 @@ extern "C" __attribute__((visibility("default"))) void qwen_glim_dflash2_reset_k
     g_glim_dflash2.kv_max_pos = 0;
     g_glim_dflash2.sl_live_bits = g_glim_dflash2.sl_base_bits;
     g_glim_dflash2.sl_active_groups = kGlimmerEagleStaticShortlistGroups;
+    g_glim_dflash2.idle_la.clear();
 }
 
 extern "C" __attribute__((visibility("default"))) void qwen_glim_dflash2_observe_tokens(
@@ -1146,9 +1189,31 @@ extern "C" __attribute__((visibility("default"))) void qwen_glim_dflash2_observe
     qwen_df2_observe_tokens_unlocked(ids, n_ids);
 }
 
+// Observe `ids[0..n_ids-1]` into `sl_live_bits` and return how many were ALREADY covered by `sl_live_bits`
+// BEFORE insertion — enabling zero-overhead online Shortlist-vs-Full LM Head auto-calibration on Tail!
+extern "C" __attribute__((visibility("default"))) uint32_t qwen_glim_dflash2_observe_and_count_hits(
+    const int32_t * ids, uint32_t n_ids) noexcept
+{
+    std::lock_guard<std::mutex> lk(g_glim_dflash2.mtx);
+    auto & df = g_glim_dflash2;
+    if (!df.loaded || !ids || n_ids == 0u) return 0u;
+    uint32_t hits = 0u;
+    for (uint32_t i = 0u; i < n_ids; ++i) {
+        const int32_t tid = ids[i];
+        if (tid < 0 || uint32_t(tid) >= df.n_vocab) continue;
+        const uint32_t g = uint32_t(tid) >> 2u;
+        if ((df.sl_live_bits[g >> 6u] & (1ull << (g & 63u))) != 0ull) {
+            ++hits;
+        }
+    }
+    qwen_df2_observe_tokens_unlocked(ids, n_ids);
+    return hits;
+}
+
 extern "C" __attribute__((visibility("default"))) void qwen_glim_dflash2_trim_kv(int32_t new_len) noexcept {
     std::lock_guard<std::mutex> lk(g_glim_dflash2.mtx);
     if (!g_glim_dflash2.loaded) return;
+    g_glim_dflash2.idle_la.clear();
     if (new_len <= 0) {
         g_glim_dflash2.kv_min_pos = 1;
         g_glim_dflash2.kv_max_pos = 0;
@@ -1161,6 +1226,434 @@ extern "C" __attribute__((visibility("default"))) void qwen_glim_dflash2_trim_kv
             g_glim_dflash2.kv_max_pos = 0;
         }
     }
+}
+
+namespace {
+
+#pragma pack(push, 1)
+struct GlimmerDf2KvSnapHeader {
+    char     magic[8];          // "MGDF2KV1"
+    uint32_t version;           // 1
+    int32_t  kv_min_pos;
+    int32_t  kv_max_pos;
+    uint32_t n_records;         // 0 .. 2048
+    uint32_t sl_words;          // 790
+    uint64_t sl_bits[790];      // sl_live_bits
+};
+static_assert(sizeof(GlimmerDf2KvSnapHeader) == 6348, "GlimmerDf2KvSnapHeader size");
+#pragma pack(pop)
+
+// Per valid token record across 5 DFlash-2 layers:
+//   int32_t pos (4 B)
+//   K: 5 layers * 32 blocks * 34 B (Q8_0) = 5,440 B
+//   V: 5 layers * 32 blocks * 18 B (Q4_0) = 2,880 B
+//   Total = 8,324 B / token (<= 16.26 MiB for full 2,048-token SWA window).
+static constexpr size_t kDf2SnapLayerKBytes = 32ull * 34ull; // 1,088 B
+static constexpr size_t kDf2SnapLayerVBytes = 32ull * 18ull; //   576 B
+static constexpr size_t kDf2SnapRecordBytes = sizeof(int32_t) + 5ull * (kDf2SnapLayerKBytes + kDf2SnapLayerVBytes); // 8,324 B
+
+static inline uint16_t qwen_df2_f32_to_f16(float f) noexcept {
+#if defined(__F16C__)
+    return static_cast<uint16_t>(_mm_cvtsi128_si32(_mm_cvtps_ph(_mm_set_ss(f), _MM_FROUND_TO_NEAREST_INT)));
+#else
+    uint32_t x = 0u;
+    std::memcpy(&x, &f, sizeof(x));
+    const uint32_t sign = (x >> 16u) & 0x8000u;
+    int32_t exp = int32_t((x >> 23u) & 0xFFu) - 127 + 15;
+    uint32_t mant = x & 0x007FFFFFu;
+    if (exp <= 0) {
+        if (exp < -10) return uint16_t(sign);
+        mant = (mant | 0x00800000u) >> uint32_t(1 - exp);
+        return uint16_t(sign | ((mant + 0x00001000u) >> 13u));
+    }
+    if (exp >= 31) return uint16_t(sign | 0x7C00u);
+    mant += 0x00001000u;
+    if (mant & 0x00800000u) {
+        mant = 0u;
+        if (++exp >= 31) return uint16_t(sign | 0x7C00u);
+    }
+    return uint16_t(sign | (uint32_t(exp) << 10u) | (mant >> 13u));
+#endif
+}
+
+static inline float qwen_df2_f16_to_f32(uint16_t h) noexcept {
+#if defined(__F16C__)
+    return _mm_cvtss_f32(_mm_cvtph_ps(_mm_cvtsi32_si128(int(h))));
+#else
+    const uint32_t sign = uint32_t(h & 0x8000u) << 16u;
+    const uint32_t exp  = (h >> 10u) & 0x1Fu;
+    const uint32_t mant = h & 0x03FFu;
+    uint32_t out = 0u;
+    if (exp == 0u) {
+        if (mant == 0u) {
+            out = sign;
+        } else {
+            uint32_t m = mant;
+            int32_t e = -14;
+            while ((m & 0x0400u) == 0u) { m <<= 1u; --e; }
+            m &= 0x03FFu;
+            out = sign | (uint32_t(e + 127) << 23u) | (m << 13u);
+        }
+    } else if (exp == 31u) {
+        out = sign | 0x7F800000u | (mant << 13u);
+    } else {
+        out = sign | ((exp + 112u) << 23u) | (mant << 13u);
+    }
+    float f = 0.0f;
+    std::memcpy(&f, &out, sizeof(f));
+    return f;
+#endif
+}
+
+static inline void qwen_df2_unpack_fp16x2_1024(const uint32_t * src_u32, float * dst_f32) noexcept {
+#if defined(__AVX2__) && defined(__F16C__)
+    for (uint32_t i = 0u; i < 512u; i += 4u) {
+        const __m128i h8 = _mm_loadu_si128(reinterpret_cast<const __m128i *>(src_u32 + i));
+        _mm256_storeu_ps(dst_f32 + 2u * i, _mm256_cvtph_ps(h8));
+    }
+#else
+    for (uint32_t i = 0u; i < 512u; ++i) {
+        const uint32_t w = src_u32[i];
+        dst_f32[2u * i + 0u] = qwen_df2_f16_to_f32(uint16_t(w & 0xFFFFu));
+        dst_f32[2u * i + 1u] = qwen_df2_f16_to_f32(uint16_t(w >> 16u));
+    }
+#endif
+}
+
+static inline void qwen_df2_pack_fp16x2_1024(const float * src_f32, uint32_t * dst_u32) noexcept {
+#if defined(__AVX2__) && defined(__F16C__)
+    for (uint32_t i = 0u; i < 512u; i += 4u) {
+        const __m256 v = _mm256_loadu_ps(src_f32 + 2u * i);
+        const __m128i h8 = _mm256_cvtps_ph(v, _MM_FROUND_TO_NEAREST_INT);
+        _mm_storeu_si128(reinterpret_cast<__m128i *>(dst_u32 + i), h8);
+    }
+#else
+    for (uint32_t i = 0u; i < 512u; ++i) {
+        const uint32_t lo = qwen_df2_f32_to_f16(src_f32[2u * i + 0u]);
+        const uint32_t hi = qwen_df2_f32_to_f16(src_f32[2u * i + 1u]);
+        dst_u32[i] = lo | (hi << 16u);
+    }
+#endif
+}
+
+static inline void qwen_df2_quant_q8_1024(const float * src, uint8_t * dst) noexcept {
+    for (uint32_t b = 0u; b < 32u; ++b) {
+        const float * sb = src + b * 32u;
+        uint8_t * db = dst + b * 34u;
+        float amax = 0.0f;
+        for (uint32_t j = 0u; j < 32u; ++j) {
+            const float a = std::fabs(sb[j]);
+            if (a > amax) amax = a;
+        }
+        const float d = amax / 127.0f;
+        const uint16_t dh = qwen_df2_f32_to_f16(d);
+        const float d_rt = qwen_df2_f16_to_f32(dh);
+        const float id = (d_rt > 0.0f) ? (1.0f / d_rt) : 0.0f;
+        std::memcpy(db, &dh, sizeof(uint16_t));
+        int8_t * qs = reinterpret_cast<int8_t *>(db + 2u);
+        for (uint32_t j = 0u; j < 32u; ++j) {
+            int v = static_cast<int>(std::nearbyintf(sb[j] * id));
+            if (v < -127) v = -127;
+            if (v >  127) v =  127;
+            qs[j] = static_cast<int8_t>(v);
+        }
+    }
+}
+
+static inline void qwen_df2_dequant_q8_1024(const uint8_t * src, float * dst) noexcept {
+    for (uint32_t b = 0u; b < 32u; ++b) {
+        const uint8_t * sb = src + b * 34u;
+        float * db = dst + b * 32u;
+        uint16_t dh = 0u;
+        std::memcpy(&dh, sb, sizeof(uint16_t));
+        const float d = qwen_df2_f16_to_f32(dh);
+        const int8_t * qs = reinterpret_cast<const int8_t *>(sb + 2u);
+        for (uint32_t j = 0u; j < 32u; ++j) {
+            db[j] = static_cast<float>(qs[j]) * d;
+        }
+    }
+}
+
+static inline void qwen_df2_quant_q4_1024(const float * src, uint8_t * dst) noexcept {
+    for (uint32_t b = 0u; b < 32u; ++b) {
+        const float * sb = src + b * 32u;
+        uint8_t * db = dst + b * 18u;
+        float max_abs = 0.0f;
+        float max_val = 0.0f;
+        for (uint32_t j = 0u; j < 32u; ++j) {
+            const float v = sb[j];
+            const float av = std::fabs(v);
+            if (av > max_abs) {
+                max_abs = av;
+                max_val = v;
+            }
+        }
+        const float d = max_val / -8.0f;
+        const uint16_t dh = qwen_df2_f32_to_f16(d);
+        const float d_rt = qwen_df2_f16_to_f32(dh);
+        const float id = (d_rt != 0.0f) ? (1.0f / d_rt) : 0.0f;
+        std::memcpy(db, &dh, sizeof(uint16_t));
+        uint8_t * qs = db + 2u;
+        for (uint32_t j = 0u; j < 16u; ++j) {
+            int q0 = static_cast<int>(sb[j] * id + 8.5f);
+            int q1 = static_cast<int>(sb[j + 16u] * id + 8.5f);
+            q0 = (q0 < 0) ? 0 : ((q0 > 15) ? 15 : q0);
+            q1 = (q1 < 0) ? 0 : ((q1 > 15) ? 15 : q1);
+            qs[j] = static_cast<uint8_t>(q0 | (q1 << 4u));
+        }
+    }
+}
+
+static inline void qwen_df2_dequant_q4_1024(const uint8_t * src, float * dst) noexcept {
+    for (uint32_t b = 0u; b < 32u; ++b) {
+        const uint8_t * sb = src + b * 18u;
+        float * db = dst + b * 32u;
+        uint16_t dh = 0u;
+        std::memcpy(&dh, sb, sizeof(uint16_t));
+        const float d = qwen_df2_f16_to_f32(dh);
+        const uint8_t * qs = sb + 2u;
+        for (uint32_t j = 0u; j < 16u; ++j) {
+            const uint8_t qp = qs[j];
+            db[j]       = (static_cast<int>(qp & 0x0Fu) - 8) * d;
+            db[j + 16u] = (static_cast<int>(qp >> 4u)   - 8) * d;
+        }
+    }
+}
+
+} // namespace
+
+// Stage 3B (Plan 10): Export / Import 5-layer DFlash-2 SWA-2560 KV ring (trailing <= 512 tokens, Q8_0 K + Q4_0 V = 8,324 B/tok,
+// <= 4.07 MiB/slot) + full dynamic vocabulary shortlist bitset (`sl_live_bits`), using contiguous `vmovntdqa` burst reads (~2 ms)!
+// Pass `dst == nullptr` to query an upper-bound byte capacity before writing.
+static constexpr int32_t kDf2SnapWindowTokens = 512;
+
+extern "C" __attribute__((visibility("default"))) size_t qwen_glim_dflash2_export_kv_snapshot(
+    uint8_t * dst, size_t cap) noexcept
+{
+    std::lock_guard<std::mutex> lk(g_glim_dflash2.mtx);
+    auto & df = g_glim_dflash2;
+    if (!df.loaded || !df.kv_buf || !df.kv_buf->ptr) return 0u;
+
+    const int32_t eff_min = (df.kv_min_pos <= df.kv_max_pos)
+        ? std::max<int32_t>(df.kv_min_pos, std::max<int32_t>(0, df.kv_max_pos - (kDf2SnapWindowTokens - 1)))
+        : 1;
+    const uint32_t max_cands = (eff_min <= df.kv_max_pos)
+        ? static_cast<uint32_t>(df.kv_max_pos - eff_min + 1)
+        : 0u;
+    if (!dst) {
+        return sizeof(GlimmerDf2KvSnapHeader) + size_t(max_cands) * kDf2SnapRecordBytes;
+    }
+    if (cap < sizeof(GlimmerDf2KvSnapHeader)) return 0u;
+
+    _mm_mfence();
+    const uint8_t * kv_bytes = static_cast<const uint8_t *>(df.kv_buf->ptr);
+    alignas(64) uint32_t tag_stage[2560];
+    qwen_wc_stream_copy_span(
+        reinterpret_cast<uint8_t *>(tag_stage),
+        kv_bytes,
+        13107200ull * sizeof(uint32_t),
+        2560ull * sizeof(uint32_t),
+        kDf2KvBufBytes);
+
+    GlimmerDf2KvSnapHeader hdr{};
+    std::memcpy(hdr.magic, "MGDF2KV1", 8u);
+    hdr.version    = 1u;
+    hdr.kv_min_pos = df.kv_min_pos;
+    hdr.kv_max_pos = df.kv_max_pos;
+    hdr.n_records  = 0u;
+    hdr.sl_words   = 790u;
+    std::memcpy(hdr.sl_bits, df.sl_live_bits.data(), sizeof(hdr.sl_bits));
+
+    int32_t valid_pos[kDf2SnapWindowTokens];
+    uint32_t n_valid = 0u;
+    if (eff_min <= df.kv_max_pos) {
+        for (int32_t p = eff_min; p <= df.kv_max_pos && n_valid < uint32_t(kDf2SnapWindowTokens); ++p) {
+            const uint32_t slot = static_cast<uint32_t>(p) % 2560u;
+            const uint32_t want_tag = (df.req_gen << 20u) | (static_cast<uint32_t>(p) & 0xFFFFFu);
+            if (tag_stage[slot] == want_tag) {
+                valid_pos[n_valid++] = p;
+            }
+        }
+    }
+    const size_t total_out = sizeof(GlimmerDf2KvSnapHeader) + size_t(n_valid) * kDf2SnapRecordBytes;
+    if (total_out > cap) return 0u;
+
+    if (n_valid > 0u) {
+        hdr.n_records  = n_valid;
+        hdr.kv_min_pos = valid_pos[0];
+        hdr.kv_max_pos = valid_pos[n_valid - 1u];
+
+        // Write per-record position headers first
+        for (uint32_t r = 0u; r < n_valid; ++r) {
+            uint8_t * rec_base = dst + sizeof(GlimmerDf2KvSnapHeader) + size_t(r) * kDf2SnapRecordBytes;
+            std::memcpy(rec_base, &valid_pos[r], sizeof(int32_t));
+        }
+
+        // Bulk burst-copy [eff_min .. df.kv_max_pos] ring span once per layer (1..2 WC streaming spans instead of 10*N!)
+        const uint32_t span_len = static_cast<uint32_t>(df.kv_max_pos - eff_min + 1); // <= 512
+        const uint32_t start_slot = static_cast<uint32_t>(eff_min) % 2560u;
+        const uint32_t first_seg  = std::min<uint32_t>(span_len, 2560u - start_slot);
+        const uint32_t second_seg = span_len - first_seg;
+        std::vector<uint32_t> layer_k_stage(size_t(span_len) * 512ull);
+        std::vector<uint32_t> layer_v_stage(size_t(span_len) * 512ull);
+        alignas(32) float tmp_f32[1024];
+
+        for (uint32_t il = 0u; il < 5u; ++il) {
+            const size_t layer_base_b = size_t(il) * 2560ull * 512ull * sizeof(uint32_t);
+            const size_t v_base_b     = 6553600ull * sizeof(uint32_t) + layer_base_b;
+            qwen_wc_stream_copy_span(
+                reinterpret_cast<uint8_t *>(layer_k_stage.data()),
+                kv_bytes,
+                layer_base_b + size_t(start_slot) * 512ull * sizeof(uint32_t),
+                size_t(first_seg) * 512ull * sizeof(uint32_t),
+                kDf2KvBufBytes);
+            qwen_wc_stream_copy_span(
+                reinterpret_cast<uint8_t *>(layer_v_stage.data()),
+                kv_bytes,
+                v_base_b + size_t(start_slot) * 512ull * sizeof(uint32_t),
+                size_t(first_seg) * 512ull * sizeof(uint32_t),
+                kDf2KvBufBytes);
+            if (second_seg > 0u) {
+                qwen_wc_stream_copy_span(
+                    reinterpret_cast<uint8_t *>(layer_k_stage.data() + size_t(first_seg) * 512ull),
+                    kv_bytes,
+                    layer_base_b,
+                    size_t(second_seg) * 512ull * sizeof(uint32_t),
+                    kDf2KvBufBytes);
+                qwen_wc_stream_copy_span(
+                    reinterpret_cast<uint8_t *>(layer_v_stage.data() + size_t(first_seg) * 512ull),
+                    kv_bytes,
+                    v_base_b,
+                    size_t(second_seg) * 512ull * sizeof(uint32_t),
+                    kDf2KvBufBytes);
+            }
+
+            const size_t il_off = sizeof(int32_t) + size_t(il) * (kDf2SnapLayerKBytes + kDf2SnapLayerVBytes);
+            for (uint32_t r = 0u; r < n_valid; ++r) {
+                const uint32_t rel = static_cast<uint32_t>(valid_pos[r] - eff_min);
+                uint8_t * rec_il = dst + sizeof(GlimmerDf2KvSnapHeader) + size_t(r) * kDf2SnapRecordBytes + il_off;
+                qwen_df2_unpack_fp16x2_1024(layer_k_stage.data() + size_t(rel) * 512ull, tmp_f32);
+                qwen_df2_quant_q8_1024(tmp_f32, rec_il);
+                qwen_df2_unpack_fp16x2_1024(layer_v_stage.data() + size_t(rel) * 512ull, tmp_f32);
+                qwen_df2_quant_q4_1024(tmp_f32, rec_il + kDf2SnapLayerKBytes);
+            }
+        }
+    } else {
+        hdr.kv_min_pos = 1;
+        hdr.kv_max_pos = 0;
+    }
+    std::memcpy(dst, &hdr, sizeof(hdr));
+    return total_out;
+}
+
+extern "C" __attribute__((visibility("default"))) bool qwen_glim_dflash2_import_kv_snapshot(
+    const uint8_t * src, size_t len) noexcept
+{
+    std::lock_guard<std::mutex> lk(g_glim_dflash2.mtx);
+    auto & df = g_glim_dflash2;
+    if (!df.loaded || !df.kv_buf || !df.kv_buf->ptr || !df.work_buf || !df.work_buf->ptr ||
+        !src || len < sizeof(GlimmerDf2KvSnapHeader)) {
+        return false;
+    }
+    GlimmerDf2KvSnapHeader hdr{};
+    std::memcpy(&hdr, src, sizeof(hdr));
+    if (std::memcmp(hdr.magic, "MGDF2KV1", 8u) != 0 ||
+        hdr.version != 1u || hdr.sl_words != 790u || hdr.n_records > 2048u ||
+        len != sizeof(GlimmerDf2KvSnapHeader) + size_t(hdr.n_records) * kDf2SnapRecordBytes) {
+        return false;
+    }
+
+    uint32_t * kv_u32  = static_cast<uint32_t *>(df.kv_buf->ptr);
+    uint32_t * tag_u32 = kv_u32 + 13107200u;
+    if (++df.req_gen >= 4095u) {
+        df.req_gen = 1u;
+        std::memset(tag_u32, 0, 2560u * sizeof(uint32_t));
+    }
+    df.idle_la.clear();
+
+    // Restore base + dynamic shortlist bitset & GPU row4_group table
+    df.sl_live_bits = df.sl_base_bits;
+    df.sl_active_groups = kGlimmerEagleStaticShortlistGroups;
+    uint16_t * grp_u16 = reinterpret_cast<uint16_t *>(
+        static_cast<float *>(df.work_buf->ptr) + kDf2WorkShortlistF32);
+    for (uint32_t w = 0u; w < 790u; ++w) {
+        uint64_t dyn = hdr.sl_bits[w] & ~df.sl_base_bits[w];
+        while (dyn != 0ull && df.sl_active_groups < kDf2ShortlistMaxGrps) {
+            const uint32_t b = static_cast<uint32_t>(__builtin_ctzll(dyn));
+            const uint32_t g = w * 64u + b;
+            if ((g << 2u) < df.n_vocab) {
+                df.sl_live_bits[w] |= (1ull << b);
+                grp_u16[df.sl_active_groups++] = static_cast<uint16_t>(g);
+            }
+            dyn &= (dyn - 1ull);
+        }
+    }
+
+    size_t off = sizeof(GlimmerDf2KvSnapHeader);
+    alignas(32) float tmp_f32[1024];
+    alignas(32) uint32_t stage_u32[512];
+    int32_t min_p = 1;
+    int32_t max_p = 0;
+
+    for (uint32_t r = 0u; r < hdr.n_records; ++r) {
+        int32_t p = 0;
+        std::memcpy(&p, src + off, sizeof(int32_t));
+        off += sizeof(int32_t);
+        if (p < 0) return false;
+        const uint32_t slot = static_cast<uint32_t>(p) % 2560u;
+        for (uint32_t il = 0u; il < 5u; ++il) {
+            const size_t k_u32_off = (size_t(il) * 2560ull + slot) * 512ull;
+            qwen_df2_dequant_q8_1024(src + off, tmp_f32);
+            off += kDf2SnapLayerKBytes;
+            qwen_df2_pack_fp16x2_1024(tmp_f32, stage_u32);
+            std::memcpy(kv_u32 + k_u32_off, stage_u32, 512ull * sizeof(uint32_t));
+
+            const size_t v_u32_off = 6553600ull + k_u32_off;
+            qwen_df2_dequant_q4_1024(src + off, tmp_f32);
+            off += kDf2SnapLayerVBytes;
+            qwen_df2_pack_fp16x2_1024(tmp_f32, stage_u32);
+            std::memcpy(kv_u32 + v_u32_off, stage_u32, 512ull * sizeof(uint32_t));
+        }
+        tag_u32[slot] = (df.req_gen << 20u) | (static_cast<uint32_t>(p) & 0xFFFFFu);
+        if (r == 0u || p < min_p) min_p = p;
+        if (r == 0u || p > max_p) max_p = p;
+    }
+
+    if (hdr.n_records > 0u) {
+        df.kv_min_pos = min_p;
+        df.kv_max_pos = max_p;
+    } else {
+        df.kv_min_pos = 1;
+        df.kv_max_pos = 0;
+    }
+    _mm_mfence();
+
+    if (df.vk_ctx && df.vk_ctx->device) {
+        vk_device & dev = df.vk_ctx->device;
+        std::lock_guard<std::recursive_mutex> dev_lk(dev->mutex);
+        try {
+            if (!df.subctx) {
+                df.subctx = ggml_vk_create_temporary_context(
+                    df.cmd_pool.pool ? df.cmd_pool : dev->compute_queue->cmd_pool);
+            }
+            ggml_vk_ctx_begin(dev, df.subctx);
+            vk::MemoryBarrier mb(vk::AccessFlagBits::eHostWrite, vk::AccessFlagBits::eShaderRead);
+            df.subctx->s->buffer->buf.pipelineBarrier(
+                vk::PipelineStageFlagBits::eHost,
+                vk::PipelineStageFlagBits::eComputeShader,
+                {}, { mb }, {}, {});
+            ggml_vk_ctx_end(df.subctx);
+            ggml_vk_submit(df.subctx, dev->fence);
+            VK_CHECK(dev->device.waitForFences({ dev->fence }, true, UINT64_MAX), "glimmer15_df2_kv_import", dev);
+            dev->device.resetFences({ dev->fence });
+            if (df.cmd_pool.pool) {
+                ggml_vk_command_pool_cleanup(dev, df.cmd_pool);
+            }
+        } catch (...) {
+            df.subctx.reset();
+        }
+    }
+    return true;
 }
 
 // Inject `n_tok` committed target tokens into DFlash-2's 5-layer SWA-2560 KV ring.
@@ -1632,6 +2125,10 @@ extern "C" __attribute__((visibility("default"))) bool qwen_glim_dflash2_read_co
     return true;
 }
 
+static constexpr uint32_t kDf2FlagShortlistLmh = (1u << 20u);
+static constexpr uint32_t kDf2FlagCapturePassA = (1u << 21u);
+static constexpr uint32_t kDf2FlagCapturePassB = (1u << 22u);
+
 struct DFlash2FusedInjectArgs {
     int32_t          pos_base;
     uint32_t         n_tok;
@@ -1639,6 +2136,11 @@ struct DFlash2FusedInjectArgs {
     uint32_t         tail_col_offset;
     const uint32_t * col_indices;
     bool *           out_inject_ok;
+};
+
+struct DFlash2PassBPrefixArgs {
+    uint32_t        prefix_na;
+    const int32_t * prefix_a;
 };
 
 // Run 5-Layer DFlash-2 Block-Diffusion from `anchor_tok_id` at `anchor_pos` (`B = clamp(block_len, 2, 16)`),
@@ -1655,7 +2157,8 @@ static uint32_t qwen_glim_dflash2_draft_block_impl(
     const int32_t * lattice_query9 = nullptr,
     int32_t * out_lattice4x21 = nullptr,
     uint32_t * inout_n_emit = nullptr,
-    const DFlash2FusedInjectArgs * fused_inj = nullptr) noexcept
+    const DFlash2FusedInjectArgs * fused_inj = nullptr,
+    const DFlash2PassBPrefixArgs * pass_b_args = nullptr) noexcept
 {
     std::lock_guard<std::mutex> lk(g_glim_dflash2.mtx);
     auto & df = g_glim_dflash2;
@@ -1667,13 +2170,19 @@ static uint32_t qwen_glim_dflash2_draft_block_impl(
     }
     const bool exact_kv_lattice_mode = (lattice_query9 != nullptr && out_lattice4x21 != nullptr);
     const bool unmasked_prefix_pass  = exact_kv_lattice_mode && ((block_len & (1u << 19u)) != 0u);
+    const bool capture_pass_a_mode   = !exact_kv_lattice_mode && ((block_len & kDf2FlagCapturePassA) != 0u);
+    const bool capture_pass_b_mode   = !exact_kv_lattice_mode && !capture_pass_a_mode &&
+                                       ((block_len & kDf2FlagCapturePassB) != 0u) &&
+                                       (pass_b_args != nullptr) && (pass_b_args->prefix_na >= 1u) &&
+                                       (pass_b_args->prefix_na <= 7u) && (pass_b_args->prefix_a != nullptr);
+    const bool req_shortlist_lmh     = ((block_len & kDf2FlagShortlistLmh) != 0u);
     const bool has_out_emb = df.vault_mode
         ? (bool(df.vault_out_w_buf) && ((df.vault_embd_bufs[0] && df.vault_embd_bufs[0]->ptr) || df.vault_embd_fd >= 0))
         : (df.target_output != nullptr && df.target_tok_embd != nullptr);
     if (!df.loaded || !df.vk_ctx || !df.vk_ctx->device || !has_out_emb ||
         !df.pred_codebook_bf16 || !df.succ_codebook_bf16 || !df.mask_embd_f32 ||
         anchor_tok_id < 0 || uint32_t(anchor_tok_id) >= df.n_vocab || anchor_pos < 1 ||
-        (block_len & 0xFFu) < 2u || (!out_draft_ids && !exact_kv_lattice_mode)) {
+        (block_len & 0xFFu) < 2u || (!out_draft_ids && !exact_kv_lattice_mode && !capture_pass_b_mode)) {
         return 0u;
     }
     static constexpr int kGlobalTapsFused[5] = {1, 13, 25, 37, 49};
@@ -1720,24 +2229,34 @@ static uint32_t qwen_glim_dflash2_draft_block_impl(
     if (unmasked_prefix_pass && lq_na == 0u) {
         return 0u;
     }
-    const uint32_t n_unmasked = unmasked_prefix_pass ? (1u + lq_na) : 1u;
+    const uint32_t n_unmasked = unmasked_prefix_pass
+        ? (1u + lq_na)
+        : (capture_pass_b_mode ? (1u + pass_b_args->prefix_na) : 1u);
     const uint32_t req_draft_cap = exact_kv_lattice_mode
         ? ((cap_draft >= 1u && cap_draft <= 4u) ? cap_draft : 4u)
         : 0u;
-    // - Local primary console: exact `B = raw_b` (`B = 5, K = 4`).
-    // - Remote secondary Pass 1 (`unmasked_prefix_pass`): `[embd(pending), embd(a_0..a_{lq_na-1}), MASK x (1 + out_cap)]`
-    //   (`B = n_unmasked + 1 + out_cap <= 10`, single-pass `_c5` Full-202K IQ3_XXS LM Head on ONLY the `K <= 5` MASK columns!).
-    // - Remote secondary Pass 2 (`!unmasked_prefix_pass`): exact `B = 5, K = 4` rejection pass (or `B = 6, K = 5` when `lq_na == 0`).
+    // - Local primary console: exact `B = raw_b`.
+    // - Tail Idle-Window Pass A (`capture_pass_a_mode`): `B = clamp(max(raw_b, 5), 2, 6)` (`N_CP <= 3` coop-LDS, 0 _c8 cliff!).
+    // - Tail Idle-Window Pass B (`capture_pass_b_mode`): `[embd(root), embd(a_0..a_{na-1}), MASK x 4]` (`K_b = 4` `N_CP = 2` LM Head!).
     const uint32_t K_lat = unmasked_prefix_pass
         ? ((lq_na == 1u && lattice_query9[8] == -777) ? req_draft_cap : (1u + req_draft_cap))
         : std::max<uint32_t>(4u, lq_na + 1u);
+    const uint32_t K_pass_b = capture_pass_b_mode
+        ? std::min<uint32_t>(16u - n_unmasked, 4u)
+        : 0u;
     const uint32_t B = exact_kv_lattice_mode
         ? (n_unmasked + K_lat)
-        : std::min<uint32_t>(16u, raw_b);
+        : (capture_pass_b_mode
+            ? (n_unmasked + K_pass_b)
+            : std::min<uint32_t>(16u, capture_pass_a_mode ? std::min<uint32_t>(6u, std::max<uint32_t>(raw_b, 5u)) : raw_b));
     const uint32_t eff_draft_cap = exact_kv_lattice_mode
         ? req_draft_cap
-        : ((cap_draft >= 1u && cap_draft < (B - 1u)) ? cap_draft : (B - 1u));
-    const uint32_t K = exact_kv_lattice_mode ? K_lat : eff_draft_cap;
+        : (capture_pass_b_mode
+            ? K_pass_b
+            : ((cap_draft >= 1u && cap_draft < (B - 1u)) ? cap_draft : (B - 1u)));
+    const uint32_t K = exact_kv_lattice_mode
+        ? K_lat
+        : (capture_pass_b_mode ? K_pass_b : (capture_pass_a_mode ? (B - 1u) : eff_draft_cap));
     const auto t0 = std::chrono::steady_clock::now();
 
     float * work_f32 = static_cast<float *>(df.work_buf->ptr);
@@ -1763,13 +2282,15 @@ static uint32_t qwen_glim_dflash2_draft_block_impl(
         return 0u;
     }
     qwen_df2_observe_tokens_unlocked(&anchor_tok_id, 1u);
+    int32_t last_unmasked_tok = anchor_tok_id;
     for (uint32_t u = 1u; u < n_unmasked; ++u) {
-        const int32_t utok = lattice_query9[1u + u];
+        const int32_t utok = capture_pass_b_mode ? pass_b_args->prefix_a[u - 1u] : lattice_query9[1u + u];
         if (utok < 0 || uint32_t(utok) >= df.n_vocab ||
             !qwen_df2_read_anchor_embd_f32_unlocked(utok, inpl_dst + size_t(u) * 6656ull)) {
             return 0u;
         }
         qwen_df2_observe_tokens_unlocked(&utok, 1u);
+        last_unmasked_tok = utok;
     }
     for (uint32_t c = n_unmasked; c < B; ++c) {
         std::memcpy(inpl_dst + size_t(c) * 6656ull, df.cached_mask_embd.data(), 6656ull * sizeof(float));
@@ -2142,18 +2663,16 @@ static uint32_t qwen_glim_dflash2_draft_block_impl(
                 barrier_cs();
             }
 
-            // k) SwiGLU MLP Gate + Up [6656 -> 19968] (single-pass 4-Wave64 SOA4 fused for B<=12; swizzled _c4 for B=13..16!)
+            // k) SwiGLU MLP Gate + Up [6656 -> 19968] (single-pass 4-Wave64 SOA4 coop-LDS for B<=6; swizzled _c4 coop-LDS for B=7..16!)
             {
-                const bool fgu_multi_c4 = (B >= 13u);
+                const bool fgu_multi_c4 = (B >= 7u);
                 const uint32_t fgu_blks = fgu_multi_c4 ? ((B + 3u) >> 2u) : 1u;
                 vk_pipeline & p_fgu = (B == 1u) ? g_qwen_gdn_pipes.glim_fgu_iq4_xs_c1
                                                 : ((B == 2u) ? g_qwen_gdn_pipes.glim_fgu_iq4_xs_c2
                                                              : ((B == 3u) ? g_qwen_gdn_pipes.glim_fgu_iq4_xs_c3
                                                                           : ((B == 4u || fgu_multi_c4) ? g_qwen_gdn_pipes.glim_fgu_iq4_xs_c4
                                                                                                        : ((B == 5u) ? g_qwen_gdn_pipes.glim_fgu_iq4_xs_c5
-                                                                                                                    : ((B == 6u) ? g_qwen_gdn_pipes.glim_fgu_iq4_xs_c6
-                                                                                                                                 : ((B <= 8u) ? g_qwen_gdn_pipes.glim_fgu_iq4_xs_c8
-                                                                                                                                              : g_qwen_gdn_pipes.glim_fgu_iq4_xs_c12))))));
+                                                                                                                    : g_qwen_gdn_pipes.glim_fgu_iq4_xs_c6))));
                 req_ds(p_fgu);
                 QwenGlimMatVecPushConstants pc_fgu{
                     6656u, 19968u, B,
@@ -2203,12 +2722,32 @@ static uint32_t qwen_glim_dflash2_draft_block_impl(
             }
         }
 
-        // Full 202,048-vocab target_output [6656 -> 202048] via single-pass 4-Wave64 SOA4-coalesced _c1.._c5/_c8
-        // (eliminating 100% of Japanese/C++20 shortlist-miss rejections at full 244 GB/s Wave64 GDDR6 bandwidth),
+        // Target LM Head [6656 -> 202048] (or [6656 -> 4 * sl_active_groups] when kDf2FlagShortlistLmh is set for A/B)
         // plus selector_hidden [6656 -> 256] on the K draft columns!
         const uint32_t h_draft_off = kDf2WorkNormedF32 + n_unmasked * 6656u;
-        {
-            const bool out_is_q3     = df.vault_mode ? true : (df.target_output->type == GGML_TYPE_IQ3_XXS);
+        const bool out_is_q3       = df.vault_mode ? true : (df.target_output->type == GGML_TYPE_IQ3_XXS);
+        const bool use_sl_lmh      = req_shortlist_lmh && !out_is_q3 &&
+                                     (df.sl_active_groups >= 1024u && df.sl_active_groups <= kDf2ShortlistMaxGrps);
+        const uint32_t sl_groups   = use_sl_lmh ? df.sl_active_groups : 0u;
+        const uint32_t sl_nrows    = sl_groups * 4u;
+        if (use_sl_lmh) {
+            req_ds(g_qwen_gdn_pipes.glim_dflash2_lmh_sl_iq4_xs);
+            const uint32_t sl_col_blks = (K + 3u) >> 2u;
+            const uint32_t sl_row_wgs  = (sl_groups + 3u) >> 2u;
+            QwenGlimDf2LmhSlPushConstants pc_sl{
+                6656u,
+                sl_groups,
+                K,
+                h_draft_off / 4u,
+                6656u / 4u,
+                kDf2WorkShortlistF32,
+                kDf2WorkLogitsF32
+            };
+            ggml_vk_dispatch_pipeline(
+                ctx, subctx, g_qwen_gdn_pipes.glim_dflash2_lmh_sl_iq4_xs,
+                { b_out_w, b_work, b_work, b_work },
+                pc_sl, { sl_row_wgs * 16u * sl_col_blks, 1u, 1u });
+        } else {
             const bool lmh_c8        = out_is_q3 ? (K >= 6u && K <= 8u) : (K >= 7u && K <= 8u);
             const bool lmh_c12       = (!out_is_q3 && K >= 9u && K <= 12u);
             const bool lmh_multi_c4  = (!lmh_c8 && !lmh_c12 && K >= 9u);
@@ -2266,11 +2805,11 @@ static uint32_t qwen_glim_dflash2_draft_block_impl(
         }
         barrier_cs();
 
-        // 2-Stage exact Top-16 reduction over full [202048, K] logits -> 2 KiB real vocab IDs
+        // 2-Stage exact Top-16 reduction -> 2 KiB real vocab IDs
         {
             QwenGlimDflash2OpsPushConstants pc_t1{
-                4u, K, df.n_vocab, 0u,
-                kDf2WorkLogitsF32, 0u, 0u,
+                4u, K, use_sl_lmh ? sl_nrows : df.n_vocab, use_sl_lmh ? 1u : 0u,
+                kDf2WorkLogitsF32, use_sl_lmh ? kDf2WorkShortlistF32 : 0u, 0u,
                 kDf2WorkTop16Stage1F32, 0u, 0
             };
             ggml_vk_dispatch_pipeline(
@@ -2297,7 +2836,7 @@ static uint32_t qwen_glim_dflash2_draft_block_impl(
                     kDf2WorkGateOutF32,
                     pw_out_f32_off,
                     static_cast<uint32_t>(df.slots[80].rel_offset / sizeof(uint32_t)),
-                    anchor_tok_id
+                    last_unmasked_tok
                 };
                 ggml_vk_dispatch_pipeline(
                     ctx, subctx, g_qwen_gdn_pipes.glim_dflash2_ops,
@@ -2378,6 +2917,46 @@ static uint32_t qwen_glim_dflash2_draft_block_impl(
         gate_staged = true;
     }
 
+    if ((capture_pass_a_mode || capture_pass_b_mode) && K <= 8u) {
+        if (!gate_staged) {
+            qwen_wc_stream_copy_span(
+                reinterpret_cast<uint8_t *>(gate_stage),
+                reinterpret_cast<const uint8_t *>(work_f32),
+                size_t(kDf2WorkGateOutF32) * sizeof(float),
+                size_t(K) * 256ull * sizeof(float),
+                df.work_buf->size);
+            gate_staged = true;
+        }
+        auto & dst_lat = capture_pass_a_mode ? df.idle_la.pass_a : df.idle_la.pass_b;
+        if (capture_pass_a_mode) {
+            df.idle_la.pass_b.valid = false;
+        }
+        dst_lat.valid             = true;
+        dst_lat.req_gen           = df.req_gen;
+        dst_lat.anchor_pos        = anchor_pos;
+        dst_lat.root_tok          = anchor_tok_id;
+        dst_lat.last_unmasked_tok = last_unmasked_tok;
+        dst_lat.prefix_na         = capture_pass_b_mode ? pass_b_args->prefix_na : 0u;
+        for (uint32_t j = 0u; j < 7u; ++j) {
+            dst_lat.prefix_a[j] = (capture_pass_b_mode && j < pass_b_args->prefix_na) ? pass_b_args->prefix_a[j] : -1;
+        }
+        dst_lat.n_cols     = K;
+        dst_lat.has_gpu_pw = (gpu_pw_scores != nullptr);
+        std::memcpy(dst_lat.top16, top16_stage, size_t(K) * 32ull * sizeof(uint32_t));
+        if (gpu_pw_scores) {
+            std::memcpy(dst_lat.pw, gpu_pw_scores, size_t(K) * 256ull * sizeof(float));
+        }
+        std::memcpy(dst_lat.gate, gate_stage, size_t(K) * 256ull * sizeof(float));
+
+        if (capture_pass_b_mode && !out_draft_ids) {
+            const uint64_t us = static_cast<uint64_t>(
+                std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - t0).count());
+            df.idle_la_runs.fetch_add(1u, std::memory_order_relaxed);
+            df.idle_la_us.fetch_add(us, std::memory_order_relaxed);
+            return K;
+        }
+    }
+
     const size_t cb_total_bytes = size_t(df.n_vocab) * 256ull * sizeof(uint16_t);
     alignas(32) uint16_t cb_row_stage[256];
     alignas(32) float cond[256];
@@ -2394,7 +2973,7 @@ static uint32_t qwen_glim_dflash2_draft_block_impl(
         const float * precomp_row = nullptr;
         if (gpu_pw_scores) {
             if (step == 0u) {
-                if (prev == anchor_tok_id) {
+                if (prev == last_unmasked_tok) {
                     precomp_row = gpu_pw_scores;
                 }
             } else {
@@ -3682,4 +4261,454 @@ extern "C" __attribute__((visibility("default"))) void qwen_glim_dflash2_stats(u
     out9[6] = g_glim_dflash2.draft_calls.load(std::memory_order_relaxed);
     out9[7] = g_glim_dflash2.drafted_tokens.load(std::memory_order_relaxed);
     out9[8] = g_glim_dflash2.draft_us.load(std::memory_order_relaxed);
+}
+
+static uint32_t qwen_df2_walk_saved_lattice_unlocked(
+    const GlimmerDFlash2VkState::Df2SavedLattice & lat,
+    uint32_t start_step,
+    int32_t bonus_tok,
+    uint32_t max_tot_draft,
+    float root_p_min,
+    bool allow_tree,
+    int32_t * out_tree18,
+    float * out_root_p1) noexcept
+{
+    auto & df = g_glim_dflash2;
+    if (out_root_p1) *out_root_p1 = 0.0f;
+    if (!out_tree18 || !lat.valid || start_step >= lat.n_cols || max_tot_draft == 0u ||
+        bonus_tok < 0 || uint32_t(bonus_tok) >= df.n_vocab) {
+        return 0u;
+    }
+    std::memset(out_tree18, 0, 18u * sizeof(int32_t));
+    const size_t cb_total_bytes = size_t(df.n_vocab) * 256ull * sizeof(uint16_t);
+    alignas(32) uint16_t cb_row_stage[256];
+    alignas(32) float cond[256];
+
+    auto eval_lat_top3 = [&](uint32_t step, int32_t prev,
+                             int32_t & id1, float & p1,
+                             int32_t & id2, float & p2,
+                             int32_t & id3, float & p3) noexcept -> bool {
+        id1 = -1; id2 = -1; id3 = -1;
+        p1 = 0.0f; p2 = 0.0f; p3 = 0.0f;
+        if (step >= lat.n_cols || prev < 0 || uint32_t(prev) >= df.n_vocab) return false;
+        const uint32_t * col_top = lat.top16 + step * 32u;
+
+        const float * precomp_row = nullptr;
+        if (lat.has_gpu_pw) {
+            if (step == 0u) {
+                if (prev == lat.last_unmasked_tok) {
+                    precomp_row = lat.pw;
+                }
+            } else {
+                const uint32_t * prev_top = lat.top16 + (step - 1u) * 32u;
+                for (uint32_t ps = 0u; ps < 16u; ++ps) {
+                    if (prev_top[2u * ps + 1u] == uint32_t(prev)) {
+                        precomp_row = lat.pw + step * 256u + ps * 16u;
+                        break;
+                    }
+                }
+            }
+        }
+        if (!precomp_row) {
+            const float * gate = lat.gate + step * 256u;
+            qwen_wc_stream_copy_span(
+                reinterpret_cast<uint8_t *>(cb_row_stage),
+                reinterpret_cast<const uint8_t *>(df.pred_codebook_bf16),
+                size_t(prev) * 256ull * sizeof(uint16_t),
+                256ull * sizeof(uint16_t),
+                cb_total_bytes);
+            qwen_df2_build_cond256(cb_row_stage, gate, cond);
+        }
+
+        float scores[16];
+        int32_t cids[16];
+        uint32_t valid_mask = 0u;
+        int b1 = -1, b2 = -1, b3 = -1;
+        float s1 = -1.0e30f, s2 = -1.0e30f, s3 = -1.0e30f;
+        for (uint32_t k = 0u; k < 16u; ++k) {
+            float unary = 0.0f;
+            std::memcpy(&unary, &col_top[2u * k + 0u], sizeof(float));
+            const uint32_t cid = col_top[2u * k + 1u];
+            if (cid >= df.n_vocab || !std::isfinite(unary)) {
+                scores[k] = -1.0e30f;
+                cids[k]   = -1;
+                continue;
+            }
+            float sc = -1.0e30f;
+            if (precomp_row) {
+                sc = precomp_row[k];
+                if (!std::isfinite(sc)) {
+                    scores[k] = -1.0e30f;
+                    cids[k]   = -1;
+                    continue;
+                }
+            } else {
+                qwen_wc_stream_copy_span(
+                    reinterpret_cast<uint8_t *>(cb_row_stage),
+                    reinterpret_cast<const uint8_t *>(df.succ_codebook_bf16),
+                    size_t(cid) * 256ull * sizeof(uint16_t),
+                    256ull * sizeof(uint16_t),
+                    cb_total_bytes);
+                sc = unary + qwen_df2_dot256_bf16_f32(cb_row_stage, cond);
+            }
+            valid_mask |= (1u << k);
+            cids[k]   = static_cast<int32_t>(cid);
+            scores[k] = sc;
+            if (sc > s1) {
+                s3 = s2; b3 = b2;
+                s2 = s1; b2 = b1;
+                s1 = sc; b1 = int(k);
+            } else if (sc > s2 && int32_t(cid) != (b1 >= 0 ? cids[b1] : -1)) {
+                s3 = s2; b3 = b2;
+                s2 = sc; b2 = int(k);
+            } else if (sc > s3 && int32_t(cid) != (b1 >= 0 ? cids[b1] : -1) && int32_t(cid) != (b2 >= 0 ? cids[b2] : -1)) {
+                s3 = sc; b3 = int(k);
+            }
+        }
+        if (b1 < 0 || (valid_mask & (1u << uint32_t(b1))) == 0u) return false;
+        float sum_exp = 0.0f;
+        for (uint32_t k = 0u; k < 16u; ++k) {
+            if ((valid_mask & (1u << k)) != 0u) {
+                sum_exp += std::exp(scores[k] - s1);
+            }
+        }
+        if (!(sum_exp > 0.0f)) return false;
+        const float inv_z = 1.0f / sum_exp;
+        id1 = cids[b1]; p1 = inv_z;
+        if (b2 >= 0) { id2 = cids[b2]; p2 = std::exp(s2 - s1) * inv_z; }
+        if (b3 >= 0) { id3 = cids[b3]; p3 = std::exp(s3 - s1) * inv_z; }
+        return true;
+    };
+
+    struct ForkCand {
+        uint32_t rel_step;
+        int32_t  tok;
+        float    q;
+        float    raw_mass;
+    };
+    ForkCand forks[12]{};
+    uint32_t n_forks = 0u;
+
+    const uint32_t avail_cols = lat.n_cols - start_step;
+    const uint32_t max_tot    = std::min<uint32_t>(7u, max_tot_draft);
+    const uint32_t max_a      = std::min<uint32_t>(avail_cols, max_tot);
+    int32_t  a_buf[8]{};
+    float    a_mass[8]{};
+    uint32_t n_a = 0u;
+    int32_t  prev_tok = bonus_tok;
+    float    reach_p  = 1.0f;
+    bool     used_split = false;
+
+    for (uint32_t rel = 0u; rel < max_a; ++rel) {
+        int32_t id1 = -1, id2 = -1, id3 = -1;
+        float p1 = 0.0f, p2 = 0.0f, p3 = 0.0f;
+        if (!eval_lat_top3(start_step + rel, prev_tok, id1, p1, id2, p2, id3, p3)) {
+            break;
+        }
+        if (rel == 0u && out_root_p1) {
+            *out_root_p1 = p1;
+        }
+        const float step_p_min = (rel == 0u)
+            ? root_p_min
+            : (used_split
+                ? ((rel == 1u) ? std::max<float>(0.58f, root_p_min + 0.04f) : 1.01f)
+                : ((rel == 1u) ? (root_p_min * 0.94f) : (root_p_min * 0.90f)));
+        const bool frontier_split =
+            (allow_tree && !used_split && rel <= 2u && p1 < step_p_min &&
+             (n_a + 2u <= max_tot) && id2 >= 0 && id2 != id1 &&
+             p1 >= 0.30f && p2 >= 0.16f &&
+             (reach_p * p1) >= 0.24f && (reach_p * p2) >= 0.15f &&
+             (p1 + p2) >= 0.58f);
+        if ((step_p_min > 0.0f && p1 < step_p_min && !frontier_split) ||
+            (rel >= 3u && (reach_p * p1) < 0.38f)) {
+            break;
+        }
+        if (frontier_split) {
+            used_split = true;
+            const float fm = reach_p * p2;
+            if (n_forks < 12u) forks[n_forks++] = ForkCand{ rel, id2, fm + 1.0f, fm };
+            if (rel == 0u && id3 >= 0 && id3 != id1 && id3 != id2 && p3 >= 0.19f && n_forks < 12u) {
+                forks[n_forks++] = ForkCand{ 0u, id3, p3, p3 };
+            }
+        } else {
+            if (allow_tree && rel <= 2u && id2 >= 0 && id2 != id1 &&
+                p2 >= 0.16f && (reach_p * p2) >= 0.15f && n_forks < 12u) {
+                const float fm = reach_p * p2;
+                forks[n_forks++] = ForkCand{ rel, id2, fm, fm };
+            }
+            if (allow_tree && rel == 0u && id3 >= 0 && id3 != id1 && id3 != id2 && p3 >= 0.19f && n_forks < 12u) {
+                forks[n_forks++] = ForkCand{ 0u, id3, p3, p3 };
+            }
+        }
+        a_mass[n_a]  = reach_p * p1;
+        a_buf[n_a++] = id1;
+        prev_tok     = id1;
+        reach_p     *= p1;
+        if (used_split && (n_a + 1u >= max_tot)) {
+            break;
+        }
+    }
+    if (n_a == 0u) return 0u;
+
+    out_tree18[0] = static_cast<int32_t>(n_a);
+    for (uint32_t i = 0u; i < n_a && i < 7u; ++i) {
+        out_tree18[1u + i] = a_buf[i];
+    }
+    uint32_t n_b = 0u, split_b = 0u;
+    uint32_t n_c = 0u;
+    if (allow_tree && n_forks > 0u) {
+        for (uint32_t i = 0u; i < n_forks; ++i) {
+            for (uint32_t j = i + 1u; j < n_forks; ++j) {
+                if (forks[j].q > forks[i].q) {
+                    const ForkCand tmp = forks[i];
+                    forks[i] = forks[j];
+                    forks[j] = tmp;
+                }
+            }
+        }
+        if (n_a == max_tot && n_a >= 2u && forks[0].rel_step + 1u < n_a &&
+            forks[0].tok >= 0 && forks[0].tok != a_buf[forks[0].rel_step] &&
+            forks[0].raw_mass > a_mass[n_a - 1u] + 0.03f) {
+            --n_a;
+            out_tree18[0] = static_cast<int32_t>(n_a);
+            out_tree18[1u + n_a] = 0;
+        }
+        const uint32_t side_cap = (forks[0].raw_mass >= 0.36f) ? max_tot : std::min<uint32_t>(3u, max_tot);
+        int32_t b0_placed = -1;
+        if (n_a < side_cap && forks[0].rel_step < n_a &&
+            forks[0].tok >= 0 && forks[0].tok != a_buf[forks[0].rel_step]) {
+            split_b   = forks[0].rel_step;
+            b0_placed = forks[0].tok;
+            out_tree18[8]  = static_cast<int32_t>(split_b);
+            out_tree18[10] = b0_placed;
+            n_b = 1u;
+            if ((n_a + 2u <= side_cap) && (start_step + split_b + 1u < lat.n_cols)) {
+                int32_t b1_1 = -1, b1_2 = -1, b1_3 = -1;
+                float bp1_1 = 0.0f, bp1_2 = 0.0f, bp1_3 = 0.0f;
+                if (eval_lat_top3(start_step + split_b + 1u, b0_placed, b1_1, bp1_1, b1_2, bp1_2, b1_3, bp1_3) &&
+                    b1_1 >= 0 && bp1_1 >= 0.52f && (forks[0].raw_mass * bp1_1) >= 0.15f) {
+                    out_tree18[11] = b1_1;
+                    n_b = 2u;
+                }
+            }
+            out_tree18[9] = static_cast<int32_t>(n_b);
+        }
+        if (b0_placed >= 0 && (n_a + n_b) < side_cap) {
+            for (uint32_t fi = 1u; fi < n_forks; ++fi) {
+                if (forks[fi].rel_step < n_a && forks[fi].tok >= 0 &&
+                    forks[fi].raw_mass >= 0.19f &&
+                    forks[fi].tok != a_buf[forks[fi].rel_step] &&
+                    !(forks[fi].rel_step == split_b && forks[fi].tok == b0_placed)) {
+                    out_tree18[14] = static_cast<int32_t>(forks[fi].rel_step);
+                    out_tree18[15] = 1;
+                    out_tree18[16] = forks[fi].tok;
+                    n_c = 1u;
+                    break;
+                }
+            }
+        }
+    }
+    return n_a + n_b + n_c;
+}
+
+extern "C" __attribute__((visibility("default"))) bool qwen_glim_dflash2_try_resolve_idle_lookahead(
+    int32_t cur_pos,
+    int32_t tail_n_acc,
+    bool tail_rescued_b,
+    bool tail_rescued_c,
+    const int32_t * sent_draft_ids,
+    int32_t bonus_tok,
+    uint32_t max_tot_draft,
+    float p_min,
+    bool allow_tree,
+    int32_t * out_tree18) noexcept
+{
+    std::lock_guard<std::mutex> lk(g_glim_dflash2.mtx);
+    auto & df = g_glim_dflash2;
+    if (!df.loaded || !out_tree18 || cur_pos < 1 || tail_n_acc < 0 ||
+        bonus_tok < 0 || uint32_t(bonus_tok) >= df.n_vocab || max_tot_draft == 0u) {
+        return false;
+    }
+    df.idle_la_tries.fetch_add(1u, std::memory_order_relaxed);
+    qwen_df2_observe_tokens_unlocked(&bonus_tok, 1u);
+
+    // 1. Check Pass B (`[embd(root), embd(a_0..a_{na-1}), MASK x K_b]`) on full Branch-A acceptance!
+    const auto & pb = df.idle_la.pass_b;
+    if (pb.valid && pb.req_gen == df.req_gen && pb.anchor_pos == cur_pos &&
+        !tail_rescued_b && !tail_rescued_c &&
+        uint32_t(tail_n_acc) == pb.prefix_na && pb.n_cols >= 2u && sent_draft_ids != nullptr) {
+        bool prefix_exact = true;
+        for (uint32_t j = 0u; j < pb.prefix_na; ++j) {
+            if (sent_draft_ids[j] != pb.prefix_a[j]) {
+                prefix_exact = false;
+                break;
+            }
+        }
+        // 1. Check Pass B (`[embd(root), embd(a_0..a_{na-1}), MASK x 4]`) on full Branch-A acceptance!
+        // Require >= 2 confident draft tokens (or 3+ with high root_p1) so Lookahead NEVER degrades tok/step vs fresh DFlash-2!
+        if (prefix_exact) {
+            float root_p1 = 0.0f;
+            const float la_pm_b = std::max<float>(0.54f, p_min + 0.06f);
+            const uint32_t tot = qwen_df2_walk_saved_lattice_unlocked(
+                pb, /*start_step=*/1u, bonus_tok, max_tot_draft, la_pm_b, allow_tree, out_tree18, &root_p1);
+            const uint32_t na = (out_tree18[0] > 0) ? static_cast<uint32_t>(out_tree18[0]) : 0u;
+            if (tot > 0u && ((na >= 2u && root_p1 >= 0.60f) || (na == 1u && max_tot_draft == 1u && root_p1 >= 0.68f))) {
+                df.idle_la_hits_b.fetch_add(1u, std::memory_order_relaxed);
+                df.drafted_tokens.fetch_add(tot, std::memory_order_relaxed);
+                return true;
+            }
+        }
+    }
+
+    // 2. Check Pass A (`[embd(root), MASK_0..MASK_4]`) ONLY for shallow acc_u <= 1 where bonus_tok was in Top-4!
+    const auto & pa = df.idle_la.pass_a;
+    const uint32_t acc_u = static_cast<uint32_t>(tail_n_acc);
+    if (pa.valid && pa.req_gen == df.req_gen && pa.anchor_pos == cur_pos &&
+        acc_u <= 1u && (acc_u + 2u) < pa.n_cols) {
+        const uint32_t * bonus_col_top = pa.top16 + acc_u * 32u;
+        bool bonus_in_top4 = false;
+        for (uint32_t k = 0u; k < 4u; ++k) {
+            if (bonus_col_top[2u * k + 1u] == uint32_t(bonus_tok)) {
+                bonus_in_top4 = true;
+                break;
+            }
+        }
+        if (bonus_in_top4) {
+            float root_p1 = 0.0f;
+            const float la_pm_a = std::max<float>(0.56f, p_min + 0.08f);
+            const uint32_t tot = qwen_df2_walk_saved_lattice_unlocked(
+                pa, /*start_step=*/acc_u + 1u, bonus_tok, max_tot_draft, la_pm_a, allow_tree, out_tree18, &root_p1);
+            const uint32_t na = (out_tree18[0] > 0) ? static_cast<uint32_t>(out_tree18[0]) : 0u;
+            if (tot > 0u && na >= 2u && root_p1 >= 0.64f) {
+                df.idle_la_hits_a.fetch_add(1u, std::memory_order_relaxed);
+                df.drafted_tokens.fetch_add(tot, std::memory_order_relaxed);
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+extern "C" __attribute__((visibility("default"))) void qwen_glim_dflash2_run_idle_lookahead(
+    bool need_inject_and_pass_a,
+    int32_t inject_pos_base,
+    uint32_t n_inject,
+    const float * head_taps_3x6656,
+    const uint32_t * col_indices,
+    int32_t anchor_tok_id,
+    int32_t anchor_pos,
+    uint32_t sent_na,
+    const int32_t * sent_a,
+    bool allow_pass_b,
+    uint32_t block_len_flags,
+    float p_min) noexcept
+{
+    // Strictly execute AT MOST ONE GPU pass (~8.9-9.5 ms << 20.8 ms Head 28-layer compute!)
+    // so Tail NEVER overflows Head's 20.8 ms window:
+    // - On a Lookahead Hit (`need_inject_and_pass_a == true`):
+    //   * If `allow_pass_b && sent_na >= 2`, fuse `inject_kv` directly into `Pass B` (`[bonus_tok, sent_a..., MASK x 4]`, 1 submit, ~9.6 ms)!
+    //   * Otherwise fuse `inject_kv` into `Pass A` (`B = 6`, `_c6` coop-LDS, 1 submit, ~9.1 ms)!
+    // - On a Lookahead Miss (`need_inject_and_pass_a == false`):
+    //   * `Pass A` was already captured at 0 extra passes; run `Pass B` (~9.2 ms << 20.8 ms) when `allow_pass_b && sent_na >= 1`!
+    const uint32_t sl_flag = block_len_flags & kDf2FlagShortlistLmh;
+    const uint32_t raw_bt  = std::clamp<uint32_t>(block_len_flags & 0xFFu, 5u, 6u);
+    if (need_inject_and_pass_a) {
+        g_glim_dflash2.idle_la.clear();
+        if (allow_pass_b && sent_na >= 2u && sent_na <= 6u && sent_a != nullptr &&
+            n_inject >= 1u && n_inject <= 16u && inject_pos_base >= 0) {
+            bool inj_ok = false;
+            const DFlash2FusedInjectArgs fargs{
+                inject_pos_base,
+                n_inject,
+                head_taps_3x6656,
+                0u,
+                col_indices,
+                &inj_ok
+            };
+            const DFlash2PassBPrefixArgs bargs{ sent_na, sent_a };
+            (void)qwen_glim_dflash2_draft_block_impl(
+                anchor_tok_id,
+                anchor_pos,
+                raw_bt | kDf2FlagCapturePassB | sl_flag,
+                p_min,
+                nullptr,
+                nullptr,
+                nullptr,
+                nullptr,
+                nullptr,
+                &fargs,
+                &bargs);
+            if (inj_ok) {
+                return;
+            }
+        }
+        const auto t0 = std::chrono::steady_clock::now();
+        int32_t dummy18[18]{};
+        bool inj_ok = false;
+        if (n_inject >= 1u && n_inject <= 16u && inject_pos_base >= 0) {
+            const DFlash2FusedInjectArgs fargs{
+                inject_pos_base,
+                n_inject,
+                head_taps_3x6656,
+                0u,
+                col_indices,
+                &inj_ok
+            };
+            (void)qwen_glim_dflash2_draft_block_impl(
+                anchor_tok_id,
+                anchor_pos,
+                6u | (5u << 8u) | (1u << 16u) | kDf2FlagCapturePassA | sl_flag,
+                p_min,
+                dummy18,
+                nullptr,
+                nullptr,
+                nullptr,
+                nullptr,
+                &fargs,
+                nullptr);
+        }
+        if (!inj_ok) {
+            if (n_inject > 0u) {
+                (void)qwen_glim_dflash2_inject_kv_impl(
+                    inject_pos_base, n_inject, head_taps_3x6656, 0u, col_indices, nullptr);
+            }
+            (void)qwen_glim_dflash2_draft_block_impl(
+                anchor_tok_id,
+                anchor_pos,
+                6u | (5u << 8u) | (1u << 16u) | kDf2FlagCapturePassA | sl_flag,
+                p_min,
+                dummy18,
+                nullptr);
+        }
+        const uint64_t us = static_cast<uint64_t>(
+            std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - t0).count());
+        g_glim_dflash2.idle_la_runs.fetch_add(1u, std::memory_order_relaxed);
+        g_glim_dflash2.idle_la_us.fetch_add(us, std::memory_order_relaxed);
+        return;
+    }
+
+    if (allow_pass_b && sent_na >= 1u && sent_na <= 6u && sent_a != nullptr) {
+        const DFlash2PassBPrefixArgs bargs{ sent_na, sent_a };
+        (void)qwen_glim_dflash2_draft_block_impl(
+            anchor_tok_id,
+            anchor_pos,
+            raw_bt | kDf2FlagCapturePassB | sl_flag,
+            p_min,
+            nullptr,
+            nullptr,
+            nullptr,
+            nullptr,
+            nullptr,
+            nullptr,
+            &bargs);
+    }
+}
+
+extern "C" __attribute__((visibility("default"))) void qwen_glim_dflash2_idle_la_stats(uint64_t * out5) noexcept {
+    if (!out5) return;
+    out5[0] = g_glim_dflash2.idle_la_runs.load(std::memory_order_relaxed);
+    out5[1] = g_glim_dflash2.idle_la_tries.load(std::memory_order_relaxed);
+    out5[2] = g_glim_dflash2.idle_la_hits_a.load(std::memory_order_relaxed);
+    out5[3] = g_glim_dflash2.idle_la_hits_b.load(std::memory_order_relaxed);
+    out5[4] = g_glim_dflash2.idle_la_us.load(std::memory_order_relaxed);
 }

@@ -80,6 +80,8 @@ static_assert(offsetof(vk_device_struct, max_nodes_per_submit) == 0x3f4, "vk_dev
 
 namespace {
 
+static std::atomic<bool> g_qwen_vk_strict_fp16_determinism{false};
+
 struct QwenMtpShortlistPushConstants {
     uint32_t n_vocab;
     uint32_t n_active;
@@ -2048,13 +2050,17 @@ void __wrap__Z15ggml_vk_upscaleP23ggml_backend_vk_contextRNSt3__110shared_ptrI17
         GGML_ASSERT((x_mis & 15u) == 0u && (d_mis & 3u) == 0u &&
                     get_misalign_bytes(ctx, t_gate) == 0u && get_misalign_bytes(ctx, t_up) == 0u);
 
-        const bool use_c8   = (n_cols >= 6u && n_cols <= 8u);
-        const bool use_c12  = (t_gate->type == GGML_TYPE_IQ4_XS && n_cols >= 9u && n_cols <= 12u);
-        const bool multi_c4 = (!use_c8 && !use_c12 && n_cols >= 9u);
+        // Stage 3A (Plan 8): On IQ4_XS, _c8/_c12 disable cooperative LDS activation caching (`N_CP > 3` -> `GLIM_IQ4_COOP_LDS = 0`);
+        // route all `n_cols >= 7` IQ4_XS batches to swizzled `multi_c4` (`_c4`, `N_CP = 2`, `GLIM_IQ4_COOP_LDS = 1`)!
+        const bool is_iq4_fgu = (t_gate->type == GGML_TYPE_IQ4_XS);
+        const bool strict_f16 = is_iq4_fgu && g_qwen_vk_strict_fp16_determinism.load(std::memory_order_relaxed);
+        const bool use_c8   = (!is_iq4_fgu && n_cols >= 6u && n_cols <= 8u);
+        const bool use_c12  = false;
+        const bool multi_c4 = is_iq4_fgu ? (n_cols >= 7u) : (!use_c8 && n_cols >= 9u);
         const uint32_t n_col_blks = multi_c4 ? ((n_cols + 3u) >> 2u) : 1u;
         vk_pipeline & pipe = (t_gate->type == GGML_TYPE_IQ4_XS)
-            ? ((n_cols == 1u) ? g_qwen_gdn_pipes.glim_fgu_iq4_xs_c1
-                              : ((n_cols == 2u) ? g_qwen_gdn_pipes.glim_fgu_iq4_xs_c2
+            ? ((n_cols == 1u && !strict_f16) ? g_qwen_gdn_pipes.glim_fgu_iq4_xs_c1
+                              : ((n_cols <= 2u) ? g_qwen_gdn_pipes.glim_fgu_iq4_xs_c2
                                                 : ((n_cols == 3u) ? g_qwen_gdn_pipes.glim_fgu_iq4_xs_c3
                                                                   : ((n_cols == 4u || multi_c4) ? g_qwen_gdn_pipes.glim_fgu_iq4_xs_c4
                                                                                                 : ((n_cols == 5u) ? g_qwen_gdn_pipes.glim_fgu_iq4_xs_c5
@@ -2129,12 +2135,14 @@ void __wrap__Z15ggml_vk_upscaleP23ggml_backend_vk_contextRNSt3__110shared_ptrI17
                     get_misalign_bytes(ctx, t_wq) == 0u && get_misalign_bytes(ctx, t_wk) == 0u &&
                     get_misalign_bytes(ctx, t_wv) == 0u && get_misalign_bytes(ctx, t_wg) == 0u);
 
-        const bool use_c8   = (n_cols >= 6u && n_cols <= 8u);
-        const bool multi_c4 = (n_cols >= 9u);
+        const bool is_iq4_qkvg = (t_wq->type == GGML_TYPE_IQ4_XS);
+        const bool strict_f16  = is_iq4_qkvg && g_qwen_vk_strict_fp16_determinism.load(std::memory_order_relaxed);
+        const bool use_c8   = (!is_iq4_qkvg && n_cols >= 6u && n_cols <= 8u);
+        const bool multi_c4 = is_iq4_qkvg ? (n_cols >= 7u) : (n_cols >= 9u);
         const uint32_t n_col_blks = multi_c4 ? ((n_cols + 3u) >> 2u) : 1u;
         vk_pipeline & pipe = (t_wq->type == GGML_TYPE_IQ4_XS)
-            ? ((n_cols == 1u) ? g_qwen_gdn_pipes.glim_qkvg_iq4_xs_c1
-                              : ((n_cols == 2u) ? g_qwen_gdn_pipes.glim_qkvg_iq4_xs_c2
+            ? ((n_cols == 1u && !strict_f16) ? g_qwen_gdn_pipes.glim_qkvg_iq4_xs_c1
+                              : ((n_cols <= 2u) ? g_qwen_gdn_pipes.glim_qkvg_iq4_xs_c2
                                                 : ((n_cols == 3u) ? g_qwen_gdn_pipes.glim_qkvg_iq4_xs_c3
                                                                   : ((n_cols == 4u || multi_c4) ? g_qwen_gdn_pipes.glim_qkvg_iq4_xs_c4
                                                                                                 : ((n_cols == 5u) ? g_qwen_gdn_pipes.glim_qkvg_iq4_xs_c5
@@ -2190,8 +2198,9 @@ void __wrap__Z15ggml_vk_upscaleP23ggml_backend_vk_contextRNSt3__110shared_ptrI17
         GGML_ASSERT(get_misalign_bytes(ctx, t_a) == 0u &&
                     (x_mis & 15u) == 0u && (g_mis & 15u) == 0u && (d_mis & 3u) == 0u);
 
-        const bool use_c8   = (n_cols >= 6u && n_cols <= 8u);
-        const bool multi_c4 = (n_cols >= 9u);
+        const bool is_iq4_wog = (t_a->type == GGML_TYPE_IQ4_XS);
+        const bool use_c8   = (!is_iq4_wog && n_cols >= 6u && n_cols <= 8u);
+        const bool multi_c4 = is_iq4_wog ? (n_cols >= 7u) : (n_cols >= 9u);
         const uint32_t n_col_blks = multi_c4 ? ((n_cols + 3u) >> 2u) : 1u;
         vk_pipeline * pipe_ptr = nullptr;
         if (t_a->type == GGML_TYPE_IQ2_XS) {
@@ -2207,8 +2216,9 @@ void __wrap__Z15ggml_vk_upscaleP23ggml_backend_vk_contextRNSt3__110shared_ptrI17
                                                                           : ((n_cols == 4u || multi_c4) ? &g_qwen_gdn_pipes.glim_wog_iq3_xxs_c4
                                                                                                         : (use_c8 ? &g_qwen_gdn_pipes.glim_wog_iq3_xxs_c8 : &g_qwen_gdn_pipes.glim_wog_iq3_xxs_c5))));
         } else {
-            pipe_ptr = (n_cols == 1u) ? &g_qwen_gdn_pipes.glim_wog_iq4_xs_c1
-                                      : ((n_cols == 2u) ? &g_qwen_gdn_pipes.glim_wog_iq4_xs_c2
+            const bool strict_f16 = g_qwen_vk_strict_fp16_determinism.load(std::memory_order_relaxed);
+            pipe_ptr = (n_cols == 1u && !strict_f16) ? &g_qwen_gdn_pipes.glim_wog_iq4_xs_c1
+                                      : ((n_cols <= 2u) ? &g_qwen_gdn_pipes.glim_wog_iq4_xs_c2
                                                         : ((n_cols == 3u) ? &g_qwen_gdn_pipes.glim_wog_iq4_xs_c3
                                                                           : ((n_cols == 4u || multi_c4) ? &g_qwen_gdn_pipes.glim_wog_iq4_xs_c4
                                                                                                         : ((n_cols == 5u) ? &g_qwen_gdn_pipes.glim_wog_iq4_xs_c5
@@ -2575,9 +2585,11 @@ void __wrap__Z15ggml_vk_mul_matP23ggml_backend_vk_contextRNSt3__110shared_ptrI17
         if (get_misalign_bytes(ctx, t_a) == 0u && (x_mis & 15u) == 0u && (d_mis & 3u) == 0u) {
             qwen_ensure_gdn_pipelines(ctx);
             const uint32_t n_cols = static_cast<uint32_t>(dst->ne[1]);
-            const bool can_single_c8  = (n_cols >= 6u && n_cols <= 8u && t_a->type != GGML_TYPE_IQ2_S);
-            const bool can_single_c12 = (n_cols >= 9u && n_cols <= 12u && t_a->type == GGML_TYPE_IQ4_XS);
-            const bool can_multi_c4   = (!can_single_c8 && !can_single_c12 && n_cols >= 9u && n_cols <= 16u &&
+            const bool is_iq4_mmv     = (t_a->type == GGML_TYPE_IQ4_XS);
+            const bool can_single_c8  = (!is_iq4_mmv && n_cols >= 6u && n_cols <= 8u && t_a->type != GGML_TYPE_IQ2_S);
+            const bool can_single_c12 = false;
+            const bool can_multi_c4   = (!can_single_c8 &&
+                                         (is_iq4_mmv ? (n_cols >= 7u && n_cols <= 16u) : (n_cols >= 9u && n_cols <= 16u)) &&
                                          t_a->type != GGML_TYPE_IQ2_S &&
                                          ((static_cast<uint64_t>(t_a->ne[1]) * ((n_cols + 3u) >> 2u) + 15ull) / 16ull <=
                                           ctx->device->properties.limits.maxComputeWorkGroupCount[0]));
@@ -2636,6 +2648,7 @@ void __wrap__Z15ggml_vk_mul_matP23ggml_backend_vk_contextRNSt3__110shared_ptrI17
                                                                                                                         : (can_single_c8 ? &g_qwen_gdn_pipes.glim_mmv_iq3_xxs_c8 : &g_qwen_gdn_pipes.glim_mmv_iq3_xxs_c5))));
                     }
                 } else {
+                    const bool strict_f16 = g_qwen_vk_strict_fp16_determinism.load(std::memory_order_relaxed);
                     const ggml_tensor * next_am =
                         (cgraph && node_idx + 1 < cgraph->n_nodes) ? cgraph->nodes[node_idx + 1] : nullptr;
                     const bool fuse_lmh_top2 =
@@ -2646,8 +2659,8 @@ void __wrap__Z15ggml_vk_mul_matP23ggml_backend_vk_contextRNSt3__110shared_ptrI17
                          static_cast<uint32_t>(dst->nb[1] / sizeof(float)) >= ((static_cast<uint32_t>(t_a->ne[1]) + 15u) >> 4u) * 4u);
                     if (fuse_lmh_top2) {
                         g_qwen_lmh_top2_tensor = dst;
-                        pipe_ptr = (n_cols == 1u) ? &g_qwen_gdn_pipes.glim_lmh_top2_iq4_xs_c1
-                                                  : ((n_cols == 2u) ? &g_qwen_gdn_pipes.glim_lmh_top2_iq4_xs_c2
+                        pipe_ptr = (n_cols == 1u && !strict_f16) ? &g_qwen_gdn_pipes.glim_lmh_top2_iq4_xs_c1
+                                                  : ((n_cols <= 2u) ? &g_qwen_gdn_pipes.glim_lmh_top2_iq4_xs_c2
                                                                     : ((n_cols == 3u) ? &g_qwen_gdn_pipes.glim_lmh_top2_iq4_xs_c3
                                                                                       : ((n_cols == 4u) ? &g_qwen_gdn_pipes.glim_lmh_top2_iq4_xs_c4
                                                                                                         : ((n_cols == 5u) ? &g_qwen_gdn_pipes.glim_lmh_top2_iq4_xs_c5
@@ -2655,8 +2668,8 @@ void __wrap__Z15ggml_vk_mul_matP23ggml_backend_vk_contextRNSt3__110shared_ptrI17
                                                                                                                                             : &g_qwen_gdn_pipes.glim_lmh_top2_iq4_xs_c8)))));
                     } else {
                         g_qwen_lmh_top2_tensor = nullptr;
-                        pipe_ptr = (n_cols == 1u) ? &g_qwen_gdn_pipes.glim_mmv_iq4_xs_c1
-                                                  : ((n_cols == 2u) ? &g_qwen_gdn_pipes.glim_mmv_iq4_xs_c2
+                        pipe_ptr = (n_cols == 1u && !strict_f16) ? &g_qwen_gdn_pipes.glim_mmv_iq4_xs_c1
+                                                  : ((n_cols <= 2u) ? &g_qwen_gdn_pipes.glim_mmv_iq4_xs_c2
                                                                     : ((n_cols == 3u) ? &g_qwen_gdn_pipes.glim_mmv_iq4_xs_c3
                                                                                       : ((n_cols == 4u || can_multi_c4) ? &g_qwen_gdn_pipes.glim_mmv_iq4_xs_c4
                                                                                                                         : ((n_cols == 5u) ? &g_qwen_gdn_pipes.glim_mmv_iq4_xs_c5
@@ -2799,6 +2812,10 @@ void __wrap__Z18ggml_vk_mul_mat_idP23ggml_backend_vk_contextRNSt3__110shared_ptr
 }
 
 #if defined(GLIMMER15_NATIVE_TITLE)
+extern "C" __attribute__((visibility("default"))) void qwen_vk_set_strict_fp16_determinism(bool enable) noexcept {
+    g_qwen_vk_strict_fp16_determinism.store(enable, std::memory_order_relaxed);
+}
+
 extern "C" __attribute__((visibility("default"))) void qwen_glim_set_enable_gqa16_fa(bool enable) noexcept {
     g_qwen_glim_enable_gqa16_fa.store(enable, std::memory_order_relaxed);
 }
