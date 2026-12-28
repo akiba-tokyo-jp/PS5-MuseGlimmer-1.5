@@ -572,6 +572,130 @@ int main() {
     big_stop.store(true, std::memory_order_release);
     big_thr.join();
 
+    // 10. 3-Branch Dynamic CTree-6 (`Branch A + B + C`), Prepacked GPU Wire Packets, & Non-Blocking Suffix Fast-Fire
+    {
+        const int lfd6 = ::socket(AF_INET, SOCK_STREAM, 0);
+        assert(lfd6 >= 0);
+        sockaddr_in a6{};
+        a6.sin_family = AF_INET;
+        a6.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        a6.sin_port = 0;
+        assert(::bind(lfd6, reinterpret_cast<const sockaddr *>(&a6), sizeof(a6)) == 0);
+        socklen_t alen6 = sizeof(a6);
+        assert(::getsockname(lfd6, reinterpret_cast<sockaddr *>(&a6), &alen6) == 0);
+        const int port6 = ntohs(a6.sin_port);
+        assert(::listen(lfd6, 4) == 0);
+
+        std::atomic<bool> release_dtail{false};
+        std::atomic<uint32_t> seen_ctree6_meta{0u};
+        std::thread ctree6_tail([&]() {
+            const int cfd6 = ::accept(lfd6, nullptr, nullptr);
+            assert(cfd6 >= 0);
+            for (int step = 0; step < 3; ++step) {
+                DualRpcReqHeader req{};
+                assert(recv_all_exact(cfd6, &req, sizeof(req)) && req.magic == kDualReqMagic);
+                if (req.cmd == kDualCmdPingStatus) {
+                    DualTailStatusPayload st{};
+                    st.n_ctx = 131072u;
+                    st.trunk_layers = 24u;
+                    DualRpcRespHeader resp{ kDualRespMagic, req.cmd, kDualStatusOk, req.seq_no, sizeof(st), 0, 0, 0, 0 };
+                    iovec iov[2] = { { &resp, sizeof(resp) }, { &st, sizeof(st) } };
+                    assert(send_iov_exact(cfd6, iov, 2));
+                } else if (req.cmd == kDualCmdDecodeVerify) {
+                    const uint32_t ncols = uint32_t(req.arg1);
+                    DualDecodeMetaPayload meta{};
+                    assert(recv_all_exact(cfd6, &meta, sizeof(meta)));
+                    std::vector<uint8_t> skip_wire(req.payload_bytes - sizeof(meta));
+                    assert(recv_all_exact(cfd6, skip_wire.data(), skip_wire.size()));
+                    if (step == 2) {
+                        seen_ctree6_meta.store(meta.block_tokens, std::memory_order_release);
+                        assert(ncols == 6u);
+                        assert(((meta.block_tokens >> 16u) & 0xFu) == 3u); // na = 3
+                        assert(((meta.block_tokens >> 20u) & 0xFu) == 0u); // sb = 0
+                        assert(((meta.block_tokens >> 24u) & 0x3u) == 1u); // nb = 1
+                        assert(((meta.block_tokens >> 26u) & 0xFu) == 2u); // sc = 2
+                        assert(((meta.block_tokens >> 30u) & 0x3u) == 1u); // nc = 1
+                        assert(meta.draft_ids[0] == 301 && meta.draft_ids[1] == 302 && meta.draft_ids[2] == 303);
+                        assert(meta.draft_ids[3] == 401 && meta.draft_ids[4] == 501);
+                    }
+                    std::vector<float> pkt_out(size_t(ncols) * kDualQ4t2Floats, 0.0f);
+                    for (uint32_t c = 0; c < ncols; ++c) {
+                        std::vector<float> tmp_lg(kDualVocabSize, 0.0f);
+                        tmp_lg[900 + c] = 12.0f;
+                        assert(encode_q4t2_packet_from_logits(
+                            tmp_lg.data(), kDualVocabSize, pkt_out.data() + size_t(c) * kDualQ4t2Floats));
+                    }
+                    const size_t lg_b = pkt_out.size() * sizeof(float);
+                    DualDraftBlockTail dt{};
+                    dt.anchor_tok = 900;
+                    // Pack 3-branch CTree-6: na=3 [301,302,303], sb=0, nb=1 [401], sc=2, nc=1 [501]
+                    dt.n_draft = 3u | (0u << 8u) | (1u << 16u) | (2u << 24u) | (1u << 28u);
+                    dt.draft_ids[0] = 301;
+                    dt.draft_ids[1] = 302;
+                    dt.draft_ids[2] = 303;
+                    dt.draft_ids[3] = 401;
+                    dt.draft_ids[4] = 501;
+                    DualRpcRespHeader resp{
+                        kDualRespMagic, req.cmd, kDualStatusOk, req.seq_no,
+                        uint32_t(lg_b + sizeof(dt)), /*n_acc=*/0, 0, 0, 0
+                    };
+                    iovec iov_lg[2] = { { &resp, sizeof(resp) }, { pkt_out.data(), lg_b } };
+                    assert(send_iov_exact(cfd6, iov_lg, 2));
+                    if (step == 2) {
+                        while (!release_dtail.load(std::memory_order_acquire)) {
+                            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+                        }
+                    }
+                    assert(send_all_exact(cfd6, &dt, sizeof(dt)));
+                }
+            }
+            ::close(cfd6);
+            ::close(lfd6);
+        });
+
+        DualPipelineConfig cfg6{};
+        cfg6.role = PipelineRole::Head;
+        cfg6.peer_host = "127.0.0.1";
+        cfg6.peer_port = port6;
+        DualPipelineClient c6;
+        assert(c6.init(cfg6));
+        assert(c6.config().dflash2_block_tokens == 4u);
+
+        std::vector<float> x27_6(6u * kDualEmbdDim, 0.125f);
+        std::vector<uint8_t> pre_x27(6u * kDualX27Q16Bytes);
+        std::vector<uint8_t> pre_taps(6u * kDualTapQ4Bytes);
+        quantize_q16_0_span_f32(x27_6.data(), 6u * kDualEmbdDim, pre_x27.data());
+        quantize_taps_3x6656_q4_0(s0.data(), s1.data(), s2.data(), 0u, 6u, pre_taps.data());
+
+        // Step 0: 1-col anchor verify -> stages 3-branch CTree-6 dtail
+        uint32_t st6 = 0u;
+        assert(c6.decode_verify_step(
+            10, 1u, nullptr, nullptr, nullptr, nullptr, nullptr, false, true, kDualVocabSize, &st6,
+            true, 0u, 0u, 0u, -1, 0u, -1.0f, true, -1, 0u, 0u, -1, pre_x27.data(), pre_taps.data()) != nullptr);
+
+        int32_t ua[16]{};
+        uint32_t una = 0u, usb = 0u, unb = 0u, usc = 0u, unc = 0u;
+        int32_t ub0 = -1, ub1 = -1, uc0 = -1;
+        const uint32_t tot6 = c6.take_staged_tree_draft(
+            900, 11, 5u, ua, &una, &usb, &ub0, &unb, true, &ub1, &usc, &uc0, &unc);
+        assert(tot6 == 5u && una == 3u && usb == 0u && unb == 1u && ub0 == 401 && usc == 2u && unc == 1u && uc0 == 501);
+
+        // Step 1: Send 6-col 3-branch CTree-6 with prepacked GPU wire buffers; Tail holds dtail until released!
+        assert(c6.decode_verify_step(
+            11, 6u, ua, nullptr, nullptr, nullptr, nullptr, false, true, kDualVocabSize, &st6,
+            true, una, usb, unb, ub0, 0u, -1.0f, true, ub1, usc, unc, uc0, pre_x27.data(), pre_taps.data()) != nullptr);
+        assert(!c6.is_staged_draft_ready_nonblocking()); // dtail not sent yet -> Suffix Fast-Fire triggers!
+        c6.clear_staged_draft();
+        release_dtail.store(true, std::memory_order_release);
+        for (int w = 0; w < 100 && !c6.is_staged_draft_ready_nonblocking(); ++w) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+        assert(c6.is_staged_draft_ready_nonblocking());
+        assert(seen_ctree6_meta.load(std::memory_order_acquire) != 0u);
+        c6.shutdown();
+        ctree6_tail.join();
+    }
+
     return 0;
 }
 """

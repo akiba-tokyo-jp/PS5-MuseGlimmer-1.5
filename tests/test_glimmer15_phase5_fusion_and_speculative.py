@@ -50,15 +50,20 @@ class Glimmer15Phase5FusionAndSpeculativeTest(unittest.TestCase):
             self.assertTrue(hdr.is_file())
             hdr_txt = hdr.read_text(encoding="utf-8")
             spv_files = sorted((out_dir / "ps5_gdn_shaders").glob("qwen_ps5_glim_*.spv"))
-            self.assertEqual(len(spv_files), 102)
+            self.assertEqual(len(spv_files), 107)
             for req_sym in (
                 "qwen_ps5_glim_ffn_gu_iq4_xs_c1_spv",
                 "qwen_ps5_glim_ffn_gu_iq4_xs_c5_spv",
+                "qwen_ps5_glim_ffn_gu_iq4_xs_c6_spv",
                 "qwen_ps5_glim_ffn_gu_iq4_xs_c8_spv",
                 "qwen_ps5_glim_ffn_gu_iq4_xs_c12_spv",
+                "qwen_ps5_glim_qkvg_iq4_xs_c6_spv",
+                "qwen_ps5_glim_mmv_iq4_xs_c6_spv",
+                "qwen_ps5_glim_wog_iq4_xs_c6_spv",
                 "qwen_ps5_glim_mmv_iq3_xxs_c8_spv",
                 "qwen_ps5_glim_lmh_top2_iq4_xs_c1_spv",
                 "qwen_ps5_glim_lmh_top2_iq4_xs_c5_spv",
+                "qwen_ps5_glim_lmh_top2_iq4_xs_c6_spv",
                 "qwen_ps5_glim_lmh_top2_iq4_xs_c8_spv",
                 "qwen_ps5_glim_gemm_d_iq3_xxs_spv",
                 "qwen_ps5_glim_gemm_d_iq4_xs_spv",

@@ -6,8 +6,11 @@
 #version 450
 
 #extension GL_EXT_control_flow_attributes : enable
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
 #extension GL_KHR_shader_subgroup_basic : enable
 #extension GL_KHR_shader_subgroup_arithmetic : enable
+#extension GL_KHR_shader_subgroup_shuffle : enable
 
 layout(local_size_x = 512, local_size_y = 1, local_size_z = 1) in;
 
@@ -26,15 +29,18 @@ layout(push_constant) uniform Parameters {
     uint  tap_off;
 } p;
 
-layout(binding = 0) readonly  buffer XBuf   { float data_x[];   };
-layout(binding = 1) readonly  buffer W1Buf  { float data_w1[];  };
-layout(binding = 2) readonly  buffer RinBuf { float data_rin[]; };
-layout(binding = 3) readonly  buffer W2Buf  { float data_w2[];  };
-layout(binding = 4) writeonly buffer DstBuf { float data_dst[]; };
-layout(binding = 5) writeonly buffer TapBuf { float data_tap[]; };
+layout(binding = 0) readonly  buffer XBuf     { float    data_x[];     };
+layout(binding = 1) readonly  buffer W1Buf    { float    data_w1[];    };
+layout(binding = 2) readonly  buffer RinBuf   { float    data_rin[];   };
+layout(binding = 3) readonly  buffer W2Buf    { float    data_w2[];    };
+layout(binding = 4) writeonly buffer DstBuf   { float    data_dst[];   };
+layout(binding = 5) writeonly buffer TapBuf   { float    data_tap[];   };
+layout(binding = 5) writeonly buffer TapBufU  { uint     data_tap_u[]; };
+layout(binding = 5) writeonly buffer TapBuf16 { uint16_t data_tap16[]; };
 
 shared float sumsh1[8];
 shared float sumsh2[8];
+shared float s_tap_half[3328];
 
 float reduce512_pass1(const float val) {
     const float ws = subgroupAdd(val);
@@ -94,7 +100,7 @@ void main() {
     const uint  d0_base = p.d_off + col * 6656u;
 
     float sum2 = 0.0f;
-    if (p.tap_enable != 0u) {
+    if (p.tap_enable == 1u) {
         const uint tap_base = p.tap_off + col * 6656u;
         [[unroll]] for (uint j = 0u; j < 13u; ++j) {
             const uint  k = tid + 512u * j;
@@ -120,5 +126,94 @@ void main() {
     [[unroll]] for (uint j = 0u; j < 13u; ++j) {
         const uint k = tid + 512u * j;
         data_dst[d1_base + k] = (xv[j] * sc2) * data_w2[p.w2_off + k];
+    }
+
+    // Plan D: GPU-direct LAN wire packing on Dual-PS5 Head decode (tap_enable == 2 -> Q16_0 x27,
+    // tap_enable in {3, 4, 5} -> column-interleaved Q4_0 [tap1, tap13, tap25]).
+    if (p.tap_enable >= 2u) {
+        const uint grp  = tid >> 5u; // 0..15 (16 32-lane quantizer groups per 512-thread WG)
+        const uint lane = tid & 31u; // 0..31 within 32-float block
+        for (uint half_idx = 0u; half_idx < 2u; ++half_idx) {
+            if (half_idx == 0u) {
+                [[unroll]] for (uint j = 0u; j < 6u; ++j) {
+                    s_tap_half[tid + 512u * j] = xv[j];
+                }
+                if (tid < 256u) {
+                    s_tap_half[tid + 3072u] = xv[6];
+                }
+            } else {
+                barrier();
+                if (tid >= 256u) {
+                    s_tap_half[tid - 256u] = xv[6];
+                }
+                [[unroll]] for (uint j = 7u; j < 13u; ++j) {
+                    s_tap_half[tid + 512u * (j - 7u) + 256u] = xv[j];
+                }
+            }
+            barrier();
+
+            if (p.tap_enable == 2u) {
+                for (uint lblk = grp; lblk < 104u; lblk += 16u) {
+                    const float v = s_tap_half[(lblk << 5u) + lane];
+                    float amax = abs(v);
+                    amax = max(amax, subgroupShuffleXor(amax, 16u));
+                    amax = max(amax, subgroupShuffleXor(amax,  8u));
+                    amax = max(amax, subgroupShuffleXor(amax,  4u));
+                    amax = max(amax, subgroupShuffleXor(amax,  2u));
+                    amax = max(amax, subgroupShuffleXor(amax,  1u));
+
+                    const bool  valid  = (amax > 0.0f) && !isnan(amax) && !isinf(amax);
+                    float       rcp_a  = valid ? (1.0f / amax) : 0.0f;
+                    rcp_a              = valid ? fma(fma(-amax, rcp_a, 1.0f), rcp_a, rcp_a) : 0.0f;
+                    const float d      = valid ? (amax * (1.0f / 32767.0f)) : 0.0f;
+                    const float id     = valid ? (32767.0f * rcp_a) : 0.0f;
+                    const int   q      = valid ? clamp(int(roundEven(v * id)), -32767, 32767) : 0;
+                    const int   q_mate = subgroupShuffleXor(q, 1u);
+
+                    const uint blk    = half_idx * 104u + lblk;
+                    const uint u_base = p.tap_off + col * 3536u + blk * 17u;
+                    if (lane == 0u) {
+                        data_tap_u[u_base] = floatBitsToUint(d);
+                    }
+                    if ((lane & 1u) == 0u) {
+                        data_tap_u[u_base + 1u + (lane >> 1u)] =
+                            (uint(q) & 0xFFFFu) | ((uint(q_mate) & 0xFFFFu) << 16u);
+                    }
+                }
+            } else {
+                const uint hslot = p.tap_enable - 3u;
+                for (uint lblk = grp; lblk < 104u; lblk += 16u) {
+                    const float v = s_tap_half[(lblk << 5u) + lane];
+                    float amax = abs(v);
+                    amax = max(amax, subgroupShuffleXor(amax, 16u));
+                    amax = max(amax, subgroupShuffleXor(amax,  8u));
+                    amax = max(amax, subgroupShuffleXor(amax,  4u));
+                    amax = max(amax, subgroupShuffleXor(amax,  2u));
+                    amax = max(amax, subgroupShuffleXor(amax,  1u));
+
+                    const bool  valid   = (amax > 0.0f) && !isnan(amax) && !isinf(amax);
+                    const uint  d_pk    = valid ? packHalf2x16(vec2(amax * (1.0f / 7.0f), 0.0f)) : 0u;
+                    const float d_rd    = unpackHalf2x16(d_pk).x;
+                    float       rcp_d   = (valid && d_rd > 0.0f) ? (1.0f / d_rd) : (valid ? (7.0f / amax) : 0.0f);
+                    if (valid && d_rd > 0.0f) {
+                        rcp_d = fma(fma(-d_rd, rcp_d, 1.0f), rcp_d, rcp_d);
+                    }
+                    const float id      = rcp_d;
+                    const uint  q       = valid ? uint(clamp(int(roundEven(v * id)) + 8, 0, 15)) : 0u;
+                    const uint  q_hi16  = subgroupShuffleXor(q, 16u);
+                    const uint  qb      = q | (q_hi16 << 4u);
+                    const uint  qb_next = subgroupShuffleXor(qb, 1u);
+
+                    const uint blk      = half_idx * 104u + lblk;
+                    const uint h16_base = (p.tap_off << 1u) + col * 5616u + hslot * 1872u + blk * 9u;
+                    if (lane == 0u) {
+                        data_tap16[h16_base] = uint16_t(d_pk & 0xFFFFu);
+                    }
+                    if (lane < 16u && (lane & 1u) == 0u) {
+                        data_tap16[h16_base + 1u + (lane >> 1u)] = uint16_t(qb | (qb_next << 8u));
+                    }
+                }
+            }
+        }
     }
 }

@@ -124,6 +124,8 @@ struct GlimmerHeadTapState {
     uint32_t head_n_layer = 28u;
     std::atomic<bool> active{false};
     std::atomic<bool> want_dflash_taps{false};
+    std::atomic<bool> want_wire_pack{false};
+    bool wire_packed_decode = false;
     std::array<uint32_t, 4> captured_cols{0u, 0u, 0u, 0u};
     uint32_t captured_mask = 0u;
     uint32_t staged_mask = 0u;
@@ -333,16 +335,36 @@ static inline void qwen_glim_prepare_pnpf_direct_tap(
             else if (il == 25 && 25 < boundary_il) hslot = 2;
         }
         if (hslot >= 0) {
-            const size_t copy_sz = size_t(n_cols) * kHeadTapColBytes;
-            const size_t dst_off = size_t(hslot) * kHeadTapSlotBytes;
-            if (*out_tap_enable == 0u && dst_off + copy_sz <= g_glim_head_tap.capture_buf->size) {
-                *out_tap_sb      = { g_glim_head_tap.capture_buf, 0u, g_glim_head_tap.capture_buf->size };
-                *out_tap_enable  = 1u;
-                *out_tap_f32_off = static_cast<uint32_t>(dst_off / sizeof(float));
-                g_glim_head_tap.captured_cols[size_t(hslot)] = n_cols;
-                g_glim_head_tap.captured_mask |= (1u << uint32_t(hslot));
+            const bool use_gpu_wire_pack =
+                (*out_tap_enable == 0u) &&
+                (n_cols <= 16u) &&
+                (g_glim_head_tap.head_n_layer >= 26u) &&
+                g_glim_head_tap.want_wire_pack.load(std::memory_order_relaxed);
+            if (use_gpu_wire_pack) {
+                // Plan D: Pack boundary x27 -> Q16_0 in slot 3 (14,144 B/col) and [tap1, tap13, tap25]
+                // -> column-interleaved Q4_0 in slot 0 (11,232 B/col) directly inside ps5_glim_pnp.comp!
+                const size_t dst_off = (hslot == 3) ? (3ull * kHeadTapSlotBytes) : 0ull;
+                const size_t req_sz  = (hslot == 3) ? (size_t(n_cols) * 14144ull) : (size_t(n_cols) * 11232ull);
+                if (dst_off + req_sz <= g_glim_head_tap.capture_buf->size) {
+                    *out_tap_sb      = { g_glim_head_tap.capture_buf, 0u, g_glim_head_tap.capture_buf->size };
+                    *out_tap_enable  = (hslot == 3) ? 2u : (3u + uint32_t(hslot));
+                    *out_tap_f32_off = static_cast<uint32_t>(dst_off / sizeof(float));
+                    g_glim_head_tap.captured_cols[size_t(hslot)] = n_cols;
+                    g_glim_head_tap.captured_mask |= (1u << uint32_t(hslot));
+                    g_glim_head_tap.wire_packed_decode = true;
+                }
             } else {
-                *out_flush_flags |= (4u | (uint32_t(hslot) << 8u));
+                const size_t copy_sz = size_t(n_cols) * kHeadTapColBytes;
+                const size_t dst_off = size_t(hslot) * kHeadTapSlotBytes;
+                if (*out_tap_enable == 0u && dst_off + copy_sz <= g_glim_head_tap.capture_buf->size) {
+                    *out_tap_sb      = { g_glim_head_tap.capture_buf, 0u, g_glim_head_tap.capture_buf->size };
+                    *out_tap_enable  = 1u;
+                    *out_tap_f32_off = static_cast<uint32_t>(dst_off / sizeof(float));
+                    g_glim_head_tap.captured_cols[size_t(hslot)] = n_cols;
+                    g_glim_head_tap.captured_mask |= (1u << uint32_t(hslot));
+                } else {
+                    *out_flush_flags |= (4u | (uint32_t(hslot) << 8u));
+                }
             }
         }
         if (il == boundary_il && g_glim_head_tap.captured_mask != 0u) {
@@ -485,12 +507,13 @@ static void qwen_df2_dispatch_iq4_matmul(
     vk_pipeline * pipe_ptr = nullptr;
     if (use_gemm) {
         pipe_ptr = (n_cols <= 96u) ? &g_qwen_gdn_pipes.glim_gemm_m_iq4_xs : &g_qwen_gdn_pipes.glim_gemm_iq4_xs;
-    } else if (n_cols <= 5u || multi_c4) {
+    } else if (n_cols <= 6u || multi_c4) {
         pipe_ptr = (n_cols == 1u) ? &g_qwen_gdn_pipes.glim_mmv_iq4_xs_c1
                                   : ((n_cols == 2u) ? &g_qwen_gdn_pipes.glim_mmv_iq4_xs_c2
                                                     : ((n_cols == 3u) ? &g_qwen_gdn_pipes.glim_mmv_iq4_xs_c3
                                                                       : ((n_cols == 4u || multi_c4) ? &g_qwen_gdn_pipes.glim_mmv_iq4_xs_c4
-                                                                                                    : &g_qwen_gdn_pipes.glim_mmv_iq4_xs_c5)));
+                                                                                                    : ((n_cols == 5u) ? &g_qwen_gdn_pipes.glim_mmv_iq4_xs_c5
+                                                                                                                      : &g_qwen_gdn_pipes.glim_mmv_iq4_xs_c6))));
     } else if (n_cols <= 8u) {
         pipe_ptr = &g_qwen_gdn_pipes.glim_mmv_iq4_xs_c8;
     } else {
@@ -558,9 +581,67 @@ extern "C" __attribute__((visibility("default"))) void qwen_glim_head_tap_arm(
         g_glim_head_tap.captured_mask = 0u;
         g_glim_head_tap.staged_mask = 0u;
         g_glim_head_tap.captured_cols = {0u, 0u, 0u, 0u};
+        g_glim_head_tap.wire_packed_decode = false;
     }
+    g_glim_head_tap.want_wire_pack.store(false, std::memory_order_release);
     g_glim_head_tap.want_dflash_taps.store(want_dflash_taps, std::memory_order_release);
     g_glim_head_tap.active.store(active, std::memory_order_release);
+}
+
+extern "C" __attribute__((visibility("default"))) void qwen_glim_head_tap_arm_decode_wire(
+    bool active, bool want_dflash_taps) noexcept
+{
+    if (active) {
+        g_glim_head_tap.captured_mask = 0u;
+        g_glim_head_tap.staged_mask = 0u;
+        g_glim_head_tap.captured_cols = {0u, 0u, 0u, 0u};
+        g_glim_head_tap.wire_packed_decode = false;
+    }
+    g_glim_head_tap.want_wire_pack.store(active, std::memory_order_release);
+    g_glim_head_tap.want_dflash_taps.store(want_dflash_taps, std::memory_order_release);
+    g_glim_head_tap.active.store(active, std::memory_order_release);
+}
+
+extern "C" __attribute__((visibility("default"))) bool qwen_glim_head_tap_copy_wire_packets(
+    uint32_t expected_cols,
+    bool want_taps,
+    uint8_t * dst_x27_q16,
+    uint8_t * dst_taps_q4) noexcept
+{
+    if (!g_glim_head_tap.initialized || !g_glim_head_tap.wire_packed_decode ||
+        expected_cols == 0u || expected_cols > 16u || !dst_x27_q16 ||
+        !g_glim_head_tap.capture_buf || !g_glim_head_tap.capture_buf->ptr) {
+        return false;
+    }
+    if ((g_glim_head_tap.captured_mask & (1u << 3u)) == 0u ||
+        g_glim_head_tap.captured_cols[3] != expected_cols) {
+        return false;
+    }
+    if (want_taps) {
+        if (!dst_taps_q4 || (g_glim_head_tap.captured_mask & 7u) != 7u ||
+            g_glim_head_tap.captured_cols[0] != expected_cols ||
+            g_glim_head_tap.captured_cols[1] != expected_cols ||
+            g_glim_head_tap.captured_cols[2] != expected_cols) {
+            return false;
+        }
+    }
+    _mm_mfence();
+    const uint8_t * base = static_cast<const uint8_t *>(g_glim_head_tap.capture_buf->ptr);
+    qwen_wc_stream_copy_span(
+        dst_x27_q16,
+        base,
+        3ull * kHeadTapSlotBytes,
+        size_t(expected_cols) * 14144ull,
+        kHeadTapBufBytes);
+    if (want_taps && dst_taps_q4) {
+        qwen_wc_stream_copy_span(
+            dst_taps_q4,
+            base,
+            0ull,
+            size_t(expected_cols) * 11232ull,
+            kHeadTapBufBytes);
+    }
+    return true;
 }
 
 extern "C" __attribute__((visibility("default"))) const float * qwen_glim_head_tap_slot_ptr(
@@ -1150,7 +1231,7 @@ static bool qwen_glim_dflash2_inject_kv_impl(
     const vk_subbuffer b_kv    = { df.kv_buf, 0u, df.kv_buf->size };
 
     constexpr uint32_t kSubMax = 32u;
-    const bool gpu_direct_taps = (!host_taps_5x6656 && global_base <= 0);
+    const bool gpu_direct_tail_slots = (!host_taps_5x6656 && bool(df.tail_tap_buf));
     for (uint32_t off = 0u; off < n_tok; off += kSubMax) {
         const uint32_t m = std::min<uint32_t>(kSubMax, n_tok - off);
         if (host_taps_5x6656) {
@@ -1160,27 +1241,16 @@ static bool qwen_glim_dflash2_inject_kv_impl(
                 host_taps_5x6656 + size_t(off) * 33280ull,
                 size_t(m) * 33280ull * sizeof(float));
             _mm_sfence();
-        } else if (!gpu_direct_taps) {
+        } else if (global_base > 0) {
+            // Plan B: Stage only Head taps (s < global_base) from L1/L2-cached CPU RAM;
+            // Tail taps [x_37, x_49] stay in GDDR6 and are copied via GPU cmd.copyBuffer (0 CPU WC reads!).
             float * cat_dst = work_f32 + kDf2WorkTapCatF32;
-            alignas(32) float tap_wc_stage[6656];
-            const size_t tail_buf_cap = df.tail_tap_buf->size;
             for (uint32_t c = 0u; c < m; ++c) {
-                const uint32_t src_col = col_indices ? col_indices[off + c] : (tail_col_offset + off + c);
                 float * col_dst = cat_dst + size_t(c) * 33280ull;
                 for (uint32_t s = 0u; s < 5u; ++s) {
                     if (kGlobalTaps[s] < global_base) {
                         const float * src_s = head_taps_3x6656 + size_t(off + c) * 19968ull + size_t(s) * 6656ull;
                         std::memcpy(col_dst + size_t(s) * 6656ull, src_s, 6656ull * sizeof(float));
-                    } else {
-                        const size_t byte_off =
-                            (size_t(s) * kHeadTapMaxCols + size_t(src_col)) * kHeadTapColBytes;
-                        qwen_wc_stream_copy_span(
-                            reinterpret_cast<uint8_t *>(tap_wc_stage),
-                            reinterpret_cast<const uint8_t *>(tail_f32),
-                            byte_off,
-                            kHeadTapColBytes,
-                            tail_buf_cap);
-                        std::memcpy(col_dst + size_t(s) * 6656ull, tap_wc_stage, kHeadTapColBytes);
                     }
                 }
             }
@@ -1206,7 +1276,7 @@ static bool qwen_glim_dflash2_inject_kv_impl(
             ggml_vk_ctx_begin(dev, subctx);
             vk::CommandBuffer & cmd = subctx->s->buffer->buf;
 
-            if (gpu_direct_taps) {
+            if (gpu_direct_tail_slots) {
                 vk::MemoryBarrier mb_tr_pre(
                     vk::AccessFlagBits::eShaderWrite | vk::AccessFlagBits::eTransferWrite,
                     vk::AccessFlagBits::eTransferRead);
@@ -1221,18 +1291,28 @@ static bool qwen_glim_dflash2_inject_kv_impl(
                     const uint32_t src_col = col_indices ? col_indices[off + c] : (tail_col_offset + off + c);
                     const size_t dst_col_off = dst_cat_base + size_t(c) * 33280ull * sizeof(float);
                     for (uint32_t s = 0u; s < 5u; ++s) {
-                        const size_t src_off =
-                            size_t(s) * kTailTapSlotBytes + size_t(src_col) * kHeadTapColBytes;
-                        copy_regs[n_reg++] = vk::BufferCopy(
-                            src_off,
-                            dst_col_off + size_t(s) * kHeadTapColBytes,
-                            kHeadTapColBytes);
+                        if (kGlobalTaps[s] >= global_base) {
+                            const size_t src_off =
+                                size_t(s) * kTailTapSlotBytes + size_t(src_col) * kHeadTapColBytes;
+                            copy_regs[n_reg++] = vk::BufferCopy(
+                                src_off,
+                                dst_col_off + size_t(s) * kHeadTapColBytes,
+                                kHeadTapColBytes);
+                        }
                     }
                 }
-                cmd.copyBuffer(df.tail_tap_buf->buffer, df.work_buf->buffer, n_reg, copy_regs);
-                vk::MemoryBarrier mb_dma(vk::AccessFlagBits::eTransferWrite, vk::AccessFlagBits::eShaderRead);
+                if (n_reg > 0u) {
+                    cmd.copyBuffer(df.tail_tap_buf->buffer, df.work_buf->buffer, n_reg, copy_regs);
+                }
+                const vk::AccessFlags src_acc = (global_base > 0)
+                    ? (vk::AccessFlagBits::eHostWrite | vk::AccessFlagBits::eTransferWrite)
+                    : vk::AccessFlagBits::eTransferWrite;
+                const vk::PipelineStageFlags src_stg = (global_base > 0)
+                    ? (vk::PipelineStageFlagBits::eHost | vk::PipelineStageFlagBits::eTransfer)
+                    : vk::PipelineStageFlagBits::eTransfer;
+                vk::MemoryBarrier mb_dma(src_acc, vk::AccessFlagBits::eShaderRead);
                 cmd.pipelineBarrier(
-                    vk::PipelineStageFlagBits::eTransfer,
+                    src_stg,
                     vk::PipelineStageFlagBits::eComputeShader,
                     {}, { mb_dma }, {}, {});
             } else {
@@ -1552,8 +1632,19 @@ extern "C" __attribute__((visibility("default"))) bool qwen_glim_dflash2_read_co
     return true;
 }
 
+struct DFlash2FusedInjectArgs {
+    int32_t          pos_base;
+    uint32_t         n_tok;
+    const float *    head_taps_3x6656;
+    uint32_t         tail_col_offset;
+    const uint32_t * col_indices;
+    bool *           out_inject_ok;
+};
+
 // Run 5-Layer DFlash-2 Block-Diffusion from `anchor_tok_id` at `anchor_pos` (`B = clamp(block_len, 2, 16)`),
 // returning 0..(B - 1) greedy candidate-selector-walked draft token IDs in `out_draft_ids`.
+// When `fused_inj` is provided (`1 <= n_tok <= 16`), fuses `inject_kv` + `draft_block` into ONE single Vulkan
+// CommandBuffer submission + ONE `waitForFences` roundtrip!
 static uint32_t qwen_glim_dflash2_draft_block_impl(
     int32_t anchor_tok_id,
     int32_t anchor_pos,
@@ -1563,10 +1654,14 @@ static uint32_t qwen_glim_dflash2_draft_block_impl(
     int32_t * out_cands9,
     const int32_t * lattice_query9 = nullptr,
     int32_t * out_lattice4x21 = nullptr,
-    uint32_t * inout_n_emit = nullptr) noexcept
+    uint32_t * inout_n_emit = nullptr,
+    const DFlash2FusedInjectArgs * fused_inj = nullptr) noexcept
 {
     std::lock_guard<std::mutex> lk(g_glim_dflash2.mtx);
     auto & df = g_glim_dflash2;
+    if (fused_inj && fused_inj->out_inject_ok) {
+        *fused_inj->out_inject_ok = false;
+    }
     if (out_cands9) {
         for (uint32_t i = 0u; i < 9u; ++i) out_cands9[i] = -1;
     }
@@ -1581,7 +1676,34 @@ static uint32_t qwen_glim_dflash2_draft_block_impl(
         (block_len & 0xFFu) < 2u || (!out_draft_ids && !exact_kv_lattice_mode)) {
         return 0u;
     }
-    if (df.kv_max_pos < df.kv_min_pos) {
+    static constexpr int kGlobalTapsFused[5] = {1, 13, 25, 37, 49};
+    const int global_base_inj = (df.target_n_layer < 52u) ? (52 - int(df.target_n_layer)) : 0;
+    const bool do_fused_inj = (fused_inj != nullptr);
+    if (do_fused_inj) {
+        if (exact_kv_lattice_mode || fused_inj->pos_base < 0 ||
+            fused_inj->n_tok == 0u || fused_inj->n_tok > 16u || !df.tail_tap_buf) {
+            return 0u;
+        }
+        uint32_t max_req_col = 0u;
+        if (fused_inj->col_indices) {
+            for (uint32_t i = 0u; i < fused_inj->n_tok; ++i) {
+                if (fused_inj->col_indices[i] >= kHeadTapMaxCols) return 0u;
+                max_req_col = std::max<uint32_t>(max_req_col, fused_inj->col_indices[i] + 1u);
+            }
+        } else {
+            if (fused_inj->tail_col_offset + fused_inj->n_tok > kHeadTapMaxCols) return 0u;
+            max_req_col = fused_inj->tail_col_offset + fused_inj->n_tok;
+        }
+        uint32_t req_tail_mask = 0u;
+        for (uint32_t s = 0u; s < 5u; ++s) {
+            if (kGlobalTapsFused[s] >= global_base_inj) {
+                req_tail_mask |= (1u << s);
+                if (df.tail_captured_cols[s] < max_req_col) return 0u;
+            }
+        }
+        if ((df.tail_captured_mask & req_tail_mask) != req_tail_mask) return 0u;
+        if (df.target_n_layer < 52u && !fused_inj->head_taps_3x6656) return 0u;
+    } else if (df.kv_max_pos < df.kv_min_pos) {
         return 0u;
     }
     const uint32_t raw_b           = block_len & 0xFFu;
@@ -1621,8 +1743,22 @@ static uint32_t qwen_glim_dflash2_draft_block_impl(
     float * work_f32 = static_cast<float *>(df.work_buf->ptr);
     if (!work_f32) return 0u;
 
-    // 1. Build block input embeddings `[unmasked_prefix_embds..., MASK_embd x K]` (NO embd_norm per dflash.cpp:531!)
-    float * inpl_dst = work_f32 + kDf2WorkInpLF32;
+    // 1. Stage optional fused inject_kv Head taps into `kDf2WorkTapCatF32` AND draft block input embeddings
+    //    `[unmasked_prefix_embds..., MASK_embd x K]` into `kDf2WorkInpLF32` (or second half `+16*6656` when fused!).
+    if (do_fused_inj && global_base_inj > 0) {
+        float * cat_dst = work_f32 + kDf2WorkTapCatF32;
+        for (uint32_t c = 0u; c < fused_inj->n_tok; ++c) {
+            float * col_dst = cat_dst + size_t(c) * 33280ull;
+            for (uint32_t s = 0u; s < 5u; ++s) {
+                if (kGlobalTapsFused[s] < global_base_inj) {
+                    const float * src_s = fused_inj->head_taps_3x6656 + size_t(c) * 19968ull + size_t(s) * 6656ull;
+                    std::memcpy(col_dst + size_t(s) * 6656ull, src_s, 6656ull * sizeof(float));
+                }
+            }
+        }
+    }
+    const uint32_t inpl_stage_f32_off = do_fused_inj ? (kDf2WorkInpLF32 + 16u * 6656u) : kDf2WorkInpLF32;
+    float * inpl_dst = work_f32 + inpl_stage_f32_off;
     if (!qwen_df2_read_anchor_embd_f32_unlocked(anchor_tok_id, inpl_dst)) {
         return 0u;
     }
@@ -1660,8 +1796,23 @@ static uint32_t qwen_glim_dflash2_draft_block_impl(
         return 0u;
     }
 
-    const int32_t eff_max_kv = std::min<int32_t>(df.kv_max_pos, anchor_pos - 1);
-    const int32_t eff_min_kv = std::max<int32_t>(df.kv_min_pos, anchor_pos - 2047);
+    int32_t next_kv_min = df.kv_min_pos;
+    int32_t next_kv_max = df.kv_max_pos;
+    if (do_fused_inj) {
+        const int32_t end_pos = fused_inj->pos_base + int32_t(fused_inj->n_tok) - 1;
+        if (next_kv_max < next_kv_min) {
+            next_kv_min = fused_inj->pos_base;
+            next_kv_max = end_pos;
+        } else {
+            if (fused_inj->pos_base < next_kv_min) next_kv_min = fused_inj->pos_base;
+            if (end_pos > next_kv_max)             next_kv_max = end_pos;
+        }
+        if (next_kv_max - next_kv_min >= 2500) {
+            next_kv_min = next_kv_max - 2499;
+        }
+    }
+    const int32_t eff_max_kv = std::min<int32_t>(next_kv_max, anchor_pos - 1);
+    const int32_t eff_min_kv = std::max<int32_t>(next_kv_min, anchor_pos - 2047);
     const uint32_t req_tag   = (df.req_gen & 0xFFFu) << 20u;
     const bool use_gpu_pairwise =
         !exact_kv_lattice_mode &&
@@ -1691,13 +1842,6 @@ static uint32_t qwen_glim_dflash2_draft_block_impl(
         ggml_vk_ctx_begin(dev, subctx);
         vk::CommandBuffer & cmd = subctx->s->buffer->buf;
 
-        {
-            vk::MemoryBarrier mb_h(vk::AccessFlagBits::eHostWrite, vk::AccessFlagBits::eShaderRead);
-            cmd.pipelineBarrier(
-                vk::PipelineStageFlagBits::eHost,
-                vk::PipelineStageFlagBits::eComputeShader,
-                {}, { mb_h }, {}, {});
-        }
         auto barrier_cs = [&]() {
             vk::MemoryBarrier mb(
                 vk::AccessFlagBits::eShaderWrite,
@@ -1712,9 +1856,133 @@ static uint32_t qwen_glim_dflash2_draft_block_impl(
                 ctx, p, 1u);
         };
         _Z37ggml_pipeline_request_descriptor_setsP23ggml_backend_vk_contextRNSt3__110shared_ptrI18vk_pipeline_structEEj(
-            ctx, g_qwen_gdn_pipes.glim_dflash2_ops, 50u);
+            ctx, g_qwen_gdn_pipes.glim_dflash2_ops, do_fused_inj ? 58u : 50u);
         _Z37ggml_pipeline_request_descriptor_setsP23ggml_backend_vk_contextRNSt3__110shared_ptrI18vk_pipeline_structEEj(
             ctx, g_qwen_gdn_pipes.glim_dflash2_attn, 5u);
+
+        if (do_fused_inj) {
+            const uint32_t m_inj = fused_inj->n_tok;
+            vk::MemoryBarrier mb_tr_pre(
+                vk::AccessFlagBits::eShaderWrite | vk::AccessFlagBits::eTransferWrite,
+                vk::AccessFlagBits::eTransferRead);
+            cmd.pipelineBarrier(
+                vk::PipelineStageFlagBits::eComputeShader | vk::PipelineStageFlagBits::eTransfer,
+                vk::PipelineStageFlagBits::eTransfer,
+                {}, { mb_tr_pre }, {}, {});
+            vk::BufferCopy copy_regs[5u * 16u];
+            uint32_t n_reg = 0u;
+            const size_t dst_cat_base = size_t(kDf2WorkTapCatF32) * sizeof(float);
+            for (uint32_t c = 0u; c < m_inj; ++c) {
+                const uint32_t src_col = fused_inj->col_indices ? fused_inj->col_indices[c] : (fused_inj->tail_col_offset + c);
+                const size_t dst_col_off = dst_cat_base + size_t(c) * 33280ull * sizeof(float);
+                for (uint32_t s = 0u; s < 5u; ++s) {
+                    if (kGlobalTapsFused[s] >= global_base_inj) {
+                        const size_t src_off = size_t(s) * kTailTapSlotBytes + size_t(src_col) * kHeadTapColBytes;
+                        copy_regs[n_reg++] = vk::BufferCopy(
+                            src_off,
+                            dst_col_off + size_t(s) * kHeadTapColBytes,
+                            kHeadTapColBytes);
+                    }
+                }
+            }
+            if (n_reg > 0u) {
+                cmd.copyBuffer(df.tail_tap_buf->buffer, df.work_buf->buffer, n_reg, copy_regs);
+            }
+            vk::MemoryBarrier mb_ht(
+                vk::AccessFlagBits::eHostWrite | vk::AccessFlagBits::eTransferWrite,
+                vk::AccessFlagBits::eShaderRead);
+            cmd.pipelineBarrier(
+                vk::PipelineStageFlagBits::eHost | vk::PipelineStageFlagBits::eTransfer,
+                vk::PipelineStageFlagBits::eComputeShader,
+                {}, { mb_ht }, {}, {});
+
+            qwen_df2_dispatch_iq4_matmul(
+                ctx, subctx, w_sub(0u), 33280u, 6656u,
+                b_work, kDf2WorkTapCatF32, 33280u,
+                b_work, kDf2WorkInpLF32, 6656u, m_inj);
+            barrier_cs();
+
+            {
+                QwenGlimDflash2OpsPushConstants pc_hn{
+                    0u, m_inj, 6656u, 0u,
+                    kDf2WorkInpLF32, w_u32_off(1u), 0u,
+                    kDf2WorkNormedF32, 0u, 0
+                };
+                ggml_vk_dispatch_pipeline(
+                    ctx, subctx, g_qwen_gdn_pipes.glim_dflash2_ops,
+                    { b_work, b_all_w, b_work, b_work }, pc_hn, { m_inj, 1u, 1u });
+                barrier_cs();
+            }
+
+            const uint32_t req_gen_bits = (df.req_gen & 0xFFFu) << 8u;
+            for (uint32_t il = 0u; il < 5u; ++il) {
+                const uint32_t lbase   = 4u + il * 15u;
+                const uint32_t k_off_l = kDf2WorkLogitsF32 + il * 65536u;
+                if (df.can_fuse_kv) {
+                    const vk_subbuffer w_kv{
+                        df.weight_bufs[df.slot_buf_idx[lbase + 4u]],
+                        df.slot_local_off[lbase + 4u],
+                        size_t(df.slots[lbase + 4u].nbytes + df.slots[lbase + 5u].nbytes)
+                    };
+                    qwen_df2_dispatch_iq4_matmul(
+                        ctx, subctx, w_kv, 6656u, 2048u,
+                        b_work, kDf2WorkNormedF32, 6656u,
+                        b_work, k_off_l, 2048u, m_inj);
+                } else {
+                    const uint32_t v_off_l = k_off_l + 32768u;
+                    qwen_df2_dispatch_iq4_matmul(
+                        ctx, subctx, w_sub(lbase + 4u), 6656u, 1024u,
+                        b_work, kDf2WorkNormedF32, 6656u,
+                        b_work, k_off_l, 1024u, m_inj);
+                    qwen_df2_dispatch_iq4_matmul(
+                        ctx, subctx, w_sub(lbase + 5u), 6656u, 1024u,
+                        b_work, kDf2WorkNormedF32, 6656u,
+                        b_work, v_off_l, 1024u, m_inj);
+                }
+            }
+            barrier_cs();
+            for (uint32_t il = 0u; il < 5u; ++il) {
+                const uint32_t lbase   = 4u + il * 15u;
+                const uint32_t k_off_l = kDf2WorkLogitsF32 + il * 65536u;
+                const uint32_t v_off_l = kDf2WorkLogitsF32 + il * 65536u + 32768u;
+                QwenGlimDflash2OpsPushConstants pc_kv{
+                    3u, m_inj, 0u,
+                    (df.can_fuse_kv ? 3u : 1u) | (il << 4u) | req_gen_bits,
+                    k_off_l, w_u32_off(lbase + 8u), v_off_l,
+                    0u, 0u,
+                    fused_inj->pos_base
+                };
+                ggml_vk_dispatch_pipeline(
+                    ctx, subctx, g_qwen_gdn_pipes.glim_dflash2_ops,
+                    { b_work, b_all_w, b_work, b_kv }, pc_kv, { 2u, m_inj, 1u });
+            }
+
+            vk::MemoryBarrier mb_pre_inpl(
+                vk::AccessFlagBits::eShaderRead | vk::AccessFlagBits::eShaderWrite,
+                vk::AccessFlagBits::eTransferRead | vk::AccessFlagBits::eTransferWrite);
+            cmd.pipelineBarrier(
+                vk::PipelineStageFlagBits::eComputeShader,
+                vk::PipelineStageFlagBits::eTransfer,
+                {}, { mb_pre_inpl }, {}, {});
+            vk::BufferCopy bc_inpl(
+                size_t(inpl_stage_f32_off) * sizeof(float),
+                size_t(kDf2WorkInpLF32) * sizeof(float),
+                size_t(B) * 6656ull * sizeof(float));
+            cmd.copyBuffer(df.work_buf->buffer, df.work_buf->buffer, { bc_inpl });
+            vk::MemoryBarrier mb_inj_done(
+                vk::AccessFlagBits::eShaderWrite | vk::AccessFlagBits::eTransferWrite,
+                vk::AccessFlagBits::eShaderRead | vk::AccessFlagBits::eShaderWrite);
+            cmd.pipelineBarrier(
+                vk::PipelineStageFlagBits::eComputeShader | vk::PipelineStageFlagBits::eTransfer,
+                vk::PipelineStageFlagBits::eComputeShader,
+                {}, { mb_inj_done }, {}, {});
+        } else {
+            vk::MemoryBarrier mb_h(vk::AccessFlagBits::eHostWrite, vk::AccessFlagBits::eShaderRead);
+            cmd.pipelineBarrier(
+                vk::PipelineStageFlagBits::eHost,
+                vk::PipelineStageFlagBits::eComputeShader,
+                {}, { mb_h }, {}, {});
+        }
 
         // Initial Layer 0 input_layernorm(inpL) -> kDf2WorkNormedF32
         {
@@ -1883,8 +2151,9 @@ static uint32_t qwen_glim_dflash2_draft_block_impl(
                                                              : ((B == 3u) ? g_qwen_gdn_pipes.glim_fgu_iq4_xs_c3
                                                                           : ((B == 4u || fgu_multi_c4) ? g_qwen_gdn_pipes.glim_fgu_iq4_xs_c4
                                                                                                        : ((B == 5u) ? g_qwen_gdn_pipes.glim_fgu_iq4_xs_c5
-                                                                                                                    : ((B <= 8u) ? g_qwen_gdn_pipes.glim_fgu_iq4_xs_c8
-                                                                                                                                 : g_qwen_gdn_pipes.glim_fgu_iq4_xs_c12)))));
+                                                                                                                    : ((B == 6u) ? g_qwen_gdn_pipes.glim_fgu_iq4_xs_c6
+                                                                                                                                 : ((B <= 8u) ? g_qwen_gdn_pipes.glim_fgu_iq4_xs_c8
+                                                                                                                                              : g_qwen_gdn_pipes.glim_fgu_iq4_xs_c12))))));
                 req_ds(p_fgu);
                 QwenGlimMatVecPushConstants pc_fgu{
                     6656u, 19968u, B,
@@ -1940,7 +2209,7 @@ static uint32_t qwen_glim_dflash2_draft_block_impl(
         const uint32_t h_draft_off = kDf2WorkNormedF32 + n_unmasked * 6656u;
         {
             const bool out_is_q3     = df.vault_mode ? true : (df.target_output->type == GGML_TYPE_IQ3_XXS);
-            const bool lmh_c8        = (K >= 6u && K <= 8u);
+            const bool lmh_c8        = out_is_q3 ? (K >= 6u && K <= 8u) : (K >= 7u && K <= 8u);
             const bool lmh_c12       = (!out_is_q3 && K >= 9u && K <= 12u);
             const bool lmh_multi_c4  = (!lmh_c8 && !lmh_c12 && K >= 9u);
             const uint32_t lmh_blks  = lmh_multi_c4 ? ((K + 3u) >> 2u) : 1u;
@@ -1958,8 +2227,9 @@ static uint32_t qwen_glim_dflash2_draft_block_impl(
                                                : ((K == 3u) ? &g_qwen_gdn_pipes.glim_mmv_iq4_xs_c3
                                                             : ((K == 4u || lmh_multi_c4) ? &g_qwen_gdn_pipes.glim_mmv_iq4_xs_c4
                                                                                          : ((K == 5u) ? &g_qwen_gdn_pipes.glim_mmv_iq4_xs_c5
-                                                                                                      : (lmh_c8 ? &g_qwen_gdn_pipes.glim_mmv_iq4_xs_c8
-                                                                                                                : &g_qwen_gdn_pipes.glim_mmv_iq4_xs_c12)))));
+                                                                                                      : ((K == 6u) ? &g_qwen_gdn_pipes.glim_mmv_iq4_xs_c6
+                                                                                                                   : (lmh_c8 ? &g_qwen_gdn_pipes.glim_mmv_iq4_xs_c8
+                                                                                                                             : &g_qwen_gdn_pipes.glim_mmv_iq4_xs_c12))))));
             }
             req_ds(*p_lmh);
             QwenGlimMatVecPushConstants pc_lmh{
@@ -2064,6 +2334,15 @@ static uint32_t qwen_glim_dflash2_draft_block_impl(
 
     ctx->descriptor_set_idx = saved_ds_idx;
     ctx->pipeline_descriptor_set_requirements = saved_ds_req;
+    if (do_fused_inj) {
+        df.kv_min_pos = next_kv_min;
+        df.kv_max_pos = next_kv_max;
+        df.inject_calls.fetch_add(1u, std::memory_order_relaxed);
+        df.inject_tokens.fetch_add(fused_inj->n_tok, std::memory_order_relaxed);
+        if (fused_inj->out_inject_ok) {
+            *fused_inj->out_inject_ok = true;
+        }
+    }
     _mm_mfence();
 
     // 2. Pairwise Candidate-Selector Lattice Walk -> Linear OR Dynamic CTree-5 / Tree-8
@@ -2381,8 +2660,11 @@ static uint32_t qwen_glim_dflash2_draft_block_impl(
         return n_emit;
     }
 
+    // Keep tree verification within N_CP=2 `_c4` (`max_tot_draft = 3`, 4 total cols) for `B == 4`,
+    // and only cross into N_CP=3 `_c5/_c6` (`4..5` drafts) when `B >= 5` or `cap_draft` explicitly requests > 4 with high-mass tokens!
     const uint32_t max_tot_draft = tree8_mode
-        ? std::min<uint32_t>(7u, eff_draft_cap)
+        ? std::min<uint32_t>(7u, (B <= 4u) ? std::min<uint32_t>(3u, (cap_draft >= 1u) ? cap_draft : 3u)
+                                           : ((cap_draft >= 1u) ? cap_draft : (B - 1u)))
         : eff_draft_cap;
 
     struct ForkCand {
@@ -2436,7 +2718,8 @@ static uint32_t qwen_glim_dflash2_draft_block_impl(
              p1 >= 0.28f && p2 >= 0.15f &&
              (reach_p * p1) >= 0.22f && (reach_p * p2) >= 0.14f &&
              (p1 + p2) >= 0.56f);
-        if (step_p_min > 0.0f && p1 < step_p_min && !frontier_tree_split) {
+        if ((step_p_min > 0.0f && p1 < step_p_min && !frontier_tree_split) ||
+            (step >= 3u && (reach_p * p1) < 0.36f)) {
             if (out_cands9 && step == 0u && id1 >= 0 && n_divs < 8u) {
                 divs[n_divs++] = DivCand{ 0u, 0u, id1, p1 };
                 if (id2 >= 0 && id2 != id1 && n_divs < 8u) {
@@ -2454,11 +2737,18 @@ static uint32_t qwen_glim_dflash2_draft_block_impl(
             if (n_forks < 14u) {
                 forks[n_forks++] = ForkCand{ step, id2, f_mass + 1.0f, f_mass };
             }
+            if (step == 0u && id3 >= 0 && id3 != id1 && id3 != id2 && p3 >= 0.18f && n_forks < 14u) {
+                forks[n_forks++] = ForkCand{ 0u, id3, p3, p3 };
+            }
         } else {
             if (!remote_la_mode && tree8_mode && step <= 2u && id2 >= 0 && id2 != id1 &&
                 p2 >= 0.15f && (reach_p * p2) >= 0.14f && n_forks < 14u) {
                 const float f_mass = reach_p * p2;
                 forks[n_forks++] = ForkCand{ step, id2, f_mass, f_mass };
+            }
+            if (!remote_la_mode && tree8_mode && step == 0u &&
+                id3 >= 0 && id3 != id1 && id3 != id2 && p3 >= 0.18f && n_forks < 14u) {
+                forks[n_forks++] = ForkCand{ 0u, id3, p3, p3 };
             }
             if (out_cands9 && step <= 1u && id2 >= 0 && id2 != id1 && n_divs < 8u) {
                 divs[n_divs++] = DivCand{ 0u, step, id2, reach_p * p2 };
@@ -2560,7 +2850,7 @@ static uint32_t qwen_glim_dflash2_draft_block_impl(
     }
 
     uint32_t n_b = 0u, split_b = 0u;
-    const uint32_t n_c = 0u;
+    uint32_t n_c = 0u, split_c = 0u;
     int32_t rescue_b0 = -1;
     if (n_a > 0u && n_forks > 0u) {
         for (uint32_t i = 0u; i < n_forks; ++i) {
@@ -2572,34 +2862,79 @@ static uint32_t qwen_glim_dflash2_draft_block_impl(
                 }
             }
         }
-        // If Path A filled all `max_tot_draft` slots (`n_a == 4`), preempt the lowest-value tail token `a_buf[n_a - 1]`
-        // whenever an earlier root/mid fork `forks[0]` has strictly higher unconditional probability mass (`+0.04`).
+        // If Path A filled all `max_tot_draft` slots, preempt the lowest-value tail token `a_buf[n_a - 1]`
+        // whenever an earlier root/mid fork `forks[0]` has strictly higher unconditional probability mass (`+0.03`).
         if (n_a == max_tot_draft && n_a >= 2u && forks[0].step + 1u < n_a &&
             forks[0].tok >= 0 && forks[0].tok != a_buf[forks[0].step] &&
-            forks[0].raw_mass > a_mass[n_a - 1u] + 0.04f) {
+            forks[0].raw_mass > a_mass[n_a - 1u] + 0.03f) {
             --n_a;
             out_draft_ids[0] = static_cast<int32_t>(n_a);
             if (n_a < 7u) out_draft_ids[1u + n_a] = 0;
         }
-        if (n_a < max_tot_draft && forks[0].step < n_a && forks[0].tok >= 0 && forks[0].tok != a_buf[forks[0].step]) {
+        int32_t b0_placed = -1;
+        // Never cross from N_CP=2 (`n_cols <= 4`, i.e. `n_a <= 3`) into N_CP=3 (`n_cols >= 5`) for a low-mass side branch!
+        const uint32_t side_branch_cap = (forks[0].raw_mass >= 0.36f) ? max_tot_draft : std::min<uint32_t>(3u, max_tot_draft);
+        if (n_a < side_branch_cap && forks[0].step < n_a && forks[0].tok >= 0 && forks[0].tok != a_buf[forks[0].step]) {
             split_b = forks[0].step;
             const int32_t b0_id = forks[0].tok;
+            b0_placed = b0_id;
             out_draft_ids[8]  = static_cast<int32_t>(split_b);
             out_draft_ids[10] = b0_id;
             n_b = 1u;
-            if ((n_a + 2u <= max_tot_draft) && (split_b + 1u < K)) {
+
+            // Find best distinct candidate for Branch C (`seq_id = 2`) before deciding whether a lone
+            // remaining slot should go to `b[1]` vs `c[0]`.
+            int best_c_idx = -1;
+            for (uint32_t fi = 1u; fi < n_forks; ++fi) {
+                if (forks[fi].step < n_a && forks[fi].tok >= 0 &&
+                    forks[fi].raw_mass >= 0.18f &&
+                    forks[fi].tok != a_buf[forks[fi].step] &&
+                    !(forks[fi].step == split_b && forks[fi].tok == b0_id)) {
+                    best_c_idx = static_cast<int>(fi);
+                    break;
+                }
+            }
+            const float best_c_mass = (best_c_idx >= 0) ? forks[best_c_idx].raw_mass : 0.0f;
+
+            if ((n_a + 2u <= side_branch_cap) && (split_b + 1u < K)) {
                 int32_t b1_1 = -1, b1_2 = -1, b1_3 = -1;
                 float   bp1_1 = 0.0f, bp1_2 = 0.0f, bp1_3 = 0.0f;
                 if (eval_step_top3(split_b + 1u, b0_id, b1_1, bp1_1, b1_2, bp1_2, b1_3, bp1_3) &&
                     b1_1 >= 0 && bp1_1 >= 0.50f && (forks[0].raw_mass * bp1_1) >= 0.14f) {
-                    out_draft_ids[11] = b1_1;
-                    n_b = 2u;
+                    const float b1_mass = forks[0].raw_mass * bp1_1;
+                    if ((n_a + 3u <= side_branch_cap) || (b1_mass >= best_c_mass)) {
+                        out_draft_ids[11] = b1_1;
+                        n_b = 2u;
+                    }
                 }
             }
             out_draft_ids[9] = static_cast<int32_t>(n_b);
             if (split_b == 0u) {
                 rescue_b0 = b0_id;
                 if (root_p2_saved <= 0.0f) root_p2_saved = forks[0].raw_mass;
+            }
+        }
+
+        // Plan A (Dynamic CTree-6): Populate Branch C (`seq_id = 2`, 1 token `c0` at `split_c`) ONLY when
+        // a spare draft slot exists inside `side_branch_cap` AND `fc.raw_mass >= 0.18f`!
+        if (b0_placed >= 0 && (n_a + n_b) < side_branch_cap) {
+            int best_c_idx = -1;
+            for (uint32_t fi = 1u; fi < n_forks; ++fi) {
+                if (forks[fi].step < n_a && forks[fi].tok >= 0 &&
+                    forks[fi].raw_mass >= 0.18f &&
+                    forks[fi].tok != a_buf[forks[fi].step] &&
+                    !(forks[fi].step == split_b && forks[fi].tok == b0_placed)) {
+                    best_c_idx = static_cast<int>(fi);
+                    break;
+                }
+            }
+            if (best_c_idx >= 0) {
+                const ForkCand & fc = forks[best_c_idx];
+                split_c = fc.step;
+                n_c = 1u;
+                out_draft_ids[14] = static_cast<int32_t>(split_c);
+                out_draft_ids[15] = 1;
+                out_draft_ids[16] = fc.tok;
             }
         }
     }
@@ -2631,6 +2966,56 @@ extern "C" __attribute__((visibility("default"))) uint32_t qwen_glim_dflash2_dra
     float p_min,
     int32_t * out_tree18) noexcept
 {
+    return qwen_glim_dflash2_draft_block_impl(
+        anchor_tok_id,
+        anchor_pos,
+        block_len_and_cap | (1u << 16u),
+        p_min,
+        out_tree18,
+        nullptr);
+}
+
+extern "C" __attribute__((visibility("default"))) uint32_t qwen_glim_dflash2_inject_and_draft_tree8(
+    int32_t inject_pos_base,
+    uint32_t n_inject,
+    const float * head_taps_3x6656,
+    uint32_t tail_col_offset,
+    const uint32_t * col_indices,
+    int32_t anchor_tok_id,
+    int32_t anchor_pos,
+    uint32_t block_len_and_cap,
+    float p_min,
+    int32_t * out_tree18) noexcept
+{
+    if (n_inject >= 1u && n_inject <= 16u && inject_pos_base >= 0) {
+        bool inj_ok = false;
+        const DFlash2FusedInjectArgs fargs{
+            inject_pos_base,
+            n_inject,
+            head_taps_3x6656,
+            tail_col_offset,
+            col_indices,
+            &inj_ok
+        };
+        const uint32_t nd = qwen_glim_dflash2_draft_block_impl(
+            anchor_tok_id,
+            anchor_pos,
+            block_len_and_cap | (1u << 16u),
+            p_min,
+            out_tree18,
+            nullptr,
+            nullptr,
+            nullptr,
+            nullptr,
+            &fargs);
+        if (inj_ok) {
+            return nd;
+        }
+    }
+    if (n_inject > 0u) {
+        (void)qwen_glim_dflash2_inject_kv_impl(
+            inject_pos_base, n_inject, head_taps_3x6656, tail_col_offset, col_indices, nullptr);
+    }
     return qwen_glim_dflash2_draft_block_impl(
         anchor_tok_id,
         anchor_pos,

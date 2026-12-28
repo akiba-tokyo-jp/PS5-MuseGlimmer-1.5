@@ -333,25 +333,33 @@ void main() {
         }
 
         const uint j_lim = is_m4 ? 13u : 4u;
+        bool  need_rescan = true;
+        float my_best     = -1.0e30f;
+        uint  my_id       = 0xFFFFFFFFu;
+        uint  my_slot     = 0u;
         [[dont_unroll]] for (uint pick = 0u; pick < 16u; ++pick) {
-            float my_best = -1.0e30f;
-            uint  my_id   = 0xFFFFFFFFu;
-            uint  my_slot = 0u;
-            [[dont_unroll]] for (uint j = 0u; j < j_lim; ++j) {
-                if ((rem_mask & (1u << j)) != 0u) {
-                    const uint cid = is_m4 ? (gtid + (j << 14u)) : ids[j];
-                    if (vals[j] > my_best || (vals[j] == my_best && cid < my_id)) {
-                        my_best = vals[j];
-                        my_id   = cid;
-                        my_slot = j;
+            if (need_rescan) {
+                my_best = -1.0e30f;
+                my_id   = 0xFFFFFFFFu;
+                my_slot = 0u;
+                [[dont_unroll]] for (uint j = 0u; j < j_lim; ++j) {
+                    if ((rem_mask & (1u << j)) != 0u) {
+                        const uint cid = is_m4 ? (gtid + (j << 14u)) : ids[j];
+                        if (vals[j] > my_best || (vals[j] == my_best && cid < my_id)) {
+                            my_best = vals[j];
+                            my_id   = cid;
+                            my_slot = j;
+                        }
                     }
                 }
+                need_rescan = false;
             }
             float w_val;
             uint  w_id;
             reduce256_argmax(my_best, my_id, w_val, w_id);
             if (my_id == w_id && w_id != 0xFFFFFFFFu) {
                 rem_mask &= ~(1u << my_slot);
+                need_rescan = true;
             }
             if (tid == 0u) {
                 uint out_tok = w_id;

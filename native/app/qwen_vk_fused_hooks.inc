@@ -373,6 +373,7 @@ struct QwenGdnFusedPipelines {
     vk_pipeline glim_fgu_iq4_xs_c3;
     vk_pipeline glim_fgu_iq4_xs_c4;
     vk_pipeline glim_fgu_iq4_xs_c5;
+    vk_pipeline glim_fgu_iq4_xs_c6;
     vk_pipeline glim_fgu_iq4_xs_c8;
     vk_pipeline glim_fgu_iq4_xs_c12;
     vk_pipeline glim_qkvg_iq3_xxs_c1;
@@ -386,6 +387,7 @@ struct QwenGdnFusedPipelines {
     vk_pipeline glim_qkvg_iq4_xs_c3;
     vk_pipeline glim_qkvg_iq4_xs_c4;
     vk_pipeline glim_qkvg_iq4_xs_c5;
+    vk_pipeline glim_qkvg_iq4_xs_c6;
     vk_pipeline glim_qkvg_iq4_xs_c8;
     vk_pipeline glim_mmv_iq2_xs_c1;
     vk_pipeline glim_mmv_iq2_xs_c2;
@@ -404,6 +406,7 @@ struct QwenGdnFusedPipelines {
     vk_pipeline glim_mmv_iq4_xs_c3;
     vk_pipeline glim_mmv_iq4_xs_c4;
     vk_pipeline glim_mmv_iq4_xs_c5;
+    vk_pipeline glim_mmv_iq4_xs_c6;
     vk_pipeline glim_mmv_iq4_xs_c8;
     vk_pipeline glim_mmv_iq4_xs_c12;
     vk_pipeline glim_wog_iq2_xs_c1;
@@ -423,6 +426,7 @@ struct QwenGdnFusedPipelines {
     vk_pipeline glim_wog_iq4_xs_c3;
     vk_pipeline glim_wog_iq4_xs_c4;
     vk_pipeline glim_wog_iq4_xs_c5;
+    vk_pipeline glim_wog_iq4_xs_c6;
     vk_pipeline glim_wog_iq4_xs_c8;
     vk_pipeline glim_gemm_iq2_xs;
     vk_pipeline glim_gemm_iq2_s;
@@ -456,6 +460,7 @@ struct QwenGdnFusedPipelines {
     vk_pipeline glim_lmh_top2_iq4_xs_c3;
     vk_pipeline glim_lmh_top2_iq4_xs_c4;
     vk_pipeline glim_lmh_top2_iq4_xs_c5;
+    vk_pipeline glim_lmh_top2_iq4_xs_c6;
     vk_pipeline glim_lmh_top2_iq4_xs_c8;
     vk_pipeline glim_gqa16_fa;
 #endif
@@ -1118,6 +1123,9 @@ static void qwen_ensure_gdn_pipelines(ggml_backend_vk_context * ctx) {
         g_qwen_gdn_pipes.glim_fgu_iq4_xs_c5 = qwen_create_raw_spv_pipeline(
             dev, "qwen_ps5_glim_ffn_gu_iq4_xs_c5", qwen_ps5_glim_ffn_gu_iq4_xs_c5_spv, qwen_ps5_glim_ffn_gu_iq4_xs_c5_spv_bytes,
             4, sizeof(QwenGlimMatVecPushConstants), {16u, 1u, 1u}, true, sg);
+        g_qwen_gdn_pipes.glim_fgu_iq4_xs_c6 = qwen_create_raw_spv_pipeline(
+            dev, "qwen_ps5_glim_ffn_gu_iq4_xs_c6", qwen_ps5_glim_ffn_gu_iq4_xs_c6_spv, qwen_ps5_glim_ffn_gu_iq4_xs_c6_spv_bytes,
+            4, sizeof(QwenGlimMatVecPushConstants), {16u, 1u, 1u}, true, sg);
         g_qwen_gdn_pipes.glim_fgu_iq4_xs_c8 = qwen_create_raw_spv_pipeline(
             dev, "qwen_ps5_glim_ffn_gu_iq4_xs_c8", qwen_ps5_glim_ffn_gu_iq4_xs_c8_spv, qwen_ps5_glim_ffn_gu_iq4_xs_c8_spv_bytes,
             4, sizeof(QwenGlimMatVecPushConstants), {8u, 1u, 1u}, true, sg);
@@ -1156,6 +1164,9 @@ static void qwen_ensure_gdn_pipelines(ggml_backend_vk_context * ctx) {
             6, sizeof(QwenGlimQkvgPushConstants), {16u, 1u, 1u}, true, sg);
         g_qwen_gdn_pipes.glim_qkvg_iq4_xs_c5 = qwen_create_raw_spv_pipeline(
             dev, "qwen_ps5_glim_qkvg_iq4_xs_c5", qwen_ps5_glim_qkvg_iq4_xs_c5_spv, qwen_ps5_glim_qkvg_iq4_xs_c5_spv_bytes,
+            6, sizeof(QwenGlimQkvgPushConstants), {16u, 1u, 1u}, true, sg);
+        g_qwen_gdn_pipes.glim_qkvg_iq4_xs_c6 = qwen_create_raw_spv_pipeline(
+            dev, "qwen_ps5_glim_qkvg_iq4_xs_c6", qwen_ps5_glim_qkvg_iq4_xs_c6_spv, qwen_ps5_glim_qkvg_iq4_xs_c6_spv_bytes,
             6, sizeof(QwenGlimQkvgPushConstants), {16u, 1u, 1u}, true, sg);
         g_qwen_gdn_pipes.glim_qkvg_iq4_xs_c8 = qwen_create_raw_spv_pipeline(
             dev, "qwen_ps5_glim_qkvg_iq4_xs_c8", qwen_ps5_glim_qkvg_iq4_xs_c8_spv, qwen_ps5_glim_qkvg_iq4_xs_c8_spv_bytes,
@@ -1210,6 +1221,9 @@ static void qwen_ensure_gdn_pipelines(ggml_backend_vk_context * ctx) {
             3, sizeof(QwenGlimMatVecPushConstants), {16u, 1u, 1u}, true, sg);
         g_qwen_gdn_pipes.glim_mmv_iq4_xs_c5 = qwen_create_raw_spv_pipeline(
             dev, "qwen_ps5_glim_mmv_iq4_xs_c5", qwen_ps5_glim_mmv_iq4_xs_c5_spv, qwen_ps5_glim_mmv_iq4_xs_c5_spv_bytes,
+            3, sizeof(QwenGlimMatVecPushConstants), {16u, 1u, 1u}, true, sg);
+        g_qwen_gdn_pipes.glim_mmv_iq4_xs_c6 = qwen_create_raw_spv_pipeline(
+            dev, "qwen_ps5_glim_mmv_iq4_xs_c6", qwen_ps5_glim_mmv_iq4_xs_c6_spv, qwen_ps5_glim_mmv_iq4_xs_c6_spv_bytes,
             3, sizeof(QwenGlimMatVecPushConstants), {16u, 1u, 1u}, true, sg);
         g_qwen_gdn_pipes.glim_mmv_iq4_xs_c8 = qwen_create_raw_spv_pipeline(
             dev, "qwen_ps5_glim_mmv_iq4_xs_c8", qwen_ps5_glim_mmv_iq4_xs_c8_spv, qwen_ps5_glim_mmv_iq4_xs_c8_spv_bytes,
@@ -1267,6 +1281,9 @@ static void qwen_ensure_gdn_pipelines(ggml_backend_vk_context * ctx) {
             4, sizeof(QwenGlimWogPushConstants), {16u, 1u, 1u}, true, sg);
         g_qwen_gdn_pipes.glim_wog_iq4_xs_c5 = qwen_create_raw_spv_pipeline(
             dev, "qwen_ps5_glim_wog_iq4_xs_c5", qwen_ps5_glim_wog_iq4_xs_c5_spv, qwen_ps5_glim_wog_iq4_xs_c5_spv_bytes,
+            4, sizeof(QwenGlimWogPushConstants), {16u, 1u, 1u}, true, sg);
+        g_qwen_gdn_pipes.glim_wog_iq4_xs_c6 = qwen_create_raw_spv_pipeline(
+            dev, "qwen_ps5_glim_wog_iq4_xs_c6", qwen_ps5_glim_wog_iq4_xs_c6_spv, qwen_ps5_glim_wog_iq4_xs_c6_spv_bytes,
             4, sizeof(QwenGlimWogPushConstants), {16u, 1u, 1u}, true, sg);
         g_qwen_gdn_pipes.glim_wog_iq4_xs_c8 = qwen_create_raw_spv_pipeline(
             dev, "qwen_ps5_glim_wog_iq4_xs_c8", qwen_ps5_glim_wog_iq4_xs_c8_spv, qwen_ps5_glim_wog_iq4_xs_c8_spv_bytes,
@@ -1379,6 +1396,10 @@ static void qwen_ensure_gdn_pipelines(ggml_backend_vk_context * ctx) {
         g_qwen_gdn_pipes.glim_lmh_top2_iq4_xs_c5 = qwen_create_raw_spv_pipeline(
             dev, "qwen_ps5_glim_lmh_top2_iq4_xs_c5",
             qwen_ps5_glim_lmh_top2_iq4_xs_c5_spv, qwen_ps5_glim_lmh_top2_iq4_xs_c5_spv_bytes,
+            3, sizeof(QwenGlimMatVecPushConstants), {16u, 1u, 1u}, true, sg);
+        g_qwen_gdn_pipes.glim_lmh_top2_iq4_xs_c6 = qwen_create_raw_spv_pipeline(
+            dev, "qwen_ps5_glim_lmh_top2_iq4_xs_c6",
+            qwen_ps5_glim_lmh_top2_iq4_xs_c6_spv, qwen_ps5_glim_lmh_top2_iq4_xs_c6_spv_bytes,
             3, sizeof(QwenGlimMatVecPushConstants), {16u, 1u, 1u}, true, sg);
         g_qwen_gdn_pipes.glim_lmh_top2_iq4_xs_c8 = qwen_create_raw_spv_pipeline(
             dev, "qwen_ps5_glim_lmh_top2_iq4_xs_c8",
@@ -2037,8 +2058,9 @@ void __wrap__Z15ggml_vk_upscaleP23ggml_backend_vk_contextRNSt3__110shared_ptrI17
                                                 : ((n_cols == 3u) ? g_qwen_gdn_pipes.glim_fgu_iq4_xs_c3
                                                                   : ((n_cols == 4u || multi_c4) ? g_qwen_gdn_pipes.glim_fgu_iq4_xs_c4
                                                                                                 : ((n_cols == 5u) ? g_qwen_gdn_pipes.glim_fgu_iq4_xs_c5
-                                                                                                                  : (use_c8 ? g_qwen_gdn_pipes.glim_fgu_iq4_xs_c8
-                                                                                                                            : g_qwen_gdn_pipes.glim_fgu_iq4_xs_c12))))))
+                                                                                                                  : ((n_cols == 6u) ? g_qwen_gdn_pipes.glim_fgu_iq4_xs_c6
+                                                                                                                                    : (use_c8 ? g_qwen_gdn_pipes.glim_fgu_iq4_xs_c8
+                                                                                                                                              : g_qwen_gdn_pipes.glim_fgu_iq4_xs_c12)))))))
             : ((t_gate->type == GGML_TYPE_IQ2_S)
                 ? ((n_cols == 1u) ? g_qwen_gdn_pipes.glim_fgu_iq2_s_c1
                                   : ((n_cols == 2u) ? g_qwen_gdn_pipes.glim_fgu_iq2_s_c2
@@ -2115,7 +2137,8 @@ void __wrap__Z15ggml_vk_upscaleP23ggml_backend_vk_contextRNSt3__110shared_ptrI17
                               : ((n_cols == 2u) ? g_qwen_gdn_pipes.glim_qkvg_iq4_xs_c2
                                                 : ((n_cols == 3u) ? g_qwen_gdn_pipes.glim_qkvg_iq4_xs_c3
                                                                   : ((n_cols == 4u || multi_c4) ? g_qwen_gdn_pipes.glim_qkvg_iq4_xs_c4
-                                                                                                : (use_c8 ? g_qwen_gdn_pipes.glim_qkvg_iq4_xs_c8 : g_qwen_gdn_pipes.glim_qkvg_iq4_xs_c5)))))
+                                                                                                : ((n_cols == 5u) ? g_qwen_gdn_pipes.glim_qkvg_iq4_xs_c5
+                                                                                                                  : ((n_cols == 6u) ? g_qwen_gdn_pipes.glim_qkvg_iq4_xs_c6 : g_qwen_gdn_pipes.glim_qkvg_iq4_xs_c8))))))
             : ((n_cols == 1u) ? g_qwen_gdn_pipes.glim_qkvg_iq3_xxs_c1
                               : ((n_cols == 2u) ? g_qwen_gdn_pipes.glim_qkvg_iq3_xxs_c2
                                                 : ((n_cols == 3u) ? g_qwen_gdn_pipes.glim_qkvg_iq3_xxs_c3
@@ -2188,7 +2211,8 @@ void __wrap__Z15ggml_vk_upscaleP23ggml_backend_vk_contextRNSt3__110shared_ptrI17
                                       : ((n_cols == 2u) ? &g_qwen_gdn_pipes.glim_wog_iq4_xs_c2
                                                         : ((n_cols == 3u) ? &g_qwen_gdn_pipes.glim_wog_iq4_xs_c3
                                                                           : ((n_cols == 4u || multi_c4) ? &g_qwen_gdn_pipes.glim_wog_iq4_xs_c4
-                                                                                                        : (use_c8 ? &g_qwen_gdn_pipes.glim_wog_iq4_xs_c8 : &g_qwen_gdn_pipes.glim_wog_iq4_xs_c5))));
+                                                                                                        : ((n_cols == 5u) ? &g_qwen_gdn_pipes.glim_wog_iq4_xs_c5
+                                                                                                                          : ((n_cols == 6u) ? &g_qwen_gdn_pipes.glim_wog_iq4_xs_c6 : &g_qwen_gdn_pipes.glim_wog_iq4_xs_c8)))));
         }
         if (n_cols >= 2u) {
             g_qwen_glim_c3_dispatches.fetch_add(1, std::memory_order_relaxed);
@@ -2626,8 +2650,9 @@ void __wrap__Z15ggml_vk_mul_matP23ggml_backend_vk_contextRNSt3__110shared_ptrI17
                                                   : ((n_cols == 2u) ? &g_qwen_gdn_pipes.glim_lmh_top2_iq4_xs_c2
                                                                     : ((n_cols == 3u) ? &g_qwen_gdn_pipes.glim_lmh_top2_iq4_xs_c3
                                                                                       : ((n_cols == 4u) ? &g_qwen_gdn_pipes.glim_lmh_top2_iq4_xs_c4
-                                                                                                        : (can_single_c8 ? &g_qwen_gdn_pipes.glim_lmh_top2_iq4_xs_c8
-                                                                                                                         : &g_qwen_gdn_pipes.glim_lmh_top2_iq4_xs_c5))));
+                                                                                                        : ((n_cols == 5u) ? &g_qwen_gdn_pipes.glim_lmh_top2_iq4_xs_c5
+                                                                                                                          : ((n_cols == 6u) ? &g_qwen_gdn_pipes.glim_lmh_top2_iq4_xs_c6
+                                                                                                                                            : &g_qwen_gdn_pipes.glim_lmh_top2_iq4_xs_c8)))));
                     } else {
                         g_qwen_lmh_top2_tensor = nullptr;
                         pipe_ptr = (n_cols == 1u) ? &g_qwen_gdn_pipes.glim_mmv_iq4_xs_c1
@@ -2635,7 +2660,8 @@ void __wrap__Z15ggml_vk_mul_matP23ggml_backend_vk_contextRNSt3__110shared_ptrI17
                                                                     : ((n_cols == 3u) ? &g_qwen_gdn_pipes.glim_mmv_iq4_xs_c3
                                                                                       : ((n_cols == 4u || can_multi_c4) ? &g_qwen_gdn_pipes.glim_mmv_iq4_xs_c4
                                                                                                                         : ((n_cols == 5u) ? &g_qwen_gdn_pipes.glim_mmv_iq4_xs_c5
-                                                                                                                                          : (can_single_c8 ? &g_qwen_gdn_pipes.glim_mmv_iq4_xs_c8 : &g_qwen_gdn_pipes.glim_mmv_iq4_xs_c12)))));
+                                                                                                                                          : ((n_cols == 6u) ? &g_qwen_gdn_pipes.glim_mmv_iq4_xs_c6
+                                                                                                                                                            : (can_single_c8 ? &g_qwen_gdn_pipes.glim_mmv_iq4_xs_c8 : &g_qwen_gdn_pipes.glim_mmv_iq4_xs_c12))))));
                     }
                 }
                 if (n_cols >= 2u) {

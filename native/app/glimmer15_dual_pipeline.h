@@ -118,7 +118,7 @@ struct DualPipelineConfig {
     std::string   peer_host;
     int           peer_port            = 8089;
     bool          dflash2_enabled      = true;
-    std::uint32_t dflash2_block_tokens = 4u; // B in [2..16] (Dynamic CTree-5 + LDS IQ4NL LUT sweet spot: B=4, mv=4, p_min=0.48)
+    std::uint32_t dflash2_block_tokens = 4u; // B=4 (K=3 _c3 LM head in DFlash-2) + mv=5 (Dynamic CTree-6 _c6 8 WGs/WGP!)
     float         dflash2_p_min        = 0.48f;
     std::string   dflash2_bundle_path;
     std::uint64_t kv_vault_max_bytes           = (5632ull << 20); // 5.5 GiB Gigabit RAM Prefix KV Vault ceiling
@@ -1153,6 +1153,9 @@ class DualPipelineClient {
     std::uint32_t staged_nb_         = 0u;
     std::int32_t  staged_b0_         = -1;
     std::int32_t  staged_b1_         = -1;
+    std::uint32_t staged_split_c_    = 0u;
+    std::uint32_t staged_nc_         = 0u;
+    std::int32_t  staged_c0_         = -1;
     std::array<std::int32_t, kDualMaxVerifyCols> staged_ids_{};
 
     mutable std::mutex    status_mtx_;
@@ -1172,6 +1175,8 @@ class DualPipelineClient {
         const std::uint32_t na      = dtail.n_draft & 0xFFu;
         const std::uint32_t split_b = (dtail.n_draft >> 8u) & 0xFFu;
         const std::uint32_t nb      = (dtail.n_draft >> 16u) & 0xFFu;
+        const std::uint32_t split_c = (dtail.n_draft >> 24u) & 0xFu;
+        const std::uint32_t nc      = (dtail.n_draft >> 28u) & 0xFu;
         if (na > 0u && na < kDualMaxVerifyCols && dtail.anchor_tok >= 0) {
             staged_valid_      = true;
             staged_anchor_tok_ = dtail.anchor_tok;
@@ -1195,6 +1200,17 @@ class DualPipelineClient {
                 staged_nb_      = 0u;
                 staged_b0_      = -1;
                 staged_b1_      = -1;
+            }
+            if (staged_nb_ >= 1u && nc >= 1u && split_c < na &&
+                (na + staged_nb_ + 1u) <= kDualMaxVerifyCols &&
+                dtail.draft_ids[na + staged_nb_] >= 0) {
+                staged_split_c_ = split_c;
+                staged_nc_      = 1u;
+                staged_c0_      = dtail.draft_ids[na + staged_nb_];
+            } else {
+                staged_split_c_ = 0u;
+                staged_nc_      = 0u;
+                staged_c0_      = -1;
             }
         }
     }
@@ -1397,9 +1413,29 @@ public:
         staged_nb_         = 0u;
         staged_b0_         = -1;
         staged_b1_         = -1;
+        staged_split_c_    = 0u;
+        staged_nc_         = 0u;
+        staged_c0_         = -1;
         staged_anchor_tok_ = -1;
         staged_anchor_pos_ = -1;
         dtail_discard_.store(true, std::memory_order_release);
+#endif
+    }
+
+    // Plan C: Non-blocking check whether Tail's async 72-byte DualDraftBlockTail has already arrived in the
+    // kernel socket receive buffer, allowing Head's local Suffix Automaton to fire immediately with 0 ms wait
+    // whenever a high-confidence >= 4-token suffix match is available before Tail finishes DFlash-2!
+    bool is_staged_draft_ready_nonblocking() noexcept {
+#if !defined(_WIN32)
+        if (staged_valid_) return true;
+        std::lock_guard<std::mutex> lk(sock_mtx_);
+        if (!dtail_pending_) return staged_valid_;
+        if (fd_ < 0) return false;
+        DualDraftBlockTail peek_buf{};
+        const ssize_t r = ::recv(fd_, &peek_buf, sizeof(peek_buf), MSG_PEEK | MSG_DONTWAIT);
+        return r == static_cast<ssize_t>(sizeof(peek_buf));
+#else
+        return false;
 #endif
     }
 
@@ -1413,7 +1449,10 @@ public:
         std::int32_t * out_b0,
         std::uint32_t * out_nb,
         bool allow_tree = true,
-        std::int32_t * out_b1 = nullptr) noexcept
+        std::int32_t * out_b1 = nullptr,
+        std::uint32_t * out_split_c = nullptr,
+        std::int32_t * out_c0 = nullptr,
+        std::uint32_t * out_nc = nullptr) noexcept
     {
 #if !defined(_WIN32)
         if (out_na)      *out_na = 0u;
@@ -1421,6 +1460,9 @@ public:
         if (out_b0)      *out_b0 = -1;
         if (out_b1)      *out_b1 = -1;
         if (out_nb)      *out_nb = 0u;
+        if (out_split_c) *out_split_c = 0u;
+        if (out_c0)      *out_c0 = -1;
+        if (out_nc)      *out_nc = 0u;
         {
             std::lock_guard<std::mutex> lk(sock_mtx_);
             if (dtail_pending_) {
@@ -1441,6 +1483,9 @@ public:
         std::uint32_t sb = 0u;
         std::int32_t  b0 = -1;
         std::int32_t  b1 = -1;
+        std::uint32_t nc = 0u;
+        std::uint32_t sc = 0u;
+        std::int32_t  c0 = -1;
         if (allow_tree && staged_nb_ >= 1u && staged_split_b_ < na &&
             na + 1u <= max_total_draft && staged_b0_ >= 0) {
             sb = staged_split_b_;
@@ -1451,6 +1496,13 @@ public:
             } else {
                 nb = 1u;
             }
+            if (out_nc != nullptr && out_c0 != nullptr && out_split_c != nullptr &&
+                staged_nc_ >= 1u && staged_split_c_ < na &&
+                na + nb + 1u <= max_total_draft && staged_c0_ >= 0) {
+                sc = staged_split_c_;
+                c0 = staged_c0_;
+                nc = 1u;
+            }
         }
         clear_staged_draft();
         if (out_na)      *out_na = na;
@@ -1458,10 +1510,14 @@ public:
         if (out_b0)      *out_b0 = b0;
         if (out_b1)      *out_b1 = b1;
         if (out_nb)      *out_nb = nb;
-        return na + nb;
+        if (out_split_c) *out_split_c = sc;
+        if (out_c0)      *out_c0 = c0;
+        if (out_nc)      *out_nc = nc;
+        return na + nb + nc;
 #else
         (void)expected_anchor_tok; (void)expected_anchor_pos; (void)max_total_draft;
-        (void)out_a; (void)out_na; (void)out_split_b; (void)out_b0; (void)out_nb; (void)allow_tree; (void)out_b1;
+        (void)out_a; (void)out_na; (void)out_split_b; (void)out_b0; (void)out_nb;
+        (void)allow_tree; (void)out_b1; (void)out_split_c; (void)out_c0; (void)out_nc;
         return 0u;
 #endif
     }
@@ -1836,19 +1892,31 @@ public:
         std::uint32_t block_and_cap_override = 0u,
         float p_min_override = -1.0f,
         bool allow_next_tree = true,
-        std::int32_t tree_b1 = -1)
+        std::int32_t tree_b1 = -1,
+        std::uint32_t tree_split_c = 0u,
+        std::uint32_t tree_nc = 0u,
+        std::int32_t tree_c0 = -1,
+        const std::uint8_t * prepacked_x27_q16 = nullptr,
+        const std::uint8_t * prepacked_taps_q4 = nullptr)
     {
 #if !defined(_WIN32)
-        if (!x27_f32 || n_cols == 0u || n_cols > kDualMaxVerifyCols || !out_row_stride) {
+        if ((!x27_f32 && !prepacked_x27_q16) || n_cols == 0u || n_cols > kDualMaxVerifyCols || !out_row_stride) {
             throw std::invalid_argument("Invalid Dual-PS5 decode_verify_step parameters");
         }
         const auto t0 = std::chrono::steady_clock::now();
         clear_staged_draft();
-        quantize_q16_0_span_f32(x27_f32, n_cols * kDualEmbdDim, dec_x27_q16_.data());
-        const bool send_taps = want_dflash && cfg_.dflash2_enabled && !need_full_logits &&
-                               tap1_f32 != nullptr && tap13_f32 != nullptr && tap25_f32 != nullptr;
-        if (send_taps) {
+        const std::uint8_t * tx_x27_ptr = prepacked_x27_q16;
+        if (!tx_x27_ptr) {
+            quantize_q16_0_span_f32(x27_f32, n_cols * kDualEmbdDim, dec_x27_q16_.data());
+            tx_x27_ptr = dec_x27_q16_.data();
+        }
+        const bool have_taps_src = (prepacked_taps_q4 != nullptr) ||
+                                   (tap1_f32 != nullptr && tap13_f32 != nullptr && tap25_f32 != nullptr);
+        const bool send_taps = want_dflash && cfg_.dflash2_enabled && !need_full_logits && have_taps_src;
+        const std::uint8_t * tx_taps_ptr = prepacked_taps_q4;
+        if (send_taps && !tx_taps_ptr) {
             quantize_taps_3x6656_q4_0(tap1_f32, tap13_f32, tap25_f32, 0u, n_cols, dec_taps_q4_.data());
+            tx_taps_ptr = dec_taps_q4_.data();
         }
 
         const std::uint32_t ov_bt  = block_and_cap_override & 0xFFu;
@@ -1856,14 +1924,17 @@ public:
         const std::uint32_t eff_bt = (ov_bt >= 2u && ov_bt <= 16u) ? ov_bt : cfg_.dflash2_block_tokens;
         const std::uint32_t eff_mv = (ov_cap >= 1u && ov_cap <= 15u)
             ? ov_cap
-            : ((eff_bt <= 4u) ? eff_bt : std::min<std::uint32_t>(7u, std::max<std::uint32_t>(3u, eff_bt - 1u)));
+            : std::min<std::uint32_t>(7u, std::max<std::uint32_t>(1u, eff_bt - 1u));
         const float eff_pmin = (p_min_override >= 0.0f && p_min_override <= 0.95f) ? p_min_override : cfg_.dflash2_p_min;
 
-        const bool is_tree = (tree_nb >= 1u && tree_nb <= 2u && tree_na > 0u && tree_split_b < tree_na &&
-                              n_cols == 1u + tree_na + tree_nb && tree_b0 >= 0 &&
-                              (tree_nb < 2u || tree_b1 >= 0));
+        const bool is_tree = (tree_nb >= 1u && tree_nb <= 2u && tree_nc <= 1u &&
+                              tree_na > 0u && tree_split_b < tree_na &&
+                              (tree_nc == 0u || (tree_split_c < tree_na && tree_c0 >= 0)) &&
+                              n_cols == 1u + tree_na + tree_nb + tree_nc &&
+                              tree_b0 >= 0 && (tree_nb < 2u || tree_b1 >= 0));
         const std::uint32_t eff_na = is_tree ? tree_na : (n_cols - 1u);
         const std::uint32_t eff_nb = is_tree ? tree_nb : 0u;
+        const std::uint32_t eff_nc = is_tree ? tree_nc : 0u;
 
         DualDecodeMetaPayload meta{};
         meta.block_tokens =
@@ -1872,7 +1943,9 @@ public:
             (allow_next_tree ? 0u : (1u << 15u)) |
             ((eff_na & 0xFu) << 16u) |
             (((is_tree ? tree_split_b : 0u) & 0xFu) << 20u) |
-            ((eff_nb & 0xFu) << 24u);
+            ((eff_nb & 0x3u) << 24u) |
+            (((is_tree && eff_nc > 0u ? tree_split_c : 0u) & 0xFu) << 26u) |
+            ((eff_nc & 0x3u) << 30u);
         meta.p_min = eff_pmin;
         for (std::uint32_t j = 0u; j < eff_na; ++j) {
             meta.draft_ids[j] = draft_ids ? draft_ids[j] : -1;
@@ -1881,6 +1954,9 @@ public:
             meta.draft_ids[eff_na] = tree_b0;
             if (eff_nb >= 2u) {
                 meta.draft_ids[eff_na + 1u] = tree_b1;
+            }
+            if (eff_nc >= 1u) {
+                meta.draft_ids[eff_na + eff_nb] = tree_c0;
             }
         }
 
@@ -1912,9 +1988,9 @@ public:
         int niov = 0;
         iov[niov++] = { &req, sizeof(req) };
         iov[niov++] = { &meta, sizeof(meta) };
-        iov[niov++] = { dec_x27_q16_.data(), x27_bytes };
+        iov[niov++] = { const_cast<std::uint8_t *>(tx_x27_ptr), x27_bytes };
         if (tap_bytes > 0u) {
-            iov[niov++] = { dec_taps_q4_.data(), tap_bytes };
+            iov[niov++] = { const_cast<std::uint8_t *>(tx_taps_ptr), tap_bytes };
         }
 
         DualRpcRespHeader resp{};
@@ -1970,6 +2046,7 @@ public:
         (void)need_full_logits; (void)want_dflash; (void)n_vocab; (void)out_row_stride;
         (void)want_compact_top2; (void)tree_na; (void)tree_split_b; (void)tree_nb; (void)tree_b0;
         (void)block_and_cap_override; (void)p_min_override; (void)allow_next_tree; (void)tree_b1;
+        (void)tree_split_c; (void)tree_nc; (void)tree_c0; (void)prepacked_x27_q16; (void)prepacked_taps_q4;
         return nullptr;
 #endif
     }
