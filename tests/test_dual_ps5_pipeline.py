@@ -904,6 +904,119 @@ int main() {
         stoch_tail.join();
     }
 
+    // 10. Wave 3 Plan B/C/D/E: Q4AM Top-3 WG shortlist pre-seeding, _c1 fast default, and opt-in H51 lookahead framing
+    {
+        DualPipelineConfig def_cfg{};
+        assert(!def_cfg.head_eagle1l_enabled);
+        DualPipelineClient def_cli;
+        assert(!def_cli.strict_fp16_det_.load(std::memory_order_relaxed));
+        assert(!def_cli.want_h51());
+
+        std::vector<float> fake_raw(kDualVocabSize, -12.0f);
+        fake_raw[1024]   = 18.5f;  // WG 1
+        fake_raw[40960]  = 16.2f;  // WG 51
+        fake_raw[150000] = 14.9f;  // WG 189
+        fake_raw[80000]  = 11.0f;  // WG 101
+        std::vector<float> q4am_pkt(kDualQ4amFloats, 0.0f);
+        int32_t g_id = -1;
+        assert(encode_q4am_packet_from_logits(fake_raw.data(), kDualVocabSize, q4am_pkt.data(), &g_id));
+        assert(g_id == 1024);
+        int32_t top3[3]{ -1, -1, -1 };
+        const uint32_t n_top3 = extract_q4am_top3_wg_ids(q4am_pkt.data(), kDualVocabSize, top3);
+        assert(n_top3 == 3u);
+        assert(top3[0] == 1024 && top3[1] == 40960 && top3[2] == 150000);
+
+        // Loopback verify kDualDecodeFlagWantH51 + on_tail_inflight callback + delayed h51_q4 drain
+        int lfd_h = ::socket(AF_INET, SOCK_STREAM, 0);
+        assert(lfd_h >= 0);
+        sockaddr_in sah{};
+        sah.sin_family = AF_INET;
+        sah.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        sah.sin_port = 0;
+        assert(::bind(lfd_h, reinterpret_cast<sockaddr *>(&sah), sizeof(sah)) == 0);
+        socklen_t sahl = sizeof(sah);
+        assert(::getsockname(lfd_h, reinterpret_cast<sockaddr *>(&sah), &sahl) == 0);
+        const int porth = ntohs(sah.sin_port);
+        assert(::listen(lfd_h, 4) == 0);
+
+        std::atomic<bool> saw_want_h51{false};
+        std::thread h51_tail([&]() {
+            int cf = ::accept(lfd_h, nullptr, nullptr);
+            assert(cf >= 0);
+            DualRpcReqHeader rq0{};
+            assert(recv_all_exact(cf, &rq0, sizeof(rq0)));
+            if (rq0.cmd == kDualCmdPingStatus) {
+                DualTailStatusPayload stp{};
+                stp.n_ctx = 131072u;
+                stp.trunk_layers = 24u;
+                DualRpcRespHeader rp0{ kDualRespMagic, kDualCmdPingStatus, kDualStatusOk, rq0.seq_no, sizeof(stp), 0, 0, 0, 0 };
+                assert(send_all_exact(cf, &rp0, sizeof(rp0)));
+                assert(send_all_exact(cf, &stp, sizeof(stp)));
+                assert(recv_all_exact(cf, &rq0, sizeof(rq0)));
+            }
+            assert(rq0.cmd == kDualCmdDecodeVerify);
+            assert((rq0.flags & kDualDecodeFlagStrictFp16) == 0u);
+            saw_want_h51.store((rq0.flags & kDualDecodeFlagWantH51) != 0u, std::memory_order_release);
+            std::vector<uint8_t> drain(rq0.payload_bytes);
+            assert(recv_all_exact(cf, drain.data(), drain.size()));
+
+            float q4t2_rows[2u * kDualQ4t2Floats]{};
+            assert(encode_q4t2_packet_from_logits(fake_raw.data(), kDualVocabSize, q4t2_rows, nullptr));
+            assert(encode_q4t2_packet_from_logits(fake_raw.data(), kDualVocabSize, q4t2_rows + kDualQ4t2Floats, nullptr));
+            DualDraftBlockTail dt{};
+            dt.anchor_tok = 1024;
+            dt.n_draft = 2u;
+            dt.draft_ids[0] = 2001;
+            dt.draft_ids[1] = 2002;
+            std::vector<uint8_t> h51_q4(2u * kDualSingleTapQ4Bytes, 0x5Au);
+
+            DualRpcRespHeader rp{
+                kDualRespMagic, rq0.cmd, kDualStatusOk, rq0.seq_no,
+                uint32_t(sizeof(q4t2_rows) + sizeof(dt) + h51_q4.size()),
+                1, 0, 2u, 0u
+            };
+            iovec iov_resp[4] = {
+                { &rp, sizeof(rp) },
+                { q4t2_rows, sizeof(q4t2_rows) },
+                { &dt, sizeof(dt) },
+                { h51_q4.data(), h51_q4.size() }
+            };
+            assert(send_iov_exact(cf, iov_resp, 4));
+            ::close(cf);
+            ::close(lfd_h);
+        });
+
+        DualPipelineConfig cfgh{};
+        cfgh.role = PipelineRole::Head;
+        cfgh.peer_host = "127.0.0.1";
+        cfgh.peer_port = porth;
+        DualPipelineClient ch;
+        assert(ch.init(cfgh));
+        ch.set_want_h51(true);
+        assert(ch.want_h51());
+
+        std::atomic<uint32_t> inflight_cb_calls{0};
+        std::vector<uint8_t> px(2u * kDualX27Q16Bytes, 0);
+        std::vector<uint8_t> pt(2u * kDualTapQ4Bytes, 0);
+        const int32_t din[1] = { 999 };
+        uint32_t rstride = 0u;
+        const float * rlg = ch.decode_verify_step(
+            64, 2u, din, nullptr, nullptr, nullptr, nullptr, false, true, kDualVocabSize, &rstride,
+            /*want_compact_top2=*/true, 1u, 0u, 0u, -1, 0u, -1.0f, true, -1, 0u, 0u, -1, px.data(), pt.data(),
+            false, false, nullptr, 0u,
+            [&]() { inflight_cb_calls.fetch_add(1u, std::memory_order_relaxed); });
+        assert(rlg != nullptr && rstride == kDualQ4t2Floats);
+        assert(inflight_cb_calls.load() == 1u);
+        assert(saw_want_h51.load(std::memory_order_acquire));
+        int32_t out_d[16]{};
+        assert(ch.take_staged_draft(1024, 66, 15u, out_d) == 2u && out_d[0] == 2001 && out_d[1] == 2002);
+        assert(ch.last_h51_cols() == 2u && ch.last_h51_q4_data() != nullptr && ch.last_h51_q4_data()[0] == 0x5Au);
+        ch.clear_last_h51();
+        assert(ch.last_h51_cols() == 0u);
+        ch.shutdown();
+        h51_tail.join();
+    }
+
     return 0;
 }
 """
@@ -929,6 +1042,20 @@ int main() {
                 check=True,
             )
             subprocess.run([str(bin_path)], check=True, timeout=15)
+
+    def test_wave3_plan_bcd_and_eagle_contracts(self) -> None:
+        srv = (ROOT / "native/app/openai_server.h").read_text(encoding="utf-8")
+        df2 = (ROOT / "native/app/glimmer15_dflash2_vulkan.inc").read_text(encoding="utf-8")
+        eag = (ROOT / "native/app/glimmer15_eagle_vulkan.inc").read_text(encoding="utf-8")
+        opt = (ROOT / "native/app/qwen_api_optim.h").read_text(encoding="utf-8")
+        tail = (ROOT / "native/app/qwen_api_tail.inc").read_text(encoding="utf-8")
+
+        self.assertIn("bool ps5_strict_determinism = false;", srv)
+        self.assertIn("kDf2FlagStochWideTree", df2)
+        self.assertIn("tail_sl_cov_ema >= 0.800f", tail)
+        self.assertIn("extract_q4am_top3_wg_ids", tail)
+        self.assertIn("dual_df_yield_ema = 0.85f * dual_df_yield_ema + 0.15f * float(1u + n_acc);", opt)
+        self.assertIn("{ b_work, b_wnorms, b_work, b_wnorms, b_work, b_work }", eag)
 
 
 if __name__ == "__main__":

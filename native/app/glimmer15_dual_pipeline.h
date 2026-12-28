@@ -118,7 +118,8 @@ struct DualPipelineConfig {
     std::string   peer_host;
     int           peer_port            = 8089;
     bool          dflash2_enabled      = true;
-    std::uint32_t dflash2_block_tokens = 4u; // B=4 (K=3 _c3 LM head in DFlash-2) + mv=5 (Dynamic CTree-6 _c6 8 WGs/WGP!)
+    bool          head_eagle1l_enabled = false; // Wave 3 Plan E: opt-in Head parallel 1L Eagle1L + Full LMH lookahead
+    std::uint32_t dflash2_block_tokens = 4u; // B=4 (K=3 _c3 LM head in DFlash-2) + mv=3 (_c4 2 WGs/WGP base, auto-promoting to B=6/mv=5 on streaks)
     float         dflash2_p_min        = 0.48f;
     std::string   dflash2_bundle_path;
     std::uint64_t kv_vault_max_bytes           = (5632ull << 20); // 5.5 GiB Gigabit RAM Prefix KV Vault ceiling
@@ -214,6 +215,8 @@ static constexpr std::uint16_t kDualDecodeFlagTreeVerify    = (1u << 5);
 static constexpr std::uint16_t kDualDecodeFlagCompactSample = (1u << 6);
 static constexpr std::uint16_t kDualDecodeFlagDeferCommit   = (1u << 7);
 static constexpr std::uint16_t kDualDecodeFlagStrictFp16    = (1u << 8);
+static constexpr std::uint16_t kDualDecodeFlagWantH51       = (1u << 9);
+static constexpr std::uint32_t kDualSingleTapQ4Bytes        = (kDualEmbdDim / 32u) * 18u; // 3,744 B/col
 
 #pragma pack(push, 1)
 struct DualRpcReqHeader {
@@ -928,6 +931,43 @@ inline bool decode_q4am_greedy_id(
     return true;
 }
 
+inline std::uint32_t extract_q4am_top3_wg_ids(
+    const float * logits,
+    std::uint32_t n_vocab,
+    std::int32_t * out_ids3) noexcept
+{
+    if (!out_ids3 || !is_q4am_packet(logits, n_vocab)) return 0u;
+    float b1 = -std::numeric_limits<float>::infinity();
+    float b2 = -std::numeric_limits<float>::infinity();
+    float b3 = -std::numeric_limits<float>::infinity();
+    std::int32_t i1 = -1, i2 = -1, i3 = -1;
+    for (unsigned wg = 0u; wg < 256u; ++wg) {
+        std::uint32_t pkt[4]{};
+        std::memcpy(pkt, logits + 4u + wg * 4u, sizeof(pkt));
+        if (pkt[3] != 0u) return 0u;
+        const std::int32_t j1 = static_cast<std::int32_t>(pkt[2]);
+        if (j1 < 0 || static_cast<std::uint32_t>(j1) >= n_vocab) continue;
+        float v1 = 0.0f;
+        std::memcpy(&v1, &pkt[0], sizeof(float));
+        if (!std::isfinite(v1)) continue;
+        if (v1 > b1) {
+            b3 = b2; i3 = i2;
+            b2 = b1; i2 = i1;
+            b1 = v1; i1 = j1;
+        } else if (v1 > b2 && j1 != i1) {
+            b3 = b2; i3 = i2;
+            b2 = v1; i2 = j1;
+        } else if (v1 > b3 && j1 != i1 && j1 != i2) {
+            b3 = v1; i3 = j1;
+        }
+    }
+    std::uint32_t n = 0u;
+    if (i1 >= 0) out_ids3[n++] = i1;
+    if (i2 >= 0) out_ids3[n++] = i2;
+    if (i3 >= 0) out_ids3[n++] = i3;
+    return n;
+}
+
 inline bool encode_q4am_packet_from_logits(
     const float * raw_logits,
     std::uint32_t n_vocab,
@@ -1407,9 +1447,13 @@ class DualPipelineClient {
 
     // Early-flushed decode state: Tail flushes verified Q4T2/Q4AM logits BEFORE its ~14.5 ms DFlash-2 GPU pass,
     // then streams the 72-byte DualDraftBlockTail while Head concurrently trims KV, updates PLD, and emits SSE tokens!
-    bool               dtail_pending_      = false;
+    bool               dtail_pending_          = false;
     std::atomic<bool>  dtail_discard_{false};
-    std::int32_t       dtail_expected_pos_ = -1;
+    std::int32_t       dtail_expected_pos_     = -1;
+    bool               want_h51_               = false;
+    std::uint32_t      dtail_pending_h51_cols_ = 0u;
+    std::uint32_t      last_h51_cols_          = 0u;
+    std::array<std::uint8_t, kDualMaxVerifyCols * kDualSingleTapQ4Bytes> last_h51_q4_{};
 
     // Staged next-step DFlash-2 Dynamic CTree-5 / Tree-8 / linear draft block returned by Tail
     bool          staged_valid_      = false;
@@ -1433,6 +1477,8 @@ class DualPipelineClient {
     void close_locked() noexcept {
         stoch_ack_pending_ = false;
         dtail_pending_ = false;
+        dtail_pending_h51_cols_ = 0u;
+        last_h51_cols_ = 0u;
         dtail_discard_.store(false, std::memory_order_relaxed);
         if (fd_ >= 0) {
             ::close(fd_);
@@ -1492,6 +1538,8 @@ class DualPipelineClient {
         }
         if (!dtail_pending_) return true;
         dtail_pending_ = false;
+        const std::uint32_t h51_cols = dtail_pending_h51_cols_;
+        dtail_pending_h51_cols_ = 0u;
         const bool discard = dtail_discard_.exchange(false, std::memory_order_acq_rel);
         if (fd_ < 0) return false;
         const auto tw0 = std::chrono::steady_clock::now();
@@ -1500,9 +1548,17 @@ class DualPipelineClient {
             close_locked();
             return false;
         }
+        const std::size_t h51_bytes = std::size_t(std::min<std::uint32_t>(h51_cols, kDualMaxVerifyCols)) * kDualSingleTapQ4Bytes;
+        if (h51_bytes > 0u) {
+            if (!recv_all_exact(fd_, last_h51_q4_.data(), h51_bytes)) {
+                close_locked();
+                return false;
+            }
+            last_h51_cols_ = std::min<std::uint32_t>(h51_cols, kDualMaxVerifyCols);
+        }
         const auto tw_us = static_cast<std::uint64_t>(
             std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - tw0).count());
-        bytes_rx.fetch_add(sizeof(dtail), std::memory_order_relaxed);
+        bytes_rx.fetch_add(sizeof(dtail) + h51_bytes, std::memory_order_relaxed);
         if (!discard) {
             dtail_wait_steps.fetch_add(1u, std::memory_order_relaxed);
             total_dtail_wait_us.fetch_add(tw_us, std::memory_order_relaxed);
@@ -1615,7 +1671,7 @@ public:
     std::atomic<std::uint64_t> idle_la_hit_steps{0};
     std::atomic<std::uint64_t> dtail_wait_steps{0};
     std::atomic<std::uint64_t> total_dtail_wait_us{0};
-    std::atomic<bool>          strict_fp16_det_{true};
+    std::atomic<bool>          strict_fp16_det_{false};
 
     DualPipelineClient() = default;
     ~DualPipelineClient() { shutdown(); }
@@ -1700,6 +1756,44 @@ public:
 
     void set_strict_fp16_determinism(bool en) noexcept {
         strict_fp16_det_.store(en, std::memory_order_relaxed);
+    }
+
+    void set_want_h51(bool en) noexcept {
+#if !defined(_WIN32)
+        want_h51_ = en;
+#else
+        (void)en;
+#endif
+    }
+
+    bool want_h51() const noexcept {
+#if !defined(_WIN32)
+        return want_h51_;
+#else
+        return false;
+#endif
+    }
+
+    std::uint32_t last_h51_cols() const noexcept {
+#if !defined(_WIN32)
+        return last_h51_cols_;
+#else
+        return 0u;
+#endif
+    }
+
+    const std::uint8_t * last_h51_q4_data() const noexcept {
+#if !defined(_WIN32)
+        return last_h51_q4_.data();
+#else
+        return nullptr;
+#endif
+    }
+
+    void clear_last_h51() noexcept {
+#if !defined(_WIN32)
+        last_h51_cols_ = 0u;
+#endif
     }
 
     void clear_staged_draft() noexcept {
@@ -2305,7 +2399,8 @@ public:
         bool want_compact_sample = false,
         bool want_defer_commit = false,
         const std::int32_t * pen_ids = nullptr,
-        std::uint32_t n_pen_ids = 0u)
+        std::uint32_t n_pen_ids = 0u,
+        const std::function<void()> & on_tail_inflight = nullptr)
     {
 #if !defined(_WIN32)
         if ((!x27_f32 && !prepacked_x27_q16) || n_cols == 0u || n_cols > kDualMaxVerifyCols || !out_row_stride) {
@@ -2383,6 +2478,7 @@ public:
         if (!ensure_connected_locked()) {
             throw std::runtime_error("Dual-PS5 Tail RPC disconnected during decode");
         }
+        const bool req_h51 = want_h51_ && send_taps && !use_q4sk && !need_full_logits;
         std::uint16_t flags = kDualDecodeFlagX27Q16 | kDualDecodeFlagTapsQ4;
         if (need_full_logits) flags |= kDualDecodeFlagFullLogits;
         if (send_taps)        flags |= kDualDecodeFlagWantDflash;
@@ -2391,6 +2487,7 @@ public:
         if (use_q4sk)         flags |= kDualDecodeFlagCompactSample;
         if (use_defer)        flags |= kDualDecodeFlagDeferCommit;
         if (strict_fp16_det_.load(std::memory_order_relaxed)) flags |= kDualDecodeFlagStrictFp16;
+        if (req_h51)          flags |= kDualDecodeFlagWantH51;
 
         DualRpcReqHeader req{};
         req.magic         = kDualReqMagic;
@@ -2416,9 +2513,16 @@ public:
             }
         }
 
+        if (!send_iov_exact(fd_, iov, niov)) {
+            close_locked();
+            throw std::runtime_error("Dual-PS5 decode_verify RPC send failed");
+        }
+        if (on_tail_inflight) {
+            try { on_tail_inflight(); } catch (...) {}
+        }
+
         DualRpcRespHeader resp{};
-        if (!send_iov_exact(fd_, iov, niov) ||
-            !recv_all_exact(fd_, &resp, sizeof(resp)) ||
+        if (!recv_all_exact(fd_, &resp, sizeof(resp)) ||
             resp.magic != kDualRespMagic ||
             resp.cmd != kDualCmdDecodeVerify ||
             resp.seq_no != req.seq_no ||
@@ -2431,7 +2535,10 @@ public:
             ? n_vocab
             : (use_q4sk ? kDualQ4skFloats : (use_compact ? kDualQ4t2Floats : kDualQ4amFloats));
         const std::size_t logits_bytes = std::size_t(n_cols) * row_floats * sizeof(float);
-        const std::size_t expected_payload = logits_bytes + (use_defer ? 0u : sizeof(DualDraftBlockTail));
+        const std::uint32_t rx_h51_cols = (!use_defer && req_h51 && resp.res2 <= kDualMaxVerifyCols) ? resp.res2 : 0u;
+        const std::size_t rx_h51_bytes  = std::size_t(rx_h51_cols) * kDualSingleTapQ4Bytes;
+        const std::size_t expected_payload =
+            logits_bytes + (use_defer ? 0u : (sizeof(DualDraftBlockTail) + rx_h51_bytes));
         if (resp.payload_bytes != expected_payload) {
             close_locked();
             throw std::runtime_error("Dual-PS5 decode_verify payload size mismatch");
@@ -2456,9 +2563,10 @@ public:
         }
 
         if (use_defer) {
-            stoch_ack_pending_  = true;
-            dtail_pending_      = false;
-            dtail_expected_pos_ = -1;
+            stoch_ack_pending_      = true;
+            dtail_pending_          = false;
+            dtail_pending_h51_cols_ = 0u;
+            dtail_expected_pos_     = -1;
             dtail_discard_.store(false, std::memory_order_relaxed);
             *out_row_stride = row_floats;
             return dec_rx_logits_.data();
@@ -2472,19 +2580,28 @@ public:
                 close_locked();
                 throw std::runtime_error("Dual-PS5 decode_verify bundled lookahead draft readback failed");
             }
-            bytes_rx.fetch_add(sizeof(dtail), std::memory_order_relaxed);
+            if (rx_h51_bytes > 0u) {
+                if (!recv_all_exact(fd_, last_h51_q4_.data(), rx_h51_bytes)) {
+                    close_locked();
+                    throw std::runtime_error("Dual-PS5 decode_verify bundled h51 readback failed");
+                }
+                last_h51_cols_ = rx_h51_cols;
+            }
+            bytes_rx.fetch_add(sizeof(dtail) + rx_h51_bytes, std::memory_order_relaxed);
             idle_la_hit_steps.fetch_add(1u, std::memory_order_relaxed);
-            dtail_pending_      = false;
-            dtail_expected_pos_ = -1;
+            dtail_pending_          = false;
+            dtail_pending_h51_cols_ = 0u;
+            dtail_expected_pos_     = -1;
             dtail_discard_.store(false, std::memory_order_relaxed);
             if (resp.res0 >= 0) {
                 unpack_dtail_into_staged(dtail, cur_pos + 1 + tail_n_acc, /*from_idle_la=*/true);
             }
         } else {
-            // Defer reading the 72-byte DualDraftBlockTail until Head finishes CPU token acceptance, KV trim/promotion,
-            // Suffix Automaton update, and HTTP SSE chunk emission — overlapping 100% with Tail's GPU DFlash-2 pass!
-            dtail_pending_      = true;
-            dtail_expected_pos_ = (resp.res0 >= 0) ? (cur_pos + 1 + tail_n_acc) : -1;
+            // Defer reading the 72-byte DualDraftBlockTail (+ optional h51 Q4_0) until Head finishes CPU token acceptance,
+            // KV trim/promotion, Suffix/Eagle1L fast-fire check, and HTTP SSE chunk emission!
+            dtail_pending_          = true;
+            dtail_pending_h51_cols_ = rx_h51_cols;
+            dtail_expected_pos_     = (resp.res0 >= 0) ? (cur_pos + 1 + tail_n_acc) : -1;
             dtail_discard_.store(resp.res0 < 0, std::memory_order_release);
         }
 

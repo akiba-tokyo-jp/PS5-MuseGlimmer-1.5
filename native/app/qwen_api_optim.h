@@ -88,6 +88,7 @@ extern "C" bool qwen_context_swa_seq_restore_and_trim(llama_context *, const std
 extern "C" bool qwen_context_iswa_prune_swa_before(llama_context *, llama_seq_id, llama_pos) noexcept __attribute__((weak));
 extern "C" void qwen_kv_set_tree_prefix_end_pos(llama_pos) noexcept __attribute__((weak));
 extern "C" bool qwen_glim_eagle1l_is_ready() noexcept __attribute__((weak));
+extern "C" bool qwen_glim_head_eagle1l_init(ggml_backend_t, const ggml_tensor *, const char *, std::uint64_t) noexcept __attribute__((weak));
 extern "C" void qwen_glim_eagle1l_reset_kv() noexcept __attribute__((weak));
 extern "C" void qwen_glim_eagle1l_observe_tokens(const std::int32_t *, std::uint32_t) noexcept __attribute__((weak));
 extern "C" std::uint32_t qwen_glim_eagle1l_draft(
@@ -122,6 +123,7 @@ extern "C" bool qwen_glim_dflash2_inject_kv_tail_cols(std::int32_t, std::uint32_
 extern "C" bool qwen_glim_dflash2_inject_kv_host5(std::int32_t, std::uint32_t, const float *) noexcept __attribute__((weak));
 extern "C" bool qwen_glim_dflash2_read_committed_taps5_f32(const std::uint32_t *, std::uint32_t, float *) noexcept __attribute__((weak));
 extern "C" bool qwen_glim_dflash2_read_committed_eagle_taps_f32(const std::uint32_t *, std::uint32_t, float *, float *, float *) noexcept __attribute__((weak));
+extern "C" bool qwen_glim_dflash2_read_committed_h51_f32(const std::uint32_t *, std::uint32_t, float *) noexcept __attribute__((weak));
 extern "C" std::uint32_t qwen_glim_dflash2_draft_block(std::int32_t, std::int32_t, std::uint32_t, float, std::int32_t *) noexcept __attribute__((weak));
 extern "C" std::uint32_t qwen_glim_dflash2_draft_tree8(std::int32_t, std::int32_t, std::uint32_t, float, std::int32_t *) noexcept __attribute__((weak));
 extern "C" std::uint32_t qwen_glim_dflash2_inject_and_draft_tree8(std::int32_t, std::uint32_t, const float *, std::uint32_t, const std::uint32_t *, std::int32_t, std::int32_t, std::uint32_t, float, std::int32_t *) noexcept __attribute__((weak));
@@ -5092,6 +5094,8 @@ struct PrefixCacheHelper {
                     }
                     const std::uint32_t pf_raw_cap   = (dflash2_block_override >> 8u) & 0xFFu;
                     const bool pf_force_linear       = ((pf_raw_cap & 0x80u) != 0u);
+                    // Wave 3 Plan A: Enable Tail Idle-Window Contingency DFlash-2 Lookahead by default;
+                    // passing bit 0x20 in `ps5_dflash2_max_verify` disables it per-request for clean A/B benchmarking.
                     const std::uint32_t pf_wire_flg  =
                         ((pf_raw_cap & 0x20u) ? glimmer15_dual::kDualWireBtEnableIdleLa   : 0u) |
                         ((pf_raw_cap & 0x40u) ? glimmer15_dual::kDualWireBtForceShortlist : 0u) |
@@ -5748,7 +5752,11 @@ struct PrefixCacheHelper {
                         }
                     }
                 }
-                if (!dflash2_local_ready && allow_eagle_cfg && qwen_glim_eagle1l_is_ready && qwen_glim_eagle1l_reset_kv && qwen_glim_eagle1l_draft) {
+                if (!dflash2_local_ready && allow_eagle_cfg &&
+#if QWEN_HAS_GLIMMER15_DUAL_PIPELINE
+                    dual_head == nullptr &&
+#endif
+                    qwen_glim_eagle1l_is_ready && qwen_glim_eagle1l_reset_kv && qwen_glim_eagle1l_draft) {
                     eagle_ready = qwen_glim_eagle1l_is_ready();
                     if (eagle_ready) {
                         qwen_glim_eagle1l_reset_kv();
@@ -6012,18 +6020,35 @@ struct PrefixCacheHelper {
 
                     const std::uint32_t raw_ov_cap_d  = (dflash2_block_override >> 8u) & 0xFFu;
                     const bool force_linear_dual      = ((raw_ov_cap_d & 0x80u) != 0u);
+                    // Idle Lookahead (un-injected contingency DFlash-2) stays opt-in via bit 0x20 after live Dual-PS5 A/B showed
+                    // teacher-conditioned synchronous DFlash-2 yields higher tok/step and avoids overrunning short Head steps.
                     const std::uint32_t dual_wire_flg =
                         ((raw_ov_cap_d & 0x20u) ? glimmer15_dual::kDualWireBtEnableIdleLa   : 0u) |
                         ((raw_ov_cap_d & 0x40u) ? glimmer15_dual::kDualWireBtForceShortlist : 0u) |
                         ((raw_ov_cap_d & 0x10u) ? glimmer15_dual::kDualWireBtForceFullLmh   : 0u);
-                    const std::uint32_t ov_bt_fixed_d = dflash2_block_override & 0x1Fu;
-                    const std::uint32_t ov_mv_cap_d   = raw_ov_cap_d & 0x0Fu;
+                    const std::uint32_t ov_bt_fixed_d   = dflash2_block_override & 0x1Fu;
+                    const std::uint32_t ov_mv_cap_d     = raw_ov_cap_d & 0x07u;
+                    const bool disable_head_eagle_la    = ((raw_ov_cap_d & 0x08u) != 0u);
 
-                    // Plan 3: Parity-Aligned N_CP=2 (`_c4`, mv=3) Verification + Online Confidence & Shortlist-Coverage Auto-Calibration:
-                    // - Keeps DFlash-2 tree verification strictly inside 4 columns (`N_CP = 2` = 2 full f16vec2 pairs, 101.5 KiB wire)
-                    //   while allowing 5-column Suffix Fast-Fire bursts (`c6_draft_cap = 4..5`) on >= 4-gram verbatim matches!
+                    // Wave 3 Plan B, D & E:
                     float dual_df_acc_ema   = 0.72f;
-                    float dual_df_yield_ema = 2.10f;
+                    float dual_df_yield_ema = 2.35f;
+                    std::uint32_t prev_df_acc = 0u;
+                    bool prev_df_full = false;
+
+                    // Wave 3 Plan E: Head-Side Parallel GlimmerEagle1L Lookahead State (0.00 ms dtail_wait fast-fire!)
+                    dual_head->clear_last_h51();
+                    bool          eagle_la_need_reset = true;
+                    std::uint32_t eagle_la_count      = 0u;
+                    std::int32_t  eagle_la_entries[48]{};
+                    std::uint32_t eagle_prev_path     = 0u;
+                    std::uint32_t eagle_prev_acc      = 0u;
+                    std::int32_t  eagle_prev_pos_base = 0;
+                    std::uint32_t eagle_prev_n_commit = 0u;
+                    std::int32_t  eagle_prev_toks[8]{};
+                    alignas(32) std::array<std::uint8_t, 8u * glimmer15_dual::kDualSingleTapQ4Bytes> eagle_prev_h1_q4{};
+                    alignas(32) std::array<std::uint8_t, 8u * glimmer15_dual::kDualSingleTapQ4Bytes> eagle_prev_h25_q4{};
+                    std::vector<float> eagle_commit_taps_f32;
 
                     alignas(32) std::array<std::uint8_t, glimmer15_dual::kDualMaxVerifyCols * glimmer15_dual::kDualX27Q16Bytes> wire_x27_q16{};
                     alignas(32) std::array<std::uint8_t, glimmer15_dual::kDualMaxVerifyCols * glimmer15_dual::kDualTapQ4Bytes>  wire_taps_q4{};
@@ -6045,21 +6070,16 @@ struct PrefixCacheHelper {
                         const std::uint32_t rem_out = max_out - generated;
                         const std::uint32_t rem_ctx = static_cast<std::uint32_t>(n_ctx_live - std::uint32_t(cur_pos));
 
-                        // Plan 2 (Sequoia Hardware-Cost-Aware N_CP=2 / N_CP=3 Auto-Topology):
-                        // - Default N_CP=2 parity: B=4 (4 cols inside DFlash-2) + mv=3 (4 cols inside 52L verify).
-                        // - High-confidence streaks (`acc_ema >= 0.78 && yield_ema >= 2.35 && temp < 0.25`): promote to N_CP=3
-                        //   parity (`B=6, mv=5`, `_c6`), while Tail's Sequoia tree builder still caps at 3 drafts unless
-                        //   column 5 clears `reach_p * p1 >= 0.42`!
-                        // - At temperature >= 0.5, raise p_min slightly (0.48 -> 0.53) so CTree-4 prioritizes sibling Branch B/C slots!
+                        // Wave 3 Plan B + Plan D (Hardware-Calibrated `B=4, mv=3` `_c4` 2-WG/WGP Base + `B=6, mv=5` Linear Streak):
                         const bool promote_c6_streak =
                             (sampling.temperature < 0.25f) &&
-                            (dual_df_acc_ema >= 0.80f) &&
-                            (dual_df_yield_ema >= 2.42f);
+                            ((prev_df_acc >= 3u && dual_df_acc_ema >= 0.80f && dual_df_yield_ema >= 2.65f) ||
+                             ((dual_df_acc_ema >= 0.83f) && (dual_df_yield_ema >= 2.75f)));
                         std::uint32_t auto_bt = promote_c6_streak ? 6u : 4u;
                         std::uint32_t auto_mv = promote_c6_streak ? 5u : 3u;
                         float         auto_pm = (sampling.temperature >= 0.50f)
-                            ? 0.53f
-                            : ((dual_df_acc_ema < 0.52f) ? 0.51f : 0.47f);
+                            ? 0.48f
+                            : ((dual_df_acc_ema < 0.50f) ? 0.49f : 0.45f);
                         const std::uint32_t cur_bt_d = (ov_bt_fixed_d >= 2u && ov_bt_fixed_d <= 16u) ? ov_bt_fixed_d : auto_bt;
                         const std::uint32_t cur_mv_d = (ov_mv_cap_d >= 1u && ov_mv_cap_d <= 7u) ? ov_mv_cap_d : auto_mv;
                         const float         cur_pm_d = (dflash2_p_min_override >= 0.0f && dflash2_p_min_override <= 0.95f)
@@ -6081,8 +6101,18 @@ struct PrefixCacheHelper {
                         std::uint32_t m_c = 0u;
                         std::int32_t  c_tok0 = -1;
                         bool drafted_by_dflash2 = false;
+                        bool drafted_by_eagle1l = false;
                         bool forced_batch_step  = false;
                         const bool allow_tree_now = can_tree_dual && !force_linear_dual && (qwen_kv_set_tree_prefix_end_pos != nullptr);
+                        const bool head_eagle_active =
+                            !use_stoch_spec &&
+                            !cur_full_logits_mode &&
+                            (spec_mode >= 2u) &&
+                            !disable_head_eagle_la &&
+                            dual_head->want_h51() &&
+                            (qwen_glim_eagle1l_is_ready != nullptr) &&
+                            qwen_glim_eagle1l_is_ready() &&
+                            (qwen_glim_vault_drafter_lookahead != nullptr);
 
                         // Stage 3B (Plan 12B): Batch up to 5 deterministic forced transition tokens
                         // (`<|eom|><|start|>assistant to=user<|message|>`) into ONE single verify pass!
@@ -6133,6 +6163,32 @@ struct PrefixCacheHelper {
                              (miss_fast_suffix && td_fast_valid_a >= 3u &&
                               !dual_head->is_staged_draft_ready_nonblocking()));
 
+                        std::uint32_t eagle_hit_len = 0u;
+                        std::int32_t  eagle_hit_ids[4]{};
+                        if (!suffix_fast_fire && can_use_df_draft && head_eagle_active && eagle_la_count > 0u &&
+                            !dual_head->is_staged_draft_ready_nonblocking()) {
+                            for (std::uint32_t ei = 0u; ei < eagle_la_count && ei < 4u; ++ei) {
+                                const std::int32_t * ent = eagle_la_entries + ei * 12u;
+                                if (ent[0] == static_cast<std::int32_t>(eagle_prev_path) &&
+                                    ent[1] == static_cast<std::int32_t>(eagle_prev_acc) &&
+                                    ent[2] == static_cast<std::int32_t>(pending_tok) &&
+                                    ent[3] >= 2 && ent[3] <= 3) {
+                                    const std::uint32_t lim_e = std::min<std::uint32_t>(static_cast<std::uint32_t>(ent[3]), max_draft_dual);
+                                    std::uint32_t ve = 0u;
+                                    while (ve < lim_e && ent[4u + ve] >= 0 && ent[4u + ve] < n_vocab &&
+                                           !llama_vocab_is_eog(engine.vocabulary_, static_cast<llama_token>(ent[4u + ve]))) {
+                                        eagle_hit_ids[ve] = ent[4u + ve];
+                                        ++ve;
+                                    }
+                                    if (ve >= 2u) {
+                                        eagle_hit_len = ve;
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                        eagle_la_count = 0u;
+
                         if (suffix_fast_fire) {
                             dual_head->clear_staged_draft();
                             for (std::uint32_t i = 0u; i < td_fast_valid_a; ++i) {
@@ -6145,6 +6201,14 @@ struct PrefixCacheHelper {
                                 (!gram_guard.chain || td_fast.bonus_hint != kGlimmerEomTokenId)) {
                                 draft_buf[m_a++] = static_cast<std::int32_t>(td_fast.bonus_hint);
                             }
+                        } else if (eagle_hit_len >= 2u) {
+                            // Wave 3 Plan E: Zero-Wait Head Parallel Eagle1L Fast-Fire (0.00 ms dtail_wait)!
+                            dual_head->clear_staged_draft();
+                            for (std::uint32_t i = 0u; i < eagle_hit_len; ++i) {
+                                draft_buf[i] = eagle_hit_ids[i];
+                            }
+                            m_a = eagle_hit_len;
+                            drafted_by_eagle1l = true;
                         } else if (can_use_df_draft) {
                             std::int32_t  raw_df[16]{};
                             std::uint32_t raw_na = 0u, raw_sb = 0u, raw_nb = 0u, raw_sc = 0u, raw_nc = 0u;
@@ -6193,10 +6257,14 @@ struct PrefixCacheHelper {
                                         m_c     = 1u;
                                     }
                                 }
-                                // Plan C: Hybrid DFlash-2 + Suffix Tree Synthesis — graft 1 distinct root token ONLY
-                                // when Suffix has a >= 6-token unanimous match and a spare column slot remains!
-                                if (allow_tree_now && graft_conf_suffix && td_fast_valid_a >= 2u &&
-                                    (m_a + m_b + m_c) < max_draft_dual) {
+                                // Plan B: Hybrid DFlash-2 + Suffix Tree Synthesis — graft 1 distinct root token ONLY when
+                                // multi-seq tree mode is ALREADY active (`m_b > 0`) on a free N_CP=2 lane, OR Suffix has a >= 6-gram unanimous match!
+                                const std::uint32_t cur_tot_d = m_a + m_b + m_c;
+                                const bool suffix_graft_ok =
+                                    (graft_conf_suffix && td_fast_valid_a >= 2u) ||
+                                    (m_b > 0u && cur_tot_d < 3u &&
+                                     td_fast.primary_match_len >= 3u && td_fast.primary_disagree == 0u && td_fast_valid_a >= 2u);
+                                if (allow_tree_now && suffix_graft_ok && cur_tot_d < max_draft_dual) {
                                     const std::int32_t s0 = static_cast<std::int32_t>(td_fast.a[0]);
                                     if (s0 != draft_buf[0] &&
                                         !(m_b > 0u && split_b == 0u && b_tok[0] == s0) &&
@@ -6428,6 +6496,54 @@ struct PrefixCacheHelper {
                             t25_ptr = (want_df_now && qwen_glim_head_tap_slot_ptr) ? qwen_glim_head_tap_slot_ptr(2u, n_cols) : nullptr;
                         }
 
+                        auto on_tail_inflight_eagle = [&]() {
+                            if (!head_eagle_active || !want_df_now || eagle_prev_n_commit == 0u || eagle_prev_n_commit > 8u) {
+                                dual_head->clear_last_h51();
+                                return;
+                            }
+                            if (dual_head->last_h51_cols() != eagle_prev_n_commit || !dual_head->last_h51_q4_data()) {
+                                dual_head->clear_last_h51();
+                                eagle_la_need_reset = true;
+                                return;
+                            }
+                            const std::size_t need_f = std::size_t(eagle_prev_n_commit) * 19968ull;
+                            if (eagle_commit_taps_f32.size() < need_f) {
+                                eagle_commit_taps_f32.resize(need_f);
+                            }
+                            const std::uint8_t * h51_q4_src = dual_head->last_h51_q4_data();
+                            for (std::uint32_t ci = 0u; ci < eagle_prev_n_commit; ++ci) {
+                                float * dst3 = eagle_commit_taps_f32.data() + std::size_t(ci) * 19968ull;
+                                glimmer15_dual::dequantize_q4_0_span_f32(
+                                    eagle_prev_h1_q4.data() + std::size_t(ci) * glimmer15_dual::kDualSingleTapQ4Bytes,
+                                    glimmer15_dual::kDualEmbdDim,
+                                    dst3 + 0u);
+                                glimmer15_dual::dequantize_q4_0_span_f32(
+                                    eagle_prev_h25_q4.data() + std::size_t(ci) * glimmer15_dual::kDualSingleTapQ4Bytes,
+                                    glimmer15_dual::kDualEmbdDim,
+                                    dst3 + glimmer15_dual::kDualEmbdDim);
+                                glimmer15_dual::dequantize_q4_0_span_f32(
+                                    h51_q4_src + std::size_t(ci) * glimmer15_dual::kDualSingleTapQ4Bytes,
+                                    glimmer15_dual::kDualEmbdDim,
+                                    dst3 + 2u * glimmer15_dual::kDualEmbdDim);
+                            }
+                            dual_head->clear_last_h51();
+                            eagle_la_count = qwen_glim_vault_drafter_lookahead(
+                                eagle_la_need_reset ? 1u : 0u,
+                                eagle_prev_pos_base,
+                                eagle_prev_n_commit,
+                                eagle_prev_toks,
+                                eagle_commit_taps_f32.data(),
+                                static_cast<std::int32_t>(cur_pos),
+                                static_cast<std::int32_t>(pending_tok),
+                                m_a,
+                                draft_buf,
+                                split_b,
+                                use_tree_step ? m_b : 0u,
+                                b_tok,
+                                eagle_la_entries);
+                            eagle_la_need_reset = false;
+                        };
+
                         std::uint32_t rx_stride = 0u;
                         const float * rx_logits = dual_head->decode_verify_step(
                             static_cast<std::int32_t>(cur_pos),
@@ -6448,7 +6564,7 @@ struct PrefixCacheHelper {
                             b_tok[0],
                             ov_bt_cap_d,
                             cur_pm_d,
-                            allow_tree_now,
+                            allow_tree_now && (cur_bt_d <= 4u),
                             b_tok[1],
                             split_c,
                             use_tree_step ? m_c : 0u,
@@ -6458,7 +6574,8 @@ struct PrefixCacheHelper {
                             want_compact_sample,
                             want_defer_commit,
                             step_pen_ids,
-                            n_step_pen);
+                            n_step_pen,
+                            head_eagle_active ? std::function<void()>(on_tail_inflight_eagle) : std::function<void()>());
                         if (!rx_logits || rx_stride == 0u) {
                             throw std::runtime_error("Dual-PS5 Tail decode_verify returned null logits");
                         }
@@ -6479,10 +6596,15 @@ struct PrefixCacheHelper {
                         bool done_loop = false;
                         llama_token next_pending = LLAMA_TOKEN_NULL;
                         const std::uint8_t lin_cols = static_cast<std::uint8_t>(n_cols);
-                        const std::uint8_t lin_src_tag = drafted_by_dflash2 ? 4u : (m_a > 0u ? 1u : 0u);
+                        const std::uint8_t lin_src_tag = drafted_by_dflash2 ? 4u : (drafted_by_eagle1l ? 2u : (m_a > 0u ? 1u : 0u));
                         std::int32_t step_emitted_ids[8]{};
                         std::uint32_t n_step_emitted = 0u;
+                        std::int32_t step_all_toks[8]{};
+                        std::uint32_t n_step_all_toks = 0u;
                         auto emit_and_track = [&](llama_token tid, float tr_margin, std::uint8_t tr_cols, std::uint8_t tr_src) -> bool {
+                            if (n_step_all_toks < 8u) {
+                                step_all_toks[n_step_all_toks++] = static_cast<std::int32_t>(tid);
+                            }
                             if (!llama_vocab_is_eog(engine.vocabulary_, tid) && n_step_emitted < 8u) {
                                 step_emitted_ids[n_step_emitted++] = static_cast<std::int32_t>(tid);
                             }
@@ -6701,6 +6823,7 @@ struct PrefixCacheHelper {
                                 if (k < m_a && pld_stats) {
                                     ++pld_stats->drafts;
                                     if (drafted_by_dflash2) ++pld_stats->dflash2_drafts;
+                                    else if (drafted_by_eagle1l) ++pld_stats->eagle_drafts;
                                     else ++pld_stats->ngram_drafts;
                                 }
                                 if (k < m_a && tgt_k == static_cast<llama_token>(draft_buf[k])) {
@@ -6708,6 +6831,7 @@ struct PrefixCacheHelper {
                                     if (pld_stats) {
                                         ++pld_stats->accepted;
                                         if (drafted_by_dflash2) ++pld_stats->dflash2_accepted;
+                                        else if (drafted_by_eagle1l) ++pld_stats->eagle_accepted;
                                         else ++pld_stats->ngram_accepted;
                                     }
                                     if (!emit_and_track(tgt_k, mg_k, lin_cols, lin_src_tag)) {
@@ -6900,15 +7024,54 @@ struct PrefixCacheHelper {
                             (void)llama_memory_seq_rm(kv_mem_dual, 2, -1, -1);
                             dt_seq_guard.active2 = false;
                         }
+                        const llama_pos cur_pos_before_step = cur_pos;
                         cur_pos += static_cast<llama_pos>(n_committed_kv);
                         engine.position_ = cur_pos;
 
-                        if (drafted_by_dflash2 && (m_a + m_b + m_c) > 0u) {
+                        if (head_eagle_active && !done_loop && !abort_spec_batch &&
+                            have_prepacked_wire && want_df_now &&
+                            n_committed_kv >= 1u && n_committed_kv <= 8u &&
+                            n_step_all_toks == n_committed_kv) {
+                            eagle_prev_path     = rescued_b ? 1u : (rescued_c ? 2u : 0u);
+                            eagle_prev_acc      = n_acc;
+                            eagle_prev_pos_base = static_cast<std::int32_t>(cur_pos_before_step) + 1;
+                            eagle_prev_n_commit = n_committed_kv;
+                            for (std::uint32_t ci = 0u; ci < n_committed_kv; ++ci) {
+                                eagle_prev_toks[ci] = step_all_toks[ci];
+                                std::uint32_t scol = ci;
+                                if (rescued_b && ci > split_b) {
+                                    scol = 1u + m_a + (ci - (1u + split_b));
+                                } else if (rescued_c && ci > split_c) {
+                                    scol = 1u + m_a + m_b;
+                                }
+                                const std::uint8_t * col_q4 = wire_taps_q4.data() + std::size_t(scol) * glimmer15_dual::kDualTapQ4Bytes;
+                                std::memcpy(
+                                    eagle_prev_h1_q4.data() + std::size_t(ci) * glimmer15_dual::kDualSingleTapQ4Bytes,
+                                    col_q4 + 0u,
+                                    glimmer15_dual::kDualSingleTapQ4Bytes);
+                                std::memcpy(
+                                    eagle_prev_h25_q4.data() + std::size_t(ci) * glimmer15_dual::kDualSingleTapQ4Bytes,
+                                    col_q4 + 2u * glimmer15_dual::kDualSingleTapQ4Bytes,
+                                    glimmer15_dual::kDualSingleTapQ4Bytes);
+                            }
+                        } else {
+                            eagle_prev_n_commit = 0u;
+                            eagle_la_count      = 0u;
+                            eagle_la_need_reset = true;
+                        }
+
+                        if ((drafted_by_dflash2 || drafted_by_eagle1l) && (m_a + m_b + m_c) > 0u) {
                             const float step_acc_rate = std::min<float>(1.0f, float(n_acc) / float(std::max<std::uint32_t>(1u, m_a)));
                             dual_df_acc_ema   = 0.85f * dual_df_acc_ema   + 0.15f * step_acc_rate;
-                            dual_df_yield_ema = 0.85f * dual_df_yield_ema + 0.15f * float(n_acc);
-                        } else if (!drafted_by_dflash2 && m_a > 0u) {
-                            pld.on_verify_result(m_a, n_acc);
+                            dual_df_yield_ema = 0.85f * dual_df_yield_ema + 0.15f * float(1u + n_acc);
+                            prev_df_acc       = n_acc;
+                            prev_df_full      = (m_a >= 2u && n_acc >= m_a);
+                        } else {
+                            prev_df_acc  = n_acc;
+                            prev_df_full = (m_a >= 3u && n_acc >= m_a);
+                            if (!drafted_by_dflash2 && !drafted_by_eagle1l && m_a > 0u) {
+                                pld.on_verify_result(m_a, n_acc);
+                            }
                         }
                         if (pld_stats) {
                             if (n_acc >= 2u) ++pld_stats->multi_accept_steps;

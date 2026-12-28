@@ -1,9 +1,9 @@
 {
-  "architecture": "Dual-PS5 Full 4.25-Bit IQ4_XS (28L Head + 24L Tail + Single-Submit 5L DFlash-2 Aged-LFU Shortlist & Sequoia CTree-4/6 + Suffix Fast-Fire + Lossless Q4SK/SACK/FCOL Stochastic & GBNF Speculative Tree Rejection + 32-Slot 8-GiB Head/Tail NVMe SSD & 2048-Tok DFlash-2 KV Sync + Verified-Split Fast Boot)",
+  "architecture": "Dual-PS5 Full 4.25-Bit IQ4_XS (28L Head + 24L Tail + Single-Submit 5L DFlash-2 Q4AM-Preseeded Aged-LFU Shortlist & Mode-Aware Sequoia CTree-4/6 + _c1 Fast Single-Col Default + Suffix Fast-Fire + Two-Tier Lossless Q4SK/SACK/FCOL Stochastic & GBNF Tree Rejection + 32-Slot 8-GiB Head/Tail NVMe SSD & 2048-Tok DFlash-2 KV Sync + Verified-Split Fast Boot)",
   "equivalence": {
-    "diff_01": 31,
-    "diff_02": 52,
-    "diff_12": 31,
+    "diff_01": 83,
+    "diff_02": 75,
+    "diff_12": 75,
     "modes": {
       "off": {
         "ids": [
@@ -59,21 +59,21 @@
           8296,
           39717,
           24,
-          44476,
-          15187,
-          24,
           6541,
           1574,
           18603,
           81080,
+          34568,
+          3762,
           1574,
           180574,
-          1657,
-          8722,
+          220,
+          32,
+          96930,
+          1809,
+          43,
+          47855,
           11114,
-          220,
-          32,
-          34568,
           200007,
           200022,
           140680,
@@ -81,286 +81,6 @@
           76976,
           200023,
           25,
-          3721,
-          44586,
-          81828,
-          5071,
-          26,
-          4061,
-          14043,
-          26524,
-          168183,
-          24973,
-          130883,
-          140412,
-          13678,
-          6258,
-          26520,
-          24,
-          2467,
-          4061,
-          148974,
-          33567,
-          6146,
-          22274,
-          666,
-          8987,
-          2107,
-          2290,
-          6473,
-          1451,
-          5453,
-          806,
-          26520,
-          30352,
-          7947,
-          323,
-          19055,
-          393,
-          4557,
-          70432,
-          194227,
-          8034,
-          1574,
-          25,
-          3721,
-          10419,
-          3089,
-          144495,
-          34874,
-          2508,
-          26524,
-          14165,
-          148974,
-          65826,
-          262,
-          4061
-        ],
-        "trace_sample": [
-          {
-            "cols": 0,
-            "id": 328,
-            "margin": 145.1431884765625,
-            "src": 0
-          },
-          {
-            "cols": 1,
-            "id": 19669,
-            "margin": 111.06340026855469,
-            "src": 0
-          },
-          {
-            "cols": 1,
-            "id": 200023,
-            "margin": 112.41299438476562,
-            "src": 0
-          },
-          {
-            "cols": 1,
-            "id": 51015,
-            "margin": 33.59405517578125,
-            "src": 0
-          },
-          {
-            "cols": 1,
-            "id": 5959,
-            "margin": 87.64469909667969,
-            "src": 0
-          },
-          {
-            "cols": 1,
-            "id": 69259,
-            "margin": 19.88958740234375,
-            "src": 0
-          },
-          {
-            "cols": 1,
-            "id": 24973,
-            "margin": 67.19525146484375,
-            "src": 0
-          },
-          {
-            "cols": 1,
-            "id": 130883,
-            "margin": 53.99074935913086,
-            "src": 0
-          },
-          {
-            "cols": 1,
-            "id": 341,
-            "margin": 109.6847152709961,
-            "src": 0
-          },
-          {
-            "cols": 1,
-            "id": 4061,
-            "margin": 74.42500305175781,
-            "src": 0
-          },
-          {
-            "cols": 1,
-            "id": 148974,
-            "margin": 45.04419708251953,
-            "src": 0
-          },
-          {
-            "cols": 1,
-            "id": 159689,
-            "margin": 61.50948715209961,
-            "src": 0
-          },
-          {
-            "cols": 1,
-            "id": 63623,
-            "margin": 51.8062858581543,
-            "src": 0
-          },
-          {
-            "cols": 1,
-            "id": 18504,
-            "margin": 84.04876708984375,
-            "src": 0
-          },
-          {
-            "cols": 1,
-            "id": 1789,
-            "margin": 72.33362579345703,
-            "src": 0
-          },
-          {
-            "cols": 1,
-            "id": 1453,
-            "margin": 109.0406723022461,
-            "src": 0
-          },
-          {
-            "cols": 1,
-            "id": 310,
-            "margin": 96.06527709960938,
-            "src": 0
-          },
-          {
-            "cols": 1,
-            "id": 220,
-            "margin": 119.15309143066406,
-            "src": 0
-          },
-          {
-            "cols": 1,
-            "id": 32,
-            "margin": 145.27978515625,
-            "src": 0
-          },
-          {
-            "cols": 1,
-            "id": 81080,
-            "margin": 64.11196899414062,
-            "src": 0
-          },
-          {
-            "cols": 1,
-            "id": 34568,
-            "margin": 70.72760772705078,
-            "src": 0
-          },
-          {
-            "cols": 1,
-            "id": 3762,
-            "margin": 88.68562316894531,
-            "src": 0
-          },
-          {
-            "cols": 1,
-            "id": 1574,
-            "margin": 96.01211547851562,
-            "src": 0
-          },
-          {
-            "cols": 1,
-            "id": 29733,
-            "margin": 9.81878662109375,
-            "src": 0
-          }
-        ],
-        "decode_tps": 25.745158382086842,
-        "prefill_ms": 1021.119076
-      },
-      "suffix": {
-        "ids": [
-          328,
-          19669,
-          200023,
-          51015,
-          5959,
-          69259,
-          24973,
-          130883,
-          341,
-          4061,
-          148974,
-          159689,
-          63623,
-          18504,
-          1789,
-          1453,
-          310,
-          220,
-          32,
-          81080,
-          34568,
-          3762,
-          1574,
-          29733,
-          220,
-          32,
-          81080,
-          34568,
-          3762,
-          26,
-          97147,
-          11341,
-          18504,
-          37710,
-          1574,
-          2922,
-          47649,
-          24973,
-          130883,
-          38,
-          140412,
-          26520,
-          24,
-          28739,
-          57522,
-          81828,
-          24,
-          13799,
-          13237,
-          300,
-          1574,
-          6545,
-          148974,
-          159689,
-          63623,
-          38,
-          33567,
-          15901,
-          24,
-          24959,
-          1740,
-          15726,
-          24,
-          11190,
-          7233,
-          14043,
-          1574,
-          200007,
-          200022,
-          140680,
-          328,
-          76976,
-          200023,
-          22,
           3721,
           3094,
           93498,
@@ -370,15 +90,8 @@
           24973,
           130883,
           30095,
-          806,
-          26520,
+          129223,
           30352,
-          618,
-          63490,
-          8987,
-          92547,
-          2230,
-          22567,
           6258,
           7723,
           1738,
@@ -391,181 +104,188 @@
           63623,
           33567,
           6146,
+          20487,
           22274,
-          310,
-          11190,
-          4077,
-          262,
-          4061,
+          666,
+          8987,
+          2107,
           2290,
-          2858,
+          6473,
+          1451,
           21309,
           63203,
           7947,
           323,
-          19055,
-          19524,
-          11381,
+          11806,
+          6412,
+          14043,
+          341,
+          34874,
           1574,
-          22,
+          25,
           3721,
-          103196,
-          1913,
+          50,
           10920,
+          24973,
+          81828,
           26524,
-          66402,
-          81828
+          14947,
+          31276,
+          63623,
+          948,
+          24959,
+          14270
         ],
         "trace_sample": [
           {
             "cols": 0,
             "id": 328,
-            "margin": 145.1431884765625,
+            "margin": 145.1216278076172,
             "src": 0
           },
           {
-            "cols": 5,
+            "cols": 1,
             "id": 19669,
-            "margin": 112.07391357421875,
-            "src": 1
+            "margin": 111.77034759521484,
+            "src": 0
           },
           {
-            "cols": 5,
+            "cols": 1,
             "id": 200023,
-            "margin": 115.42324829101562,
-            "src": 3
+            "margin": 113.4488525390625,
+            "src": 0
           },
           {
             "cols": 1,
             "id": 51015,
-            "margin": 32.27861022949219,
+            "margin": 32.72100830078125,
             "src": 0
           },
           {
             "cols": 1,
             "id": 5959,
-            "margin": 87.2196044921875,
+            "margin": 86.8642807006836,
             "src": 0
           },
           {
             "cols": 1,
             "id": 69259,
-            "margin": 18.241416931152344,
+            "margin": 19.893508911132812,
             "src": 0
           },
           {
-            "cols": 4,
+            "cols": 1,
             "id": 24973,
-            "margin": 66.54562377929688,
-            "src": 1
+            "margin": 66.44865417480469,
+            "src": 0
           },
           {
-            "cols": 4,
+            "cols": 1,
             "id": 130883,
-            "margin": 53.11619567871094,
-            "src": 1
+            "margin": 54.64811325073242,
+            "src": 0
           },
           {
-            "cols": 4,
+            "cols": 1,
             "id": 341,
-            "margin": 108.82535552978516,
-            "src": 1
+            "margin": 109.33568572998047,
+            "src": 0
           },
           {
-            "cols": 4,
+            "cols": 1,
             "id": 4061,
-            "margin": 74.01253509521484,
-            "src": 3
+            "margin": 73.49642944335938,
+            "src": 0
           },
           {
-            "cols": 5,
+            "cols": 1,
             "id": 148974,
-            "margin": 44.3840446472168,
-            "src": 1
+            "margin": 44.438743591308594,
+            "src": 0
           },
           {
-            "cols": 5,
+            "cols": 1,
             "id": 159689,
-            "margin": 59.27503204345703,
-            "src": 1
+            "margin": 60.86509704589844,
+            "src": 0
           },
           {
-            "cols": 5,
+            "cols": 1,
             "id": 63623,
-            "margin": 52.15373992919922,
-            "src": 1
+            "margin": 52.461273193359375,
+            "src": 0
           },
           {
-            "cols": 5,
+            "cols": 1,
             "id": 18504,
-            "margin": 84.42691040039062,
-            "src": 1
+            "margin": 84.21320343017578,
+            "src": 0
           },
           {
-            "cols": 5,
+            "cols": 1,
             "id": 1789,
-            "margin": 72.52317810058594,
-            "src": 3
+            "margin": 72.26465606689453,
+            "src": 0
           },
           {
-            "cols": 5,
+            "cols": 1,
             "id": 1453,
-            "margin": 109.64781951904297,
-            "src": 1
+            "margin": 109.80769348144531,
+            "src": 0
           },
           {
-            "cols": 5,
+            "cols": 1,
             "id": 310,
-            "margin": 98.05135345458984,
-            "src": 1
+            "margin": 96.52149200439453,
+            "src": 0
           },
           {
-            "cols": 5,
+            "cols": 1,
             "id": 220,
-            "margin": 119.26496887207031,
-            "src": 1
+            "margin": 118.44889068603516,
+            "src": 0
           },
           {
-            "cols": 5,
+            "cols": 1,
             "id": 32,
-            "margin": 145.64901733398438,
-            "src": 1
+            "margin": 143.07553100585938,
+            "src": 0
           },
           {
-            "cols": 5,
+            "cols": 1,
             "id": 81080,
-            "margin": 62.9366455078125,
-            "src": 3
+            "margin": 62.8626594543457,
+            "src": 0
           },
           {
-            "cols": 4,
+            "cols": 1,
             "id": 34568,
-            "margin": 69.8214111328125,
-            "src": 1
+            "margin": 70.07243347167969,
+            "src": 0
           },
           {
-            "cols": 4,
+            "cols": 1,
             "id": 3762,
-            "margin": 85.8732681274414,
-            "src": 1
+            "margin": 85.03353118896484,
+            "src": 0
           },
           {
-            "cols": 4,
+            "cols": 1,
             "id": 1574,
-            "margin": 96.74066925048828,
-            "src": 3
+            "margin": 95.14350128173828,
+            "src": 0
           },
           {
             "cols": 1,
             "id": 29733,
-            "margin": 7.029754638671875,
+            "margin": 9.77001953125,
             "src": 0
           }
         ],
-        "decode_tps": 28.790448263255595,
-        "prefill_ms": 1023.987629
+        "decode_tps": 26.503795293400103,
+        "prefill_ms": 1024.141665
       },
-      "dflash2_ctree6": {
+      "suffix": {
         "ids": [
           328,
           19669,
@@ -623,17 +343,17 @@
           1574,
           18603,
           81080,
-          1574,
-          180574,
-          1657,
-          8722,
-          11114,
-          220,
-          32,
           34568,
           3762,
           1574,
-          7533,
+          180574,
+          220,
+          32,
+          96930,
+          1809,
+          43,
+          47855,
+          11114,
           200007,
           200022,
           140680,
@@ -700,7 +420,287 @@
           {
             "cols": 0,
             "id": 328,
-            "margin": 145.1431884765625,
+            "margin": 145.1216278076172,
+            "src": 0
+          },
+          {
+            "cols": 5,
+            "id": 19669,
+            "margin": 112.07391357421875,
+            "src": 1
+          },
+          {
+            "cols": 5,
+            "id": 200023,
+            "margin": 115.42324829101562,
+            "src": 3
+          },
+          {
+            "cols": 1,
+            "id": 51015,
+            "margin": 32.10365295410156,
+            "src": 0
+          },
+          {
+            "cols": 1,
+            "id": 5959,
+            "margin": 87.03009033203125,
+            "src": 0
+          },
+          {
+            "cols": 1,
+            "id": 69259,
+            "margin": 19.520973205566406,
+            "src": 0
+          },
+          {
+            "cols": 4,
+            "id": 24973,
+            "margin": 66.35871887207031,
+            "src": 1
+          },
+          {
+            "cols": 4,
+            "id": 130883,
+            "margin": 52.14531707763672,
+            "src": 1
+          },
+          {
+            "cols": 4,
+            "id": 341,
+            "margin": 110.77361297607422,
+            "src": 1
+          },
+          {
+            "cols": 4,
+            "id": 4061,
+            "margin": 74.23033905029297,
+            "src": 3
+          },
+          {
+            "cols": 5,
+            "id": 148974,
+            "margin": 44.68706512451172,
+            "src": 1
+          },
+          {
+            "cols": 5,
+            "id": 159689,
+            "margin": 61.37765121459961,
+            "src": 1
+          },
+          {
+            "cols": 5,
+            "id": 63623,
+            "margin": 51.55773162841797,
+            "src": 1
+          },
+          {
+            "cols": 5,
+            "id": 18504,
+            "margin": 83.59345245361328,
+            "src": 1
+          },
+          {
+            "cols": 5,
+            "id": 1789,
+            "margin": 71.70585632324219,
+            "src": 3
+          },
+          {
+            "cols": 5,
+            "id": 1453,
+            "margin": 109.69605255126953,
+            "src": 1
+          },
+          {
+            "cols": 5,
+            "id": 310,
+            "margin": 97.70736694335938,
+            "src": 1
+          },
+          {
+            "cols": 5,
+            "id": 220,
+            "margin": 119.22293090820312,
+            "src": 1
+          },
+          {
+            "cols": 5,
+            "id": 32,
+            "margin": 143.90460205078125,
+            "src": 1
+          },
+          {
+            "cols": 5,
+            "id": 81080,
+            "margin": 63.215293884277344,
+            "src": 3
+          },
+          {
+            "cols": 4,
+            "id": 34568,
+            "margin": 69.79936218261719,
+            "src": 1
+          },
+          {
+            "cols": 4,
+            "id": 3762,
+            "margin": 87.63516235351562,
+            "src": 1
+          },
+          {
+            "cols": 4,
+            "id": 1574,
+            "margin": 96.88384246826172,
+            "src": 3
+          },
+          {
+            "cols": 1,
+            "id": 29733,
+            "margin": 9.860595703125,
+            "src": 0
+          }
+        ],
+        "decode_tps": 29.482137366094772,
+        "prefill_ms": 1023.416388
+      },
+      "dflash2_ctree6": {
+        "ids": [
+          328,
+          19669,
+          200023,
+          51015,
+          5959,
+          69259,
+          24973,
+          130883,
+          341,
+          4061,
+          148974,
+          159689,
+          63623,
+          18504,
+          1789,
+          1453,
+          310,
+          220,
+          32,
+          81080,
+          34568,
+          3762,
+          1574,
+          29733,
+          220,
+          32,
+          81080,
+          34568,
+          3762,
+          26,
+          97147,
+          5720,
+          38,
+          24973,
+          130883,
+          144495,
+          63203,
+          24,
+          4061,
+          25186,
+          33567,
+          6146,
+          22274,
+          24,
+          159689,
+          63623,
+          151507,
+          24,
+          69259,
+          8296,
+          39717,
+          24,
+          6541,
+          1574,
+          18603,
+          81080,
+          34568,
+          3762,
+          1574,
+          180574,
+          220,
+          32,
+          96930,
+          1809,
+          43,
+          47855,
+          11114,
+          200007,
+          200022,
+          140680,
+          328,
+          76976,
+          200023,
+          25,
+          3721,
+          44586,
+          130883,
+          144495,
+          63203,
+          26524,
+          168183,
+          26520,
+          39717,
+          13678,
+          6258,
+          7723,
+          1738,
+          14341,
+          24,
+          22149,
+          129223,
+          30352,
+          2467,
+          4061,
+          148974,
+          63623,
+          33567,
+          22274,
+          310,
+          11190,
+          15901,
+          9090,
+          1648,
+          110603,
+          1574,
+          25,
+          3721,
+          6545,
+          148974,
+          28739,
+          44130,
+          11815,
+          26524,
+          117308,
+          6146,
+          22274,
+          666,
+          8987,
+          2107,
+          4243,
+          660,
+          290,
+          10859,
+          2978,
+          24,
+          1017,
+          24973,
+          26520
+        ],
+        "trace_sample": [
+          {
+            "cols": 0,
+            "id": 328,
+            "margin": 145.1216278076172,
             "src": 0
           },
           {
@@ -842,8 +842,8 @@
             "src": 4
           }
         ],
-        "decode_tps": 41.014446051026226,
-        "prefill_ms": 1046.982242
+        "decode_tps": 39.69853989101623,
+        "prefill_ms": 1045.279424
       }
     }
   },
@@ -852,29 +852,29 @@
       "block_tokens": 4,
       "max_verify": 3,
       "p_min": 0.46,
-      "mean_server_tps": 36.93,
-      "avg_draft_ms": 7.449,
-      "avg_inject_ms": 0.202,
-      "dflash2_checked": 373,
-      "dflash2_accepted": 252,
-      "tree_branch_steps": 91,
-      "tree_branch_rescues": 22,
-      "avg_draft_emitted": 2.738,
-      "dflash2_acceptance_rate": 0.6756,
-      "avg_accepted_plus_anchor_per_step": 2.1,
-      "avg_wire_tx_kib_per_step": 132.02,
-      "avg_wire_rx_kib_per_step": 0.545,
+      "mean_server_tps": 38.56,
+      "avg_draft_ms": 6.272,
+      "avg_inject_ms": 0.205,
+      "dflash2_checked": 395,
+      "dflash2_accepted": 262,
+      "tree_branch_steps": 36,
+      "tree_branch_rescues": 12,
+      "avg_draft_emitted": 2.741,
+      "dflash2_acceptance_rate": 0.6633,
+      "avg_accepted_plus_anchor_per_step": 2.17,
+      "avg_wire_tx_kib_per_step": 132.98,
+      "avg_wire_rx_kib_per_step": 0.553,
       "runs": {
         "cpp20_coding": {
-          "server_decode_tps": 41.02,
-          "client_decode_tps": 41.27,
-          "ttft_ms": 1114.34,
+          "server_decode_tps": 42.2,
+          "client_decode_tps": 42.47,
+          "ttft_ms": 1113.53,
           "completion_tokens": 256
         },
         "japanese_chat": {
-          "server_decode_tps": 32.84,
-          "client_decode_tps": 33.0,
-          "ttft_ms": 1157.0,
+          "server_decode_tps": 34.92,
+          "client_decode_tps": 35.11,
+          "ttft_ms": 1159.18,
           "completion_tokens": 256
         }
       }
@@ -883,29 +883,29 @@
       "block_tokens": 4,
       "max_verify": 3,
       "p_min": 0.48,
-      "mean_server_tps": 36.61,
-      "avg_draft_ms": 7.346,
-      "avg_inject_ms": 0.196,
-      "dflash2_checked": 379,
-      "dflash2_accepted": 253,
-      "tree_branch_steps": 94,
-      "tree_branch_rescues": 21,
-      "avg_draft_emitted": 2.754,
-      "dflash2_acceptance_rate": 0.6675,
-      "avg_accepted_plus_anchor_per_step": 2.091,
-      "avg_wire_tx_kib_per_step": 132.13,
-      "avg_wire_rx_kib_per_step": 0.541,
+      "mean_server_tps": 38.51,
+      "avg_draft_ms": 6.278,
+      "avg_inject_ms": 0.203,
+      "dflash2_checked": 390,
+      "dflash2_accepted": 259,
+      "tree_branch_steps": 28,
+      "tree_branch_rescues": 8,
+      "avg_draft_emitted": 2.657,
+      "dflash2_acceptance_rate": 0.6641,
+      "avg_accepted_plus_anchor_per_step": 2.146,
+      "avg_wire_tx_kib_per_step": 130.27,
+      "avg_wire_rx_kib_per_step": 0.548,
       "runs": {
         "cpp20_coding": {
-          "server_decode_tps": 41.4,
-          "client_decode_tps": 41.65,
-          "ttft_ms": 1112.88,
+          "server_decode_tps": 42.24,
+          "client_decode_tps": 42.51,
+          "ttft_ms": 1111.69,
           "completion_tokens": 256
         },
         "japanese_chat": {
-          "server_decode_tps": 31.82,
-          "client_decode_tps": 31.97,
-          "ttft_ms": 1161.49,
+          "server_decode_tps": 34.79,
+          "client_decode_tps": 34.98,
+          "ttft_ms": 1159.79,
           "completion_tokens": 256
         }
       }
@@ -914,29 +914,29 @@
       "block_tokens": 4,
       "max_verify": 3,
       "p_min": 0.5,
-      "mean_server_tps": 36.46,
-      "avg_draft_ms": 7.414,
+      "mean_server_tps": 37.04,
+      "avg_draft_ms": 6.265,
       "avg_inject_ms": 0.196,
-      "dflash2_checked": 383,
-      "dflash2_accepted": 252,
-      "tree_branch_steps": 93,
-      "tree_branch_rescues": 24,
-      "avg_draft_emitted": 2.754,
-      "dflash2_acceptance_rate": 0.658,
-      "avg_accepted_plus_anchor_per_step": 2.082,
-      "avg_wire_tx_kib_per_step": 131.99,
-      "avg_wire_rx_kib_per_step": 0.54,
+      "dflash2_checked": 384,
+      "dflash2_accepted": 248,
+      "tree_branch_steps": 32,
+      "tree_branch_rescues": 8,
+      "avg_draft_emitted": 2.575,
+      "dflash2_acceptance_rate": 0.6458,
+      "avg_accepted_plus_anchor_per_step": 2.051,
+      "avg_wire_tx_kib_per_step": 126.64,
+      "avg_wire_rx_kib_per_step": 0.531,
       "runs": {
         "cpp20_coding": {
-          "server_decode_tps": 41.42,
-          "client_decode_tps": 41.67,
-          "ttft_ms": 1112.14,
+          "server_decode_tps": 40.08,
+          "client_decode_tps": 40.32,
+          "ttft_ms": 1112.27,
           "completion_tokens": 256
         },
         "japanese_chat": {
-          "server_decode_tps": 31.5,
-          "client_decode_tps": 31.65,
-          "ttft_ms": 1161.29,
+          "server_decode_tps": 34.0,
+          "client_decode_tps": 34.17,
+          "ttft_ms": 1161.57,
           "completion_tokens": 256
         }
       }
@@ -945,29 +945,29 @@
       "block_tokens": 5,
       "max_verify": 5,
       "p_min": 0.48,
-      "mean_server_tps": 34.21,
-      "avg_draft_ms": 8.969,
-      "avg_inject_ms": 0.203,
-      "dflash2_checked": 404,
-      "dflash2_accepted": 263,
-      "tree_branch_steps": 118,
-      "tree_branch_rescues": 23,
-      "avg_draft_emitted": 3.162,
-      "dflash2_acceptance_rate": 0.651,
-      "avg_accepted_plus_anchor_per_step": 2.164,
-      "avg_wire_tx_kib_per_step": 142.77,
-      "avg_wire_rx_kib_per_step": 0.399,
+      "mean_server_tps": 34.13,
+      "avg_draft_ms": 6.974,
+      "avg_inject_ms": 0.697,
+      "dflash2_checked": 377,
+      "dflash2_accepted": 245,
+      "tree_branch_steps": 0,
+      "tree_branch_rescues": 0,
+      "avg_draft_emitted": 2.308,
+      "dflash2_acceptance_rate": 0.6499,
+      "avg_accepted_plus_anchor_per_step": 2.004,
+      "avg_wire_tx_kib_per_step": 119.14,
+      "avg_wire_rx_kib_per_step": 0.365,
       "runs": {
         "cpp20_coding": {
-          "server_decode_tps": 38.71,
-          "client_decode_tps": 39.0,
-          "ttft_ms": 1130.61,
+          "server_decode_tps": 36.53,
+          "client_decode_tps": 36.8,
+          "ttft_ms": 1129.09,
           "completion_tokens": 256
         },
         "japanese_chat": {
-          "server_decode_tps": 29.71,
-          "client_decode_tps": 29.88,
-          "ttft_ms": 1177.0,
+          "server_decode_tps": 31.72,
+          "client_decode_tps": 31.93,
+          "ttft_ms": 1175.62,
           "completion_tokens": 256
         }
       }
@@ -976,29 +976,29 @@
       "block_tokens": 6,
       "max_verify": 5,
       "p_min": 0.48,
-      "mean_server_tps": 35.56,
-      "avg_draft_ms": 9.595,
-      "avg_inject_ms": 0.21,
-      "dflash2_checked": 412,
-      "dflash2_accepted": 271,
-      "tree_branch_steps": 99,
-      "tree_branch_rescues": 22,
-      "avg_draft_emitted": 3.199,
-      "dflash2_acceptance_rate": 0.6578,
-      "avg_accepted_plus_anchor_per_step": 2.249,
-      "avg_wire_tx_kib_per_step": 145.03,
-      "avg_wire_rx_kib_per_step": 0.575,
+      "mean_server_tps": 34.57,
+      "avg_draft_ms": 7.504,
+      "avg_inject_ms": 0.706,
+      "dflash2_checked": 373,
+      "dflash2_accepted": 252,
+      "tree_branch_steps": 0,
+      "tree_branch_rescues": 0,
+      "avg_draft_emitted": 2.284,
+      "dflash2_acceptance_rate": 0.6756,
+      "avg_accepted_plus_anchor_per_step": 2.05,
+      "avg_wire_tx_kib_per_step": 119.26,
+      "avg_wire_rx_kib_per_step": 0.367,
       "runs": {
         "cpp20_coding": {
-          "server_decode_tps": 40.85,
-          "client_decode_tps": 41.19,
-          "ttft_ms": 1131.41,
+          "server_decode_tps": 36.36,
+          "client_decode_tps": 36.65,
+          "ttft_ms": 1131.09,
           "completion_tokens": 256
         },
         "japanese_chat": {
-          "server_decode_tps": 30.28,
-          "client_decode_tps": 30.47,
-          "ttft_ms": 1179.84,
+          "server_decode_tps": 32.78,
+          "client_decode_tps": 33.01,
+          "ttft_ms": 1181.76,
           "completion_tokens": 256
         }
       }
@@ -1008,141 +1008,37 @@
     "block_tokens": 4,
     "max_verify": 3,
     "p_min": 0.46,
-    "mean_server_tps": 36.93
+    "mean_server_tps": 38.56
   },
   "workloads": {
     "english_chat": {
       "sse": {
-        "ttft_ms": 1112.12,
-        "total_ms": 7681.03,
+        "ttft_ms": 1109.84,
+        "total_ms": 7696.07,
         "completion_tokens": 256,
         "prompt_tokens": 172,
-        "client_decode_tps": 38.82,
+        "client_decode_tps": 38.72,
         "server_timings": null,
         "finish_reason": "length",
         "reasoning_preview": "Compare RDNA 2 Wave64 subgroup reductions against LDS tree reductions and give practical kernel rules.\n\nNeed answer: RDNA2 Wave64 subgroup reductions vs LDS tree reductions. Practical kernel rules.\n\nProbably discuss hardware: wavefront 64, ",
-        "content_preview": "On RDNA 2 (Navi 1x / 2x, `gfx1010` - `gfx1030`) a reduction is not one operation. You have two completely different mechanisms, with different cost models, and picking the wrong one is the #1 reason reductions are 2-5x slower than they should be.\n\n### 1. The two mechanisms\n\n**A. Wave64 Subgroup Reduction - in-register, no memory**\n\nRDNA 2 executes in wavefro",
-        "content_full": "On RDNA 2 (Navi 1x / 2x, `gfx1010` - `gfx1030`) a reduction is not one operation. You have two completely different mechanisms, with different cost models, and picking the wrong one is the #1 reason reductions are 2-5x slower than they should be.\n\n### 1. The two mechanisms\n\n**A. Wave64 Subgroup Reduction - in-register, no memory**\n\nRDNA 2 executes in wavefronts of **64 lanes** (vs 32 on RDNA 1 / GCN).",
+        "content_preview": "On RDNA 2 (Navi 2x, CDNA 2 is different) a **wavefront is 64 lanes**. That is the fundamental unit of execution, scheduling, and most fast communication. Everything else - workgroup, LDS, global memory - is slower, more visible, and more expensive.\n\nA reduction is not one problem. It is three:\n\n1. **Intra-wave reduction:** 64 values -> 1 value, all in one wa",
+        "content_full": "On RDNA 2 (Navi 2x, CDNA 2 is different) a **wavefront is 64 lanes**. That is the fundamental unit of execution, scheduling, and most fast communication. Everything else - workgroup, LDS, global memory - is slower, more visible, and more expensive.\n\nA reduction is not one problem. It is three:\n\n1. **Intra-wave reduction:** 64 values -> 1 value, all in one wavefront\n2. **Inter-wave reduction:** N wavefronts in a workgroup -> 1 value\n3",
         "tool_calls_count": 0
       },
-      "server_decode_tps": 38.59,
-      "server_prefill_ms": 1045.820596,
+      "server_decode_tps": 38.49,
+      "server_prefill_ms": 1043.43957,
       "mtp_speculative": {
-        "acceptance_rate": 0.6974466596712137,
-        "accepted": 1994,
+        "acceptance_rate": 0.6815420071234025,
+        "accepted": 3253,
         "active": true,
         "ckpt_individual_fallbacks": 0,
         "ckpt_vk_batches": 0,
         "ckpt_vk_tensors": 0,
         "configured": true,
         "cross_turn_escapes": 0,
-        "dflash2_accepted": 1737,
-        "dflash2_drafts": 2543,
-        "drafts": 2859,
-        "duplicate_turns_collapsed": 0,
-        "eagle1l_loaded": false,
-        "eagle_accepted": 0,
-        "eagle_drafts": 0,
-        "fallback_requests": 0,
-        "gpu_rollbacks": 0,
-        "lazy_gbnf_activations": 0,
-        "lookahead_accepted": 0,
-        "lookahead_drafts": 0,
-        "loop_escapes": 19,
-        "mode": "dual_ps5_28l_24l_iq4xs_dflash2_5l",
-        "model_nextn_layers": 0,
-        "mtp2_accepted": 0,
-        "mtp2_drafts": 0,
-        "mtp3_accepted": 0,
-        "mtp3_drafts": 0,
-        "multi_accept_steps": 603,
-        "ngram_accepted": 257,
-        "ngram_drafts": 316,
-        "prior_reasoning_pruned": 0,
-        "recovery_batches": 0,
-        "rejected": 865,
-        "session_corpus_tokens": 874,
-        "thought_loop_closures": 19,
-        "tree_branch_rescues": 130,
-        "tree_branch_steps": 605,
-        "width4_accept_steps": 358
-      },
-      "dual_pipeline": {
-        "avg_decode_rpc_us": 25633.1470323741,
-        "avg_dtail_wait_us": 7986.5849194729135,
-        "bytes_rx": 5773864,
-        "bytes_tx": 778011088,
-        "decode_steps": 2224,
-        "dflash2_block_tokens": 4,
-        "dflash2_p_min": 0.47999998927116394,
-        "dflash2_steps": 1490,
-        "dtail_wait_steps": 1366,
-        "idle_la_hit_steps": 0,
-        "last_decode_rpc_us": 24968,
-        "peer_port": 8089,
-        "prefill_chunks_sent": 198,
-        "prefill_pipelined_chunks": 169,
-        "role": "head",
-        "rpc_port": 8089,
-        "tail_available_direct_bytes": 1279918080,
-        "tail_available_flexible_bytes": 348127232,
-        "tail_live_swa_bytes": 0,
-        "tail_n_ctx": 131072,
-        "tail_seq_pos_max": 426,
-        "tail_seq_pos_min": 0,
-        "tail_slot_bytes": 61459312,
-        "tail_status_cached": true,
-        "tail_trunk_layers": 24,
-        "total_dtail_wait_us": 10909675
-      },
-      "glim_dflash2": {
-        "block_tokens": 4,
-        "direct_ram_bytes": 1937056768,
-        "draft_calls": 1527,
-        "draft_us": 12556683,
-        "drafted_tokens": 4433,
-        "enabled": true,
-        "flexible_ram_bytes": 0,
-        "idle_la_hits_a": 0,
-        "idle_la_hits_b": 0,
-        "idle_la_runs": 0,
-        "idle_la_tries": 0,
-        "idle_la_us": 0,
-        "inject_calls": 1868,
-        "inject_tokens": 14682,
-        "inject_us": 1478858,
-        "loaded": true,
-        "p_min": 0.47999998927116394
-      }
-    },
-    "japanese_chat": {
-      "sse": {
-        "ttft_ms": 1357.07,
-        "total_ms": 7894.61,
-        "completion_tokens": 256,
-        "prompt_tokens": 214,
-        "client_decode_tps": 39.01,
-        "server_timings": null,
-        "finish_reason": "length",
-        "reasoning_preview": "PS5を2台ともNativeTitleで解放し、全52層を本物の4.25-bit IQ4_XSで28層＋24層に分割しつつ通信圧縮と5層DFlash-2投機デコードで動かす利点を分かりやすく解説してください。\n\nWe need explain benefits. Probably fictional? NativeTitle? PS5 jailbreak? Need explain clearly. Probably user wants explanation. Should not prov",
-        "content_preview": "これは、**「2台のPS5を、1台の巨大なAIサーバーとして使う」** という実験設定ですね。\n\n普通のPS5 1台では動かない52層の大規模モデルを、2台に分割して動かすことで何が嬉しいのか、仕組みごとに分かりやすく解説します。\n\n### 全体像：なぜ2台に分けるのか？\n\n52層のモデルは、メモリが足りません。1台のPS5のメモリ（16GB GDDR6）では、モデル本体 + 計算",
-        "content_full": "これは、**「2台のPS5を、1台の巨大なAIサーバーとして使う」** という実験設定ですね。\n\n普通のPS5 1台では動かない52層の大規模モデルを、2台に分割して動かすことで何が嬉しいのか、仕組みごとに分かりやすく解説します。\n\n### 全体像：なぜ2台に分けるのか？\n\n52層のモデルは、メモリが足りません。1台のPS5のメモリ（16GB GDDR6）では、モデル本体 + 計算",
-        "tool_calls_count": 0
-      },
-      "server_decode_tps": 38.78,
-      "server_prefill_ms": 1289.793639,
-      "mtp_speculative": {
-        "acceptance_rate": 0.6984957488554611,
-        "accepted": 2136,
-        "active": true,
-        "ckpt_individual_fallbacks": 0,
-        "ckpt_vk_batches": 0,
-        "ckpt_vk_tensors": 0,
-        "configured": true,
-        "cross_turn_escapes": 0,
-        "dflash2_accepted": 1835,
-        "dflash2_drafts": 2696,
-        "drafts": 3058,
+        "dflash2_accepted": 2842,
+        "dflash2_drafts": 4294,
+        "drafts": 4773,
         "duplicate_turns_collapsed": 0,
         "eagle1l_loaded": false,
         "eagle_accepted": 0,
@@ -1159,52 +1055,52 @@
         "mtp2_drafts": 0,
         "mtp3_accepted": 0,
         "mtp3_drafts": 0,
-        "multi_accept_steps": 645,
-        "ngram_accepted": 301,
-        "ngram_drafts": 362,
+        "multi_accept_steps": 929,
+        "ngram_accepted": 411,
+        "ngram_drafts": 479,
         "prior_reasoning_pruned": 0,
         "recovery_batches": 0,
-        "rejected": 922,
-        "session_corpus_tokens": 916,
-        "thought_loop_closures": 20,
-        "tree_branch_rescues": 135,
-        "tree_branch_steps": 648,
-        "width4_accept_steps": 386
+        "rejected": 1520,
+        "session_corpus_tokens": 874,
+        "thought_loop_closures": 18,
+        "tree_branch_rescues": 78,
+        "tree_branch_steps": 361,
+        "width4_accept_steps": 599
       },
       "dual_pipeline": {
-        "avg_decode_rpc_us": 25700.635077186966,
-        "avg_dtail_wait_us": 7987.824054982818,
-        "bytes_rx": 5836616,
-        "bytes_tx": 793756380,
-        "decode_steps": 2332,
+        "avg_decode_rpc_us": 26435.603011635867,
+        "avg_dtail_wait_us": 6766.217516447368,
+        "bytes_rx": 17274728,
+        "bytes_tx": 368142080,
+        "decode_steps": 2922,
         "dflash2_block_tokens": 4,
-        "dflash2_p_min": 0.47999998927116394,
-        "dflash2_steps": 1598,
-        "dtail_wait_steps": 1455,
+        "dflash2_p_min": 0.44999998807907104,
+        "dflash2_steps": 2623,
+        "dtail_wait_steps": 2432,
         "idle_la_hit_steps": 0,
-        "last_decode_rpc_us": 21029,
+        "last_decode_rpc_us": 27396,
         "peer_port": 8089,
-        "prefill_chunks_sent": 201,
-        "prefill_pipelined_chunks": 171,
+        "prefill_chunks_sent": 80,
+        "prefill_pipelined_chunks": 53,
         "role": "head",
         "rpc_port": 8089,
-        "tail_available_direct_bytes": 1279918080,
-        "tail_available_flexible_bytes": 348127232,
+        "tail_available_direct_bytes": 1376387072,
+        "tail_available_flexible_bytes": 411041792,
         "tail_live_swa_bytes": 0,
         "tail_n_ctx": 131072,
-        "tail_seq_pos_max": 468,
+        "tail_seq_pos_max": 426,
         "tail_seq_pos_min": 0,
-        "tail_slot_bytes": 61459312,
+        "tail_slot_bytes": 0,
         "tail_status_cached": true,
         "tail_trunk_layers": 24,
-        "total_dtail_wait_us": 11622284
+        "total_dtail_wait_us": 16455441
       },
       "glim_dflash2": {
         "block_tokens": 4,
         "direct_ram_bytes": 1937056768,
-        "draft_calls": 1637,
-        "draft_us": 13408764,
-        "drafted_tokens": 4737,
+        "draft_calls": 2764,
+        "draft_us": 18473615,
+        "drafted_tokens": 7261,
         "enabled": true,
         "flexible_ram_bytes": 0,
         "idle_la_hits_a": 0,
@@ -1212,41 +1108,41 @@
         "idle_la_runs": 0,
         "idle_la_tries": 0,
         "idle_la_us": 0,
-        "inject_calls": 1984,
-        "inject_tokens": 15152,
-        "inject_us": 1507688,
+        "inject_calls": 2863,
+        "inject_tokens": 10673,
+        "inject_us": 920302,
         "loaded": true,
-        "p_min": 0.47999998927116394
+        "p_min": 0.44999998807907104
       }
     },
-    "cpp20_coding": {
+    "japanese_chat": {
       "sse": {
-        "ttft_ms": 1109.34,
-        "total_ms": 7287.72,
+        "ttft_ms": 1355.45,
+        "total_ms": 7993.84,
         "completion_tokens": 256,
-        "prompt_tokens": 174,
-        "client_decode_tps": 41.27,
+        "prompt_tokens": 214,
+        "client_decode_tps": 38.41,
         "server_timings": null,
         "finish_reason": "length",
-        "reasoning_preview": "Write self-contained C++20 lock-free SPSC ring buffer template with cache-line padding and unit assertions.\n\nNeed provide code. Probably single file with tests? Use assert.\n\nDesign: template<T, Capacity power of 2>. Use alignas(64) head tai",
-        "content_preview": "```cpp\n// Self-contained C++20 lock-free SPSC ring buffer\n// Single Producer / Single Consumer, bounded, power-of-two capacity.\n// Compile: g++ -std=c++20 -O2 -pthread -Wall -Wextra -Wpedantic main.cpp -o spsc_test && ./spsc_test\n\n#include <array>\n#include <atomic>\n#include <cassert>\n#include <cstddef>\n#include <cstdint>\n#include <iostream>\n#include <new>\n#i",
-        "content_full": "```cpp\n// Self-contained C++20 lock-free SPSC ring buffer\n// Single Producer / Single Consumer, bounded, power-of-two capacity.\n// Compile: g++ -std=c++20 -O2 -pthread -Wall -Wextra -Wpedantic main.cpp -o spsc_test && ./spsc_test\n\n#include <array>\n#include <atomic>\n#include <cassert>\n#include <cstddef>\n#include <cstdint>\n#include <iostream>\n#include <new>\n#include <stdexcept>\n#include <type_traits>\n#include <utility>\n\nnamespace spsc {\n\n// Cache line size",
+        "reasoning_preview": "PS5を2台ともBigAppで解放し、全52層を本物の4.25-bit IQ4_XSで28層＋24層に分割しつつ通信圧縮と5層DFlash-2投機デコードで動かす利点を分かりやすく解説してください。\n\nWe need explain benefits. Probably fictional? BigApp? PS5 jailbreak? Need explain in understandable way. Probably user wants explanation. N",
+        "content_preview": "これは、**「PS5 2台で、52層の巨大LLMを本物の4.25bit量子化で動かす」** というかなり特殊な分散推論構成です。\n\n分かりやすく言うと、普通のPC 1台ではメモリが足りないモデルを、**2台のPS5を1台のスーパーコンピュータに見立てて動かす** 試みです。\n\n### 1. なぜ2台のPS5なのか？ BigAppで解放する意味\n\nPS5のGPUは実はかなり",
+        "content_full": "これは、**「PS5 2台で、52層の巨大LLMを本物の4.25bit量子化で動かす」** というかなり特殊な分散推論構成です。\n\n分かりやすく言うと、普通のPC 1台ではメモリが足りないモデルを、**2台のPS5を1台のスーパーコンピュータに見立てて動かす** 試みです。\n\n### 1. なぜ2台のPS5なのか？ BigAppで解放する意味\n\nPS5のGPUは実はかなり",
         "tool_calls_count": 0
       },
-      "server_decode_tps": 41.03,
-      "server_prefill_ms": 1042.836014,
+      "server_decode_tps": 38.19,
+      "server_prefill_ms": 1287.546202,
       "mtp_speculative": {
-        "acceptance_rate": 0.7013505217925108,
-        "accepted": 2285,
+        "acceptance_rate": 0.6810691318327974,
+        "accepted": 3389,
         "active": true,
         "ckpt_individual_fallbacks": 0,
         "ckpt_vk_batches": 0,
         "ckpt_vk_tensors": 0,
         "configured": true,
         "cross_turn_escapes": 0,
-        "dflash2_accepted": 1968,
-        "dflash2_drafts": 2876,
-        "drafts": 3258,
+        "dflash2_accepted": 2934,
+        "dflash2_drafts": 4450,
+        "drafts": 4976,
         "duplicate_turns_collapsed": 0,
         "eagle1l_loaded": false,
         "eagle_accepted": 0,
@@ -1263,52 +1159,52 @@
         "mtp2_drafts": 0,
         "mtp3_accepted": 0,
         "mtp3_drafts": 0,
-        "multi_accept_steps": 694,
-        "ngram_accepted": 317,
-        "ngram_drafts": 382,
+        "multi_accept_steps": 971,
+        "ngram_accepted": 455,
+        "ngram_drafts": 526,
         "prior_reasoning_pruned": 0,
         "recovery_batches": 0,
-        "rejected": 973,
-        "session_corpus_tokens": 876,
-        "thought_loop_closures": 21,
-        "tree_branch_rescues": 143,
-        "tree_branch_steps": 679,
-        "width4_accept_steps": 418
+        "rejected": 1587,
+        "session_corpus_tokens": 916,
+        "thought_loop_closures": 19,
+        "tree_branch_rescues": 81,
+        "tree_branch_steps": 381,
+        "width4_accept_steps": 626
       },
       "dual_pipeline": {
-        "avg_decode_rpc_us": 25763.49137222679,
-        "avg_dtail_wait_us": 7939.4182288299935,
-        "bytes_rx": 5898480,
-        "bytes_tx": 808206752,
-        "decode_steps": 2434,
+        "avg_decode_rpc_us": 26439.700592885376,
+        "avg_dtail_wait_us": 6751.905063291139,
+        "bytes_rx": 17338200,
+        "bytes_tx": 383989500,
+        "decode_steps": 3036,
         "dflash2_block_tokens": 4,
-        "dflash2_p_min": 0.47999998927116394,
-        "dflash2_steps": 1700,
-        "dtail_wait_steps": 1547,
+        "dflash2_p_min": 0.44999998807907104,
+        "dflash2_steps": 2737,
+        "dtail_wait_steps": 2528,
         "idle_la_hit_steps": 0,
-        "last_decode_rpc_us": 21334,
+        "last_decode_rpc_us": 21784,
         "peer_port": 8089,
-        "prefill_chunks_sent": 204,
-        "prefill_pipelined_chunks": 173,
+        "prefill_chunks_sent": 83,
+        "prefill_pipelined_chunks": 55,
         "role": "head",
         "rpc_port": 8089,
-        "tail_available_direct_bytes": 1279918080,
-        "tail_available_flexible_bytes": 348127232,
+        "tail_available_direct_bytes": 1376387072,
+        "tail_available_flexible_bytes": 411041792,
         "tail_live_swa_bytes": 0,
         "tail_n_ctx": 131072,
-        "tail_seq_pos_max": 428,
+        "tail_seq_pos_max": 468,
         "tail_seq_pos_min": 0,
-        "tail_slot_bytes": 61459312,
+        "tail_slot_bytes": 0,
         "tail_status_cached": true,
         "tail_trunk_layers": 24,
-        "total_dtail_wait_us": 12282280
+        "total_dtail_wait_us": 17068816
       },
       "glim_dflash2": {
         "block_tokens": 4,
         "direct_ram_bytes": 1937056768,
-        "draft_calls": 1741,
-        "draft_us": 14146598,
-        "drafted_tokens": 5036,
+        "draft_calls": 2880,
+        "draft_us": 19212801,
+        "drafted_tokens": 7563,
         "enabled": true,
         "flexible_ram_bytes": 0,
         "idle_la_hits_a": 0,
@@ -1316,81 +1212,185 @@
         "idle_la_runs": 0,
         "idle_la_tries": 0,
         "idle_la_us": 0,
-        "inject_calls": 2093,
-        "inject_tokens": 15583,
-        "inject_us": 1530942,
+        "inject_calls": 2985,
+        "inject_tokens": 11143,
+        "inject_us": 949024,
         "loaded": true,
-        "p_min": 0.47999998927116394
+        "p_min": 0.44999998807907104
+      }
+    },
+    "cpp20_coding": {
+      "sse": {
+        "ttft_ms": 1111.28,
+        "total_ms": 7111.08,
+        "completion_tokens": 256,
+        "prompt_tokens": 174,
+        "client_decode_tps": 42.5,
+        "server_timings": null,
+        "finish_reason": "length",
+        "reasoning_preview": "Write self-contained C++20 lock-free SPSC ring buffer template with cache-line padding and unit assertions.\n\nNeed provide code. Probably single file with tests? Use assert.\n\nDesign: template<T, Capacity power of 2>. Use alignas(64) head tai",
+        "content_preview": "```cpp\n// Self-contained C++20 lock-free SPSC ring buffer\n// Single Producer / Single Consumer, bounded, power-of-two capacity.\n// Compile: g++ -std=c++20 -O2 -pthread -Wall -Wextra -Wpedantic main.cpp -o spsc_test && ./spsc_test\n\n#include <array>\n#include <atomic>\n#include <cassert>\n#include <cstddef>\n#include <cstdint>\n#include <iostream>\n#include <new>\n#i",
+        "content_full": "```cpp\n// Self-contained C++20 lock-free SPSC ring buffer\n// Single Producer / Single Consumer, bounded, power-of-two capacity.\n// Compile: g++ -std=c++20 -O2 -pthread -Wall -Wextra -Wpedantic main.cpp -o spsc_test && ./spsc_test\n\n#include <array>\n#include <atomic>\n#include <cassert>\n#include <cstddef>\n#include <cstdint>\n#include <iostream>\n#include <new>\n#include <type_traits>\n#include <utility>\n\ntemplate <typename T, std::size_t Capacity>\nclass S",
+        "tool_calls_count": 0
+      },
+      "server_decode_tps": 42.23,
+      "server_prefill_ms": 1044.675467,
+      "mtp_speculative": {
+        "acceptance_rate": 0.6822826296510507,
+        "accepted": 3539,
+        "active": true,
+        "ckpt_individual_fallbacks": 0,
+        "ckpt_vk_batches": 0,
+        "ckpt_vk_tensors": 0,
+        "configured": true,
+        "cross_turn_escapes": 0,
+        "dflash2_accepted": 3068,
+        "dflash2_drafts": 4642,
+        "drafts": 5187,
+        "duplicate_turns_collapsed": 0,
+        "eagle1l_loaded": false,
+        "eagle_accepted": 0,
+        "eagle_drafts": 0,
+        "fallback_requests": 0,
+        "gpu_rollbacks": 0,
+        "lazy_gbnf_activations": 0,
+        "lookahead_accepted": 0,
+        "lookahead_drafts": 0,
+        "loop_escapes": 22,
+        "mode": "dual_ps5_28l_24l_iq4xs_dflash2_5l",
+        "model_nextn_layers": 0,
+        "mtp2_accepted": 0,
+        "mtp2_drafts": 0,
+        "mtp3_accepted": 0,
+        "mtp3_drafts": 0,
+        "multi_accept_steps": 1018,
+        "ngram_accepted": 471,
+        "ngram_drafts": 545,
+        "prior_reasoning_pruned": 0,
+        "recovery_batches": 0,
+        "rejected": 1648,
+        "session_corpus_tokens": 876,
+        "thought_loop_closures": 20,
+        "tree_branch_rescues": 84,
+        "tree_branch_steps": 392,
+        "width4_accept_steps": 657
+      },
+      "dual_pipeline": {
+        "avg_decode_rpc_us": 26458.590691743706,
+        "avg_dtail_wait_us": 6734.543893129771,
+        "bytes_rx": 17399864,
+        "bytes_tx": 398338264,
+        "decode_steps": 3137,
+        "dflash2_block_tokens": 4,
+        "dflash2_p_min": 0.44999998807907104,
+        "dflash2_steps": 2838,
+        "dtail_wait_steps": 2620,
+        "idle_la_hit_steps": 0,
+        "last_decode_rpc_us": 21816,
+        "peer_port": 8089,
+        "prefill_chunks_sent": 86,
+        "prefill_pipelined_chunks": 57,
+        "role": "head",
+        "rpc_port": 8089,
+        "tail_available_direct_bytes": 1376387072,
+        "tail_available_flexible_bytes": 411041792,
+        "tail_live_swa_bytes": 0,
+        "tail_n_ctx": 131072,
+        "tail_seq_pos_max": 428,
+        "tail_seq_pos_min": 0,
+        "tail_slot_bytes": 0,
+        "tail_status_cached": true,
+        "tail_trunk_layers": 24,
+        "total_dtail_wait_us": 17644505
+      },
+      "glim_dflash2": {
+        "block_tokens": 4,
+        "direct_ram_bytes": 1937056768,
+        "draft_calls": 2983,
+        "draft_us": 19855398,
+        "drafted_tokens": 7857,
+        "enabled": true,
+        "flexible_ram_bytes": 0,
+        "idle_la_hits_a": 0,
+        "idle_la_hits_b": 0,
+        "idle_la_runs": 0,
+        "idle_la_tries": 0,
+        "idle_la_us": 0,
+        "inject_calls": 3093,
+        "inject_tokens": 11574,
+        "inject_us": 972564,
+        "loaded": true,
+        "p_min": 0.44999998807907104
       }
     }
   },
   "natural_2turn_cpp20": {
     "turn1": {
-      "ttft_ms": 1129.54,
-      "total_ms": 21455.79,
+      "ttft_ms": 1128.35,
+      "total_ms": 20941.82,
       "completion_tokens": 768,
       "prompt_tokens": 180,
-      "client_decode_tps": 37.73,
+      "client_decode_tps": 38.71,
       "server_timings": null,
       "finish_reason": "length",
       "reasoning_preview": "Implement complete C++20 thread-safe work-stealing deque with atomic top/bottom indices, memory ordering explanations, self-test main().\n\nNeed provide code. Likely Chase-Lev deque. Need thread-safe, owner push/pop, thieves steal.\n\nProvide e",
-      "content_preview": "```cpp\n// Work-Stealing Deque - Chase & Lev (2005)\n// C++20, single-owner push/pop, multi-thief steal\n//\n// Design:\n//   * Owner thread: push() / pop() at BOTTOM (LIFO, cache-hot)\n//   * Thieves:      steal() at TOP (FIFO, oldest task first)\n//   * Indices are monotonic int64_t, buffer is circular.\n//     Empty iff top == bottom. Size = bottom - top.\n//\n// M",
-      "content_full": "```cpp\n// Work-Stealing Deque - Chase & Lev (2005)\n// C++20, single-owner push/pop, multi-thief steal\n//\n// Design:\n//   * Owner thread: push() / pop() at BOTTOM (LIFO, cache-hot)\n//   * Thieves:      steal() at TOP (FIFO, oldest task first)\n//   * Indices are monotonic int64_t, buffer is circular.\n//     Empty iff top == bottom. Size = bottom - top.\n//\n// Memory ordering rationale:\n//   * bottom_ is written ONLY by owner. Thieves only read it.\n//     -> Owner push: bottom_.store(..., release) publishes the\n//        slot write (plain store to buffer) before bottom moves.\n//        Thief steal: bottom_.load(acquire) synchronizes-with that\n//        release, so thief sees fully-constructed task.\n//   * top_ is written by BOTH owner (pop) and thieves (steal).\n//     -> All top_ RMWs use acq_rel / acquire. This serializes\n//        pop vs steal on the same element: exactly one wins the\n//        CAS, the other sees empty / retries.\n//   * Buffer slots are plain T (not atomic). Safety comes from\n//     the index protocol: a slot is only read after an acquire\n//     load of an index that proves the owner published it, and\n//     only written before a release store of bottom_.\n//   * No lock, no ABA: indices only increase, buffer never shrinks\n//     (doubling only, old buffer kept alive via shared_ptr until\n//     all thieves drain - simplified here by never freeing old\n//     buffers during lifetime; see note below).\n//\n// Thread-safety contract:\n//   * push/pop: owner thread only, not concurrent with each other.\n//   * steal: any number of threads, concurrent with push/pop/steal.\n//   * T must be move-constructible / move-assignable, nothrow-ish\n//     for steal path (we move out then destroy slot).\n//\n// Build: g++ -std=c++20 -O2 -pthread -o wsdeque wsdeque.cpp && ./wsdeque\n\n#include <atomic>\n#include <cassert>\n#include <cstddef>\n#include <cstdint>\n#include <iostream>\n#include <memory>\n#include <optional>\n#include <stdexcept>\n#include <thread>\n#include <vector>\n\ntemplate <typename T>\nclass WorkStealingDeque {\npublic:\n    explicit WorkStealingDeque(std::size_t initial_capacity = 1024)\n        : capacity_(next_pow2(initial_capacity)) {\n        buffer_ = std::make_shared<Buffer>(capacity_);\n    }\n\n    WorkStealingDeque(const WorkStealingDeque&) = delete;\n    Work",
+      "content_preview": "```cpp\n// Work-Stealing Deque - Chase & Lev (2005)\n// C++20, single-owner push/pop, multi-thief steal\n//\n// Design:\n//   * Owner thread: push_back / pop_back (LIFO, fast path)\n//   * Thief threads: steal_front (FIFO, from opposite end)\n//   * Indices are atomic, buffer is circular.\n//\n// Memory Ordering Rationale:\n//   * bottom: owner writes, thieves read. O",
+      "content_full": "```cpp\n// Work-Stealing Deque - Chase & Lev (2005)\n// C++20, single-owner push/pop, multi-thief steal\n//\n// Design:\n//   * Owner thread: push_back / pop_back (LIFO, fast path)\n//   * Thief threads: steal_front (FIFO, from opposite end)\n//   * Indices are atomic, buffer is circular.\n//\n// Memory Ordering Rationale:\n//   * bottom: owner writes, thieves read. Owner must publish\n//     element BEFORE bottom increment -> release store.\n//     Thief reads bottom with acquire -> synchronizes-with owner.\n//   * top: thieves write (CAS), owner reads. Thief CAS is\n//     acq_rel: acquire to see element, release to publish\n//     top increment. Owner reads top with acquire.\n//   * array pointer: owner resizes (write release), thieves\n//     read acquire. Resize only by owner, so no race on\n//     reallocation while owner is active; thieves may hold\n//     stale pointer only if they loaded it before resize\n//     and then re-validate top/bottom before dereferencing.\n//     To keep this implementation simple and safe for the\n//     self-test, old buffers are leaked on resize (never freed\n//     while a thief could hold a pointer). In production use\n//     hazard pointers / epoch reclamation.\n//\n// Invariant: empty iff top == bottom. Owner is the only\n// writer to bottom and the only writer to array slots at\n// bottom-1. Thieves only CAS top forward.\n\n#include <atomic>\n#include <cassert>\n#include <cstddef>\n#include <iostream>\n#include <memory>\n#include <optional>\n#include <thread>\n#include <vector>\n\ntemplate <typename T>\nclass WorkStealingDeque {\npublic:\n    explicit WorkStealingDeque(std::size_t capacity = 1024)\n        : capacity_(capacity) {\n        // Power-of-two for mask arithmetic\n        capacity_ = 1;\n        while (capacity_ < capacity) capacity_ <<= 1;\n        array_.store(new T[capacity_], std::memory_order_relaxed);\n    }\n\n    ~WorkStealingDeque() {\n        // Only safe if no thieves are active. Old resized buffers leaked.\n        delete[] array_.load(std::memory_order_relaxed);\n    }\n\n    WorkStealingDeque(const WorkStealingDeque&) = delete;\n    WorkStealingDeque& operator=(const WorkStealingDeque&) = delete;\n\n    // ---------- Owner only ----------\n    void push_back(const T& value) {\n        std::size_t b = bottom_.load(std::memory_order_relaxed);\n        std::size_t t = top_.load(std::memory_order_acquire);\n        if (b - t >= capacity_.load(std::memory",
       "tool_calls_count": 0
     },
-    "turn1_server_tps": 37.67,
+    "turn1_server_tps": 38.64,
     "turn2": {
-      "ttft_ms": 3346.4,
-      "total_ms": 23262.42,
+      "ttft_ms": 3352.84,
+      "total_ms": 22449.35,
       "completion_tokens": 768,
       "prompt_tokens": 782,
-      "client_decode_tps": 38.51,
+      "client_decode_tps": 40.16,
       "server_timings": null,
       "finish_reason": "length",
       "reasoning_preview": "Implement complete C++20 thread-safe work-stealing deque with atomic top/bottom, memory ordering explanations, self-test main(). Now add dynamic circular buffer resize grow() with hazard-pointer or epoch reclamation safety and show benchmar",
-      "content_preview": "```cpp\n// Work-Stealing Deque with Dynamic Grow + Epoch Reclamation\n// Chase & Lev (2005) + epoch-based reclamation for old buffers.\n//\n// Build: g++ -std=c++20 -O2 -pthread -o wsdeque wsdeque.cpp && ./wsdeque\n//        g++ -std=c++20 -O2 -pthread -fsanitize=thread -o wsdeque_tsan wsdeque.cpp\n//\n// Why reclamation is needed:\n//   grow() swaps buffer_ (atomic",
-      "content_full": "```cpp\n// Work-Stealing Deque with Dynamic Grow + Epoch Reclamation\n// Chase & Lev (2005) + epoch-based reclamation for old buffers.\n//\n// Build: g++ -std=c++20 -O2 -pthread -o wsdeque wsdeque.cpp && ./wsdeque\n//        g++ -std=c++20 -O2 -pthread -fsanitize=thread -o wsdeque_tsan wsdeque.cpp\n//\n// Why reclamation is needed:\n//   grow() swaps buffer_ (atomic<shared_ptr>). A thief may have\n//   loaded the OLD buffer pointer and be about to read slots[top]\n//   while the owner already freed it -> use-after-free.\n//   We never free immediately. Old buffers go to a retired list\n//   stamped with the current epoch. A buffer is destroyed only\n//   when every registered thread has passed through a quiescent\n//   state (announced epoch >= retire_epoch+1). This is classic\n//   epoch / hazard-free reclamation (cf. RCU, Folklore).\n//\n// Memory ordering:\n//   * bottom_: owner-only writer. push: release-store publishes\n//     slot write. steal: acquire-load synchronizes-with it.\n//   * top_: owner pop + thief steal. All RMWs acq_rel/acquire.\n//     Exactly one CAS wins a contested element.\n//   * buffer_: atomic<shared_ptr<Buffer>>. Owner: store release.\n//     Thief: load acquire. Slot access is guarded by epoch pin:\n//     thief pins epoch BEFORE loading buffer_, unpins after.\n//     Owner retires old buffer AFTER publishing new one.\n//   * epoch_: global atomic. Pin = load(acquire), store local\n//     epoch (release). Advance = fetch_add(acq_rel) periodically.\n\n#include <atomic>\n#include <chrono>\n#include <cstdint>\n#include <iostream>\n#include <memory>\n#include <mutex>\n#include <optional>\n#include <random>\n#include <stdexcept>\n#include <thread>\n#include <vector>\n#include <algorithm>\n\n// ---------------------------------------------------------------------------\n// Epoch manager: fixed max threads, slot per thread id (hash of this_thread)\n// ---------------------------------------------------------------------------\nclass EpochManager {\npublic:\n    static constexpr int MAX_THREADS = 256;\n    static constexpr int EPOCH_MASK = 0x7fffffff;\n\n    EpochManager() {\n        for (auto &e : local_epoch_) e.store(0, std::memory_order_relaxed);\n        current_.store(1, std::memory_order_relaxed);\n    }\n\n    // Pin: announce we are active in current epoch. Must be called\n    // before dereferencing any buffer_ pointer, unpin after use.\n    struct Guard {\n        EpochManager &m; int slot; int epoch;\n        Guard(EpochManager &",
+      "content_preview": "```cpp\n// Work-Stealing Deque - Chase & Lev (2005) + Dynamic Resize\n// C++20, single-owner push/pop, multi-thief steal\n//\n// Resize Safety: Epoch-Based Reclamation (EBR)\n// ---------------------------------------------\n// Problem: Owner resizes (allocates new buffer, copies, publishes\n// new pointer). A thief may have loaded the OLD pointer and be\n// about t",
+      "content_full": "```cpp\n// Work-Stealing Deque - Chase & Lev (2005) + Dynamic Resize\n// C++20, single-owner push/pop, multi-thief steal\n//\n// Resize Safety: Epoch-Based Reclamation (EBR)\n// ---------------------------------------------\n// Problem: Owner resizes (allocates new buffer, copies, publishes\n// new pointer). A thief may have loaded the OLD pointer and be\n// about to dereference array[top & mask] -> use-after-free.\n//\n// Solution (simplified hazard-pointer alternative):\n//   1. Every thief operation is wrapped in EpochGuard:\n//        - On entry: thread_local active_epoch = global_epoch (seq_cst)\n//        - On exit:  active_epoch = INACTIVE\n//   2. Owner retires old buffer with current global_epoch.\n//   3. Owner periodically calls reclaim(): if global_epoch has\n//      advanced by >=2 AND no thread is in an old epoch, free it.\n//      Advancing global_epoch is done by owner on each grow /\n//      periodically. This guarantees no thief can still hold\n//      a pointer retired 2 epochs ago.\n//\n// Memory Ordering:\n//   * bottom: owner release-store after writing slot; thief acquire-load.\n//   * top:    thief acq_rel CAS; owner acquire-load.\n//   * array_: owner release-store on publish; thief acquire-load.\n//   * epoch:  seq_cst for global/active to establish grace period.\n//\n// Invariant: empty iff top == bottom. Owner only writes bottom\n// and slots at bottom-1. Thieves only CAS top forward.\n\n#include <atomic>\n#include <cassert>\n#include <chrono>\n#include <cstddef>\n#include <iostream>\n#include <memory>\n#include <optional>\n#include <thread>\n#include <vector>\n#include <algorithm>\n\n// ================= Epoch Reclamation =================\nstruct EpochManager {\n    static constexpr std::size_t kInactive = ~std::size_t{0};\n    static inline std::atomic<std::size_t> global_epoch{0};\n    // Registry of per-thread active epochs (fixed max threads)\n    static constexpr std::size_t kMaxThreads = 256;\n    static inline std::atomic<std::size_t> active_epochs[kMaxThreads];\n    static inline std::atomic<std::size_t> next_slot{0};\n\n    struct Guard {\n        std::size_t slot;\n        Guard() {\n            static thread_local std::size_t tls_slot = kMaxThreads; // unregistered\n            if (tls_slot == kMaxThreads) {\n                tls_slot = next_slot.fetch_add(1, std::memory_order_relaxed);\n                assert(tls_slot < kMaxThreads);\n            }\n            slot = tls_slot;\n            active_epochs[slot].store(global_epoch.load(std::memory_order_seq_cst),\n                                     ",
       "tool_calls_count": 0
     },
-    "turn2_server_tps": 38.44
+    "turn2_server_tps": 40.14
   },
   "opencode_20_tools": {
     "turn1": {
-      "ttft_ms": 10997.87,
-      "total_ms": 14827.12,
-      "completion_tokens": 116,
+      "ttft_ms": 11026.16,
+      "total_ms": 14700.29,
+      "completion_tokens": 117,
       "prompt_tokens": 2921,
-      "client_decode_tps": 30.03,
+      "client_decode_tps": 31.57,
       "server_timings": null,
       "finish_reason": "stop",
       "reasoning_preview": "Explain in Japanese in 3 short sentences how you can help inspect and optimize this C++/Vulkan codebase without calling a tool yet.\n\nNeed 3 short sentences Japanese.",
-      "content_preview": "C++/Vulkanコードベースの構造やビルド設定を読み解き、問題箇所を特定できます。\nレンダリングパイプラインやメモリ管理、描画コマンドの非効率を分析し、最適化案を提示できます。\n修正方針を提案したうえで、必要に応じてコード変更と検証まで支援できます。",
-      "content_full": "C++/Vulkanコードベースの構造やビルド設定を読み解き、問題箇所を特定できます。\nレンダリングパイプラインやメモリ管理、描画コマンドの非効率を分析し、最適化案を提示できます。\n修正方針を提案したうえで、必要に応じてコード変更と検証まで支援できます。",
+      "content_preview": "C++/Vulkanコードベースの構造やビルド設定を読み解き、問題箇所を特定できます。レンダリングパイプラインやメモリ管理、描画コマンドの非効率さを分析し、最適化案を提示できます。修正方針を提案したうえで、必要に応じてコード変更やテスト実行まで支援できます。",
+      "content_full": "C++/Vulkanコードベースの構造やビルド設定を読み解き、問題箇所を特定できます。レンダリングパイプラインやメモリ管理、描画コマンドの非効率さを分析し、最適化案を提示できます。修正方針を提案したうえで、必要に応じてコード変更やテスト実行まで支援できます。",
       "tool_calls_count": 0
     },
-    "turn1_server_tps": 29.66,
+    "turn1_server_tps": 31.58,
     "turn2_live_kv": {
-      "ttft_ms": 891.0,
-      "total_ms": 7066.58,
-      "completion_tokens": 174,
-      "prompt_tokens": 3037,
-      "client_decode_tps": 28.01,
+      "ttft_ms": 889.2,
+      "total_ms": 7271.58,
+      "completion_tokens": 177,
+      "prompt_tokens": 3038,
+      "client_decode_tps": 27.58,
       "server_timings": null,
       "finish_reason": "stop",
       "reasoning_preview": "Explain? User Japanese: Next, tell 3 bullet tips for cross-file review leveraging 128K context.\n\nProbably just answer, no tool.",
-      "content_preview": "- **全体像を先に掴む**: まずエントリーポイント、ビルド設定、主要モジュール構成を把握し、レビュー対象の依存関係マップを作る。\n- **関連ファイルをまとめて読む**: 1つの機能（例: レンダーパス、メモリ管理）に関わる定義・実装・呼び出し側を横断して一括で確認し、整合性を検証する。\n- **優先順位を付けて深掘りする**: パフォーマンスやバグのインパクトが大きい箇所から順に精査し、軽微なスタイル問題は後回しにする。",
-      "content_full": "- **全体像を先に掴む**: まずエントリーポイント、ビルド設定、主要モジュール構成を把握し、レビュー対象の依存関係マップを作る。\n- **関連ファイルをまとめて読む**: 1つの機能（例: レンダーパス、メモリ管理）に関わる定義・実装・呼び出し側を横断して一括で確認し、整合性を検証する。\n- **優先順位を付けて深掘りする**: パフォーマンスやバグのインパクトが大きい箇所から順に精査し、軽微なスタイル問題は後回しにする。",
+      "content_preview": "- **全体像を先に掴む**: まずエントリーポイント、ビルド設定、主要モジュール構成を把握し、レビュー対象の依存関係マップを作る。\n- **関連ファイルをまとめて読む**: 1つの機能（例: レンダーパス、メモリプール、シェーダ管理）に関わる定義・実装・呼び出し側を一括で読み、断片的な判断を避ける。\n- **変更の影響範囲を追う**: 修正候補が他モジュールや既存テストに与える影響を横断的に確認し、最適化と回帰リスクの両面で評価する。",
+      "content_full": "- **全体像を先に掴む**: まずエントリーポイント、ビルド設定、主要モジュール構成を把握し、レビュー対象の依存関係マップを作る。\n- **関連ファイルをまとめて読む**: 1つの機能（例: レンダーパス、メモリプール、シェーダ管理）に関わる定義・実装・呼び出し側を一括で読み、断片的な判断を避ける。\n- **変更の影響範囲を追う**: 修正候補が他モジュールや既存テストに与える影響を横断的に確認し、最適化と回帰リスクの両面で評価する。",
       "tool_calls_count": 0
     },
-    "turn2_server_tps": 27.79,
+    "turn2_server_tps": 27.37,
     "turn2_reused_tokens": 2920,
-    "turn2_restore_ms": 2.233564,
+    "turn2_restore_ms": 1.73802,
     "workspace_a_5ws_return": {
-      "ttft_ms": 729.39,
-      "total_ms": 1713.83,
+      "ttft_ms": 691.74,
+      "total_ms": 1594.02,
       "completion_tokens": 39,
       "prompt_tokens": 2907,
-      "client_decode_tps": 38.6,
+      "client_decode_tps": 42.12,
       "server_timings": null,
       "finish_reason": "stop",
       "reasoning_preview": "Reply in one short Japanese sentence confirming Workspace A prefix cache hit.\n\nNeed just output?",
@@ -1398,41 +1398,41 @@
       "content_full": "Workspace Aのプレフィックスキャッシュヒットを確認しました。",
       "tool_calls_count": 0
     },
-    "workspace_a_5ws_return_server_tps": 37.07,
+    "workspace_a_5ws_return_server_tps": 40.6,
     "prefix_cache_final": {
-      "available_direct_bytes": 2210332672,
+      "available_direct_bytes": 2262761472,
       "available_flexible_bytes": 440401920,
       "bpe_prefix_hits": 32,
-      "bpe_reused_tokens": 15609,
-      "captures": 8,
-      "direct_mapped_bytes": 119537664,
+      "bpe_reused_tokens": 10156,
+      "captures": 6,
+      "direct_mapped_bytes": 100663296,
       "exact_hits": 0,
       "flexible_mapped_bytes": 0,
       "full_slot_tokens": 0,
       "last_capture_ms": 0.0,
       "last_hit_kind": 1,
-      "last_restore_ms": 54.415029,
+      "last_restore_ms": 52.83241,
       "last_reused_tokens": 2880,
-      "last_ssd_load_ms": 292.398061,
-      "last_ssd_save_ms": 256.591823,
+      "last_ssd_load_ms": 256.787475,
+      "last_ssd_save_ms": 221.045465,
       "last_vault_load_ms": 0.0,
       "last_vault_save_ms": 0.0,
       "live_kv_cached_tokens": 2946,
-      "live_kv_hits": 4,
-      "live_kv_reused_tokens": 16332,
+      "live_kv_hits": 3,
+      "live_kv_reused_tokens": 3140,
       "live_swa_restores": 0,
       "misses": 34,
-      "partial_hits": 6,
+      "partial_hits": 4,
       "prefix_slot_tokens": 2880,
       "slot_count_valid": 3,
       "ssd_enabled": true,
       "ssd_hits": 1,
       "ssd_indexed_entries": 32,
-      "ssd_saves": 6,
-      "total_available_direct_bytes": 2237530112,
-      "total_reused_tokens": 24780,
+      "ssd_saves": 4,
+      "total_available_direct_bytes": 2291007488,
+      "total_reused_tokens": 6020,
       "turn_end_captures": 0,
-      "turn_end_hits": 4,
+      "turn_end_hits": 3,
       "turn_slot_tokens": 0,
       "vault_hits": 0,
       "vault_saves": 0
@@ -1442,25 +1442,25 @@
     "busy": false,
     "model": "muse-glimmer-1.5-30b",
     "n_ctx": 131072,
-    "pid": 207,
+    "pid": 243,
     "queued": 0,
     "ready": true,
     "request": {
-      "elapsed_ms": 1711.850723,
-      "id": "chatcmpl-ps5-40",
+      "elapsed_ms": 1591.907767,
+      "id": "chatcmpl-ps5-38",
       "metrics": {
-        "decode_ms": 1025.188806,
-        "decode_tokens_per_second": 37.066343075150584,
+        "decode_ms": 935.977394,
+        "decode_tokens_per_second": 40.599271140089094,
         "generated_tokens": 39,
-        "prefill_ms": 664.223871,
+        "prefill_ms": 625.914004,
         "prompt_tokens": 2907,
-        "tokenize_ms": 0.409347,
-        "total_ms": 1711.850723,
-        "ttft_ms": 666.692861
+        "tokenize_ms": 0.408384,
+        "total_ms": 1591.907767,
+        "ttft_ms": 628.839328
       },
       "state": "Idle"
     },
-    "requests_completed": 40,
+    "requests_completed": 38,
     "requests_failed": 0,
     "runtime": {
       "arm": "glimmer15_iq_hybrid_q8kv_swa2048_ub512_wave64",
@@ -1481,24 +1481,24 @@
         "worker_parallel_bundles": 0
       },
       "dual_pipeline": {
-        "avg_decode_rpc_us": 26326.682636557827,
-        "avg_dtail_wait_us": 7820.426718547341,
-        "bytes_rx": 6180168,
-        "bytes_tx": 1232730916,
-        "decode_steps": 3277,
+        "avg_decode_rpc_us": 26695.354182366238,
+        "avg_dtail_wait_us": 6716.775836541309,
+        "bytes_rx": 17680168,
+        "bytes_tx": 821314404,
+        "decode_steps": 3981,
         "dflash2_block_tokens": 4,
-        "dflash2_p_min": 0.47999998927116394,
-        "dflash2_steps": 2543,
-        "dtail_wait_steps": 2313,
+        "dflash2_p_min": 0.44999998807907104,
+        "dflash2_steps": 3682,
+        "dtail_wait_steps": 3377,
         "idle_la_hit_steps": 0,
-        "last_decode_rpc_us": 27384,
+        "last_decode_rpc_us": 27082,
         "peer_port": 8089,
-        "prefill_chunks_sent": 284,
-        "prefill_pipelined_chunks": 244,
+        "prefill_chunks_sent": 166,
+        "prefill_pipelined_chunks": 128,
         "role": "head",
         "rpc_port": 8089,
-        "tail_available_direct_bytes": 1212809216,
-        "tail_available_flexible_bytes": 348127232,
+        "tail_available_direct_bytes": 1227489280,
+        "tail_available_flexible_bytes": 364904448,
         "tail_live_swa_bytes": 0,
         "tail_n_ctx": 131072,
         "tail_seq_pos_max": 2945,
@@ -1506,7 +1506,7 @@
         "tail_slot_bytes": 45167344,
         "tail_status_cached": true,
         "tail_trunk_layers": 24,
-        "total_dtail_wait_us": 18088647
+        "total_dtail_wait_us": 22682552
       },
       "embd_shard_magic": "MGEMQ801",
       "expert_cache": {
@@ -1519,19 +1519,19 @@
         "gdn_conv_silu_l2_dec1_dispatches": 0,
         "gdn_gates_dispatches": 0,
         "gdn_inplace_dispatches": 0,
-        "glim_c3_dispatches": 286384,
-        "glim_coalesced_fence_waits": 4516,
-        "glim_ffn_gu_fused_dispatches": 91756,
+        "glim_c3_dispatches": 393904,
+        "glim_coalesced_fence_waits": 4955,
+        "glim_ffn_gu_fused_dispatches": 111468,
         "glim_fgu_gemm_pkf16_dispatches": 0,
-        "glim_gemm_pkf16_dispatches": 63616,
-        "glim_mmv_4wave64_dispatches": 183512,
-        "glim_pnp_3way_dispatches": 199416,
-        "glim_qknorm_rope_dispatches": 99708,
-        "glim_qkvg_fused_dispatches": 91756,
-        "glim_soa4_transpose_us": 460580,
+        "glim_gemm_pkf16_dispatches": 37184,
+        "glim_mmv_4wave64_dispatches": 222936,
+        "glim_pnp_3way_dispatches": 232232,
+        "glim_qknorm_rope_dispatches": 116116,
+        "glim_qkvg_fused_dispatches": 111468,
+        "glim_soa4_transpose_us": 459215,
         "glim_soa4_transposed_bytes": 7198277632,
         "glim_soa4_transposed_tensors": 224,
-        "glim_wo_gated_dispatches": 91756,
+        "glim_wo_gated_dispatches": 111468,
         "gpu_argmax_margin_dispatches": 0,
         "mtp_shortlist_dispatches": 0,
         "rms_norm_gated128_dispatches": 0
@@ -1539,9 +1539,9 @@
       "glim_dflash2": {
         "block_tokens": 4,
         "direct_ram_bytes": 1937056768,
-        "draft_calls": 2588,
-        "draft_us": 20558506,
-        "drafted_tokens": 7411,
+        "draft_calls": 3831,
+        "draft_us": 25541664,
+        "drafted_tokens": 10167,
         "enabled": true,
         "flexible_ram_bytes": 0,
         "idle_la_hits_a": 0,
@@ -1549,23 +1549,26 @@
         "idle_la_runs": 0,
         "idle_la_tries": 0,
         "idle_la_us": 0,
-        "inject_calls": 3294,
-        "inject_tokens": 28729,
-        "inject_us": 3008257,
+        "inject_calls": 4295,
+        "inject_tokens": 24722,
+        "inject_us": 2452930,
         "loaded": true,
-        "p_min": 0.47999998927116394
+        "p_min": 0.44999998807907104
       },
       "glim_eagle1l": {
         "direct_ram_bytes": 0,
         "loaded": false,
+        "lookahead_calls": 0,
+        "lookahead_entries": 0,
+        "lookahead_us": 0,
         "step0_calls": 0,
         "step1_calls": 0,
         "step2_calls": 0,
         "total_us": 0
       },
       "glim_plan1234": {
-        "fa_subchunks": 9240,
-        "gemm_med_64x32": 21952,
+        "fa_subchunks": 2912,
+        "gemm_med_64x32": 23072,
         "lut_decode_dispatches": 0,
         "lut_ready": 1
       },
@@ -1582,22 +1585,22 @@
       "llama_n_batch": 256,
       "llama_n_ubatch": 256,
       "m2a_uma_sync": {
-        "fallback_staged_reads": 812,
+        "fallback_staged_reads": 658,
         "fast_uma_bytes": 0,
         "fast_uma_reads": 0,
         "slot_map_reuses": 0,
         "slot_map_uploads": 0
       },
       "m2b_fused_rank": {
-        "flops_cap_resets": 3277,
+        "flops_cap_resets": 3981,
         "fused_router_graph_layers": 0,
         "gpu_cache_rank_dispatches": 0,
         "vk_flop_splits": 24,
-        "vk_graph_calls": 3589,
+        "vk_graph_calls": 4175,
         "vk_max_batch_nodes": 658,
-        "vk_node_cap_splits": 284,
-        "vk_submit_batches": 7434,
-        "vk_sync_calls": 46760
+        "vk_node_cap_splits": 166,
+        "vk_submit_batches": 8488,
+        "vk_sync_calls": 54262
       },
       "moe_prewarm": {
         "active_slots": 3712,
@@ -1611,17 +1614,17 @@
         "topic_handoff_prewarmed": 0
       },
       "mtp_speculative": {
-        "acceptance_rate": 0.7021627188465499,
-        "accepted": 3409,
+        "acceptance_rate": 0.6840715752420065,
+        "accepted": 4664,
         "active": true,
         "ckpt_individual_fallbacks": 0,
         "ckpt_vk_batches": 0,
         "ckpt_vk_tensors": 0,
         "configured": true,
         "cross_turn_escapes": 0,
-        "dflash2_accepted": 2934,
-        "dflash2_drafts": 4298,
-        "drafts": 4855,
+        "dflash2_accepted": 4012,
+        "dflash2_drafts": 6070,
+        "drafts": 6818,
         "duplicate_turns_collapsed": 0,
         "eagle1l_loaded": false,
         "eagle_accepted": 0,
@@ -1631,70 +1634,70 @@
         "lazy_gbnf_activations": 0,
         "lookahead_accepted": 0,
         "lookahead_drafts": 0,
-        "loop_escapes": 23,
+        "loop_escapes": 24,
         "mode": "dual_ps5_28l_24l_iq4xs_dflash2_5l",
         "model_nextn_layers": 0,
         "mtp2_accepted": 0,
         "mtp2_drafts": 0,
         "mtp3_accepted": 0,
         "mtp3_drafts": 0,
-        "multi_accept_steps": 1042,
-        "ngram_accepted": 475,
-        "ngram_drafts": 557,
+        "multi_accept_steps": 1362,
+        "ngram_accepted": 652,
+        "ngram_drafts": 748,
         "prior_reasoning_pruned": 0,
         "recovery_batches": 0,
-        "rejected": 1446,
-        "session_corpus_tokens": 20487,
-        "thought_loop_closures": 23,
-        "tree_branch_rescues": 200,
-        "tree_branch_steps": 991,
-        "width4_accept_steps": 625
+        "rejected": 2154,
+        "session_corpus_tokens": 20492,
+        "thought_loop_closures": 22,
+        "tree_branch_rescues": 111,
+        "tree_branch_steps": 484,
+        "width4_accept_steps": 895
       },
       "n_ctx": 131072,
       "pipeline_role": "head",
       "ple_fusion": {
         "joined_kv_graph_hits": 0,
         "precast_graph_hits": 0,
-        "row_cache_hits": 61254,
+        "row_cache_hits": 34519,
         "row_cache_misses": 0,
-        "small_row_batches": 9614,
-        "small_row_logical_rows": 61254,
+        "small_row_batches": 6579,
+        "small_row_logical_rows": 34519,
         "small_row_physical_groups": 0
       },
       "prefix_cache": {
-        "available_direct_bytes": 2210332672,
+        "available_direct_bytes": 2262761472,
         "available_flexible_bytes": 440401920,
         "bpe_prefix_hits": 32,
-        "bpe_reused_tokens": 15609,
-        "captures": 8,
-        "direct_mapped_bytes": 119537664,
+        "bpe_reused_tokens": 10156,
+        "captures": 6,
+        "direct_mapped_bytes": 100663296,
         "exact_hits": 0,
         "flexible_mapped_bytes": 0,
         "full_slot_tokens": 0,
         "last_capture_ms": 0.0,
         "last_hit_kind": 1,
-        "last_restore_ms": 54.415029,
+        "last_restore_ms": 52.83241,
         "last_reused_tokens": 2880,
-        "last_ssd_load_ms": 292.398061,
-        "last_ssd_save_ms": 256.591823,
+        "last_ssd_load_ms": 256.787475,
+        "last_ssd_save_ms": 221.045465,
         "last_vault_load_ms": 0.0,
         "last_vault_save_ms": 0.0,
         "live_kv_cached_tokens": 2946,
-        "live_kv_hits": 4,
-        "live_kv_reused_tokens": 16332,
+        "live_kv_hits": 3,
+        "live_kv_reused_tokens": 3140,
         "live_swa_restores": 0,
         "misses": 34,
-        "partial_hits": 6,
+        "partial_hits": 4,
         "prefix_slot_tokens": 2880,
         "slot_count_valid": 3,
         "ssd_enabled": true,
         "ssd_hits": 1,
         "ssd_indexed_entries": 32,
-        "ssd_saves": 6,
-        "total_available_direct_bytes": 2237530112,
-        "total_reused_tokens": 24780,
+        "ssd_saves": 4,
+        "total_available_direct_bytes": 2291007488,
+        "total_reused_tokens": 6020,
         "turn_end_captures": 0,
-        "turn_end_hits": 4,
+        "turn_end_hits": 3,
         "turn_slot_tokens": 0,
         "vault_hits": 0,
         "vault_saves": 0
@@ -1724,41 +1727,41 @@
         "topk_moe_f32": 0,
         "total_preparations": 2
       },
-      "requests_served": 40,
+      "requests_served": 38,
       "resident_trunk_layers": 28,
       "runtime_ssd_stream_bytes_per_token": 0,
       "shader_cache": {
         "cache_dir": "/app0/glimmer15-runtime/radv-shader-cache",
         "configured_enabled": true,
         "enabled_instances": 2,
-        "hits": 270,
-        "misses": 5,
+        "hits": 280,
+        "misses": 0,
         "profile_cache_id": "ps5-glimmer15-cumulative-compute-gl2-cache-fastwait-d60e61b0912be441",
-        "puts_done": 10,
-        "puts_queued": 10,
+        "puts_done": 0,
+        "puts_queued": 0,
         "scoped_driver_id": "5efd06cf13bf31dc0008d9048f5539ec"
       },
       "startup_timings": {
-        "backend_init_ms": 90.141563,
-        "context_init_ms": 643.436202,
-        "model_load_ms": 8380.644683,
-        "startup_to_ready_ms": 12963.167388
+        "backend_init_ms": 91.301927,
+        "context_init_ms": 639.780709,
+        "model_load_ms": 8371.264512,
+        "startup_to_ready_ms": 12950.433542
       },
       "swa_window_tokens": 2048,
       "title_id": "PPSA99195",
       "vk_desc_cache": {
-        "decode_passes": 3277,
-        "prefill_batches": 284,
-        "preserved_cleanups": 39171,
+        "decode_passes": 3981,
+        "prefill_batches": 166,
+        "preserved_cleanups": 45617,
         "prewarmed_sets": 16384
       },
       "vk_prefill_pipeline": {
         "bound": true,
         "decode_async_overlap": true,
-        "pipelined_batches": 284
+        "pipelined_batches": 166
       }
     },
-    "server_epoch_ms": 1798441391805,
+    "server_epoch_ms": 1798449154371,
     "status": "idle"
   },
   "tail_final_status": {
@@ -1781,15 +1784,15 @@
         "worker_parallel_bundles": 0
       },
       "dual_pipeline": {
-        "bytes_rx": 1232730884,
-        "bytes_tx": 6179968,
+        "bytes_rx": 821314372,
+        "bytes_tx": 17679968,
         "dflash2_block_tokens": 4,
-        "dflash2_p_min": 0.47999998927116394,
+        "dflash2_p_min": 0.44999998807907104,
         "peer_port": 8089,
         "role": "tail",
         "rpc_port": 8089,
-        "tail_decode_steps": 3277,
-        "tail_prefill_chunks": 284
+        "tail_decode_steps": 3981,
+        "tail_prefill_chunks": 166
       },
       "embd_shard_magic": "MGEMQ801",
       "expert_cache": {
@@ -1802,29 +1805,29 @@
         "gdn_conv_silu_l2_dec1_dispatches": 0,
         "gdn_gates_dispatches": 0,
         "gdn_inplace_dispatches": 0,
-        "glim_c3_dispatches": 248029,
-        "glim_coalesced_fence_waits": 4052,
-        "glim_ffn_gu_fused_dispatches": 78688,
+        "glim_c3_dispatches": 341149,
+        "glim_coalesced_fence_waits": 4555,
+        "glim_ffn_gu_fused_dispatches": 95582,
         "glim_fgu_gemm_pkf16_dispatches": 0,
-        "glim_gemm_pkf16_dispatches": 53108,
-        "glim_mmv_4wave64_dispatches": 160733,
-        "glim_pnp_3way_dispatches": 170440,
-        "glim_qknorm_rope_dispatches": 85464,
-        "glim_qkvg_fused_dispatches": 78648,
-        "glim_soa4_transpose_us": 439482,
+        "glim_gemm_pkf16_dispatches": 31042,
+        "glim_mmv_4wave64_dispatches": 195221,
+        "glim_pnp_3way_dispatches": 198800,
+        "glim_qknorm_rope_dispatches": 99528,
+        "glim_qkvg_fused_dispatches": 95544,
+        "glim_soa4_transpose_us": 443146,
         "glim_soa4_transposed_bytes": 6884393984,
         "glim_soa4_transposed_tensors": 193,
-        "glim_wo_gated_dispatches": 78688,
-        "gpu_argmax_margin_dispatches": 3137,
+        "glim_wo_gated_dispatches": 95582,
+        "gpu_argmax_margin_dispatches": 3231,
         "mtp_shortlist_dispatches": 0,
         "rms_norm_gated128_dispatches": 0
       },
       "glim_dflash2": {
         "block_tokens": 4,
         "direct_ram_bytes": 1937056768,
-        "draft_calls": 2588,
-        "draft_us": 20558506,
-        "drafted_tokens": 7411,
+        "draft_calls": 3831,
+        "draft_us": 25541664,
+        "drafted_tokens": 10167,
         "enabled": true,
         "flexible_ram_bytes": 0,
         "idle_la_hits_a": 0,
@@ -1832,23 +1835,26 @@
         "idle_la_runs": 0,
         "idle_la_tries": 0,
         "idle_la_us": 0,
-        "inject_calls": 3294,
-        "inject_tokens": 28729,
-        "inject_us": 3008257,
+        "inject_calls": 4295,
+        "inject_tokens": 24722,
+        "inject_us": 2452930,
         "loaded": true,
-        "p_min": 0.47999998927116394
+        "p_min": 0.44999998807907104
       },
       "glim_eagle1l": {
         "direct_ram_bytes": 0,
         "loaded": false,
+        "lookahead_calls": 0,
+        "lookahead_entries": 0,
+        "lookahead_us": 0,
         "step0_calls": 0,
         "step1_calls": 0,
         "step2_calls": 0,
         "total_us": 0
       },
       "glim_plan1234": {
-        "fa_subchunks": 7920,
-        "gemm_med_64x32": 18326,
+        "fa_subchunks": 2496,
+        "gemm_med_64x32": 19261,
         "lut_decode_dispatches": 0,
         "lut_ready": 1
       },
@@ -1865,22 +1871,22 @@
       "llama_n_batch": 256,
       "llama_n_ubatch": 256,
       "m2a_uma_sync": {
-        "fallback_staged_reads": 4017,
+        "fallback_staged_reads": 4587,
         "fast_uma_bytes": 0,
         "fast_uma_reads": 0,
         "slot_map_reuses": 0,
         "slot_map_uploads": 0
       },
       "m2b_fused_rank": {
-        "flops_cap_resets": 3277,
+        "flops_cap_resets": 3981,
         "fused_router_graph_layers": 0,
         "gpu_cache_rank_dispatches": 0,
         "vk_flop_splits": 24,
-        "vk_graph_calls": 3589,
+        "vk_graph_calls": 4175,
         "vk_max_batch_nodes": 570,
-        "vk_node_cap_splits": 284,
-        "vk_submit_batches": 7434,
-        "vk_sync_calls": 61078
+        "vk_node_cap_splits": 166,
+        "vk_submit_batches": 8488,
+        "vk_sync_calls": 72300
       },
       "moe_prewarm": {
         "active_slots": 3712,
@@ -1938,15 +1944,15 @@
       "ple_fusion": {
         "joined_kv_graph_hits": 0,
         "precast_graph_hits": 0,
-        "row_cache_hits": 2517,
-        "row_cache_misses": 71,
-        "small_row_batches": 2588,
-        "small_row_logical_rows": 2588,
-        "small_row_physical_groups": 71
+        "row_cache_hits": 3711,
+        "row_cache_misses": 120,
+        "small_row_batches": 3831,
+        "small_row_logical_rows": 3831,
+        "small_row_physical_groups": 120
       },
       "prefix_cache": {
-        "available_direct_bytes": 1212809216,
-        "available_flexible_bytes": 348127232,
+        "available_direct_bytes": 1227489280,
+        "available_flexible_bytes": 364904448,
         "bpe_prefix_hits": 0,
         "bpe_reused_tokens": 0,
         "captures": 0,
@@ -1974,7 +1980,7 @@
         "ssd_hits": 0,
         "ssd_indexed_entries": 0,
         "ssd_saves": 0,
-        "total_available_direct_bytes": 1269760000,
+        "total_available_direct_bytes": 1287585792,
         "total_reused_tokens": 0,
         "turn_end_captures": 0,
         "turn_end_hits": 0,
@@ -2007,38 +2013,38 @@
         "topk_moe_f32": 0,
         "total_preparations": 1
       },
-      "requests_served": 40,
+      "requests_served": 38,
       "resident_trunk_layers": 24,
       "runtime_ssd_stream_bytes_per_token": 0,
       "shader_cache": {
         "cache_dir": "/app0/glimmer15-runtime/radv-shader-cache",
         "configured_enabled": true,
         "enabled_instances": 2,
-        "hits": 270,
-        "misses": 5,
+        "hits": 280,
+        "misses": 0,
         "profile_cache_id": "ps5-glimmer15-cumulative-compute-gl2-cache-fastwait-d60e61b0912be441",
-        "puts_done": 10,
-        "puts_queued": 10,
+        "puts_done": 0,
+        "puts_queued": 0,
         "scoped_driver_id": "5efd06cf13bf31dc0008d9048f5539ec"
       },
       "startup_timings": {
-        "backend_init_ms": 80.25422,
-        "context_init_ms": 577.306323,
-        "model_load_ms": 7981.567617,
-        "startup_to_ready_ms": 14208.432139
+        "backend_init_ms": 82.451701,
+        "context_init_ms": 587.625545,
+        "model_load_ms": 8015.657246,
+        "startup_to_ready_ms": 13969.107765
       },
       "swa_window_tokens": 2048,
       "title_id": "PPSA99195",
       "vk_desc_cache": {
-        "decode_passes": 3277,
-        "prefill_batches": 284,
-        "preserved_cleanups": 46049,
+        "decode_passes": 3981,
+        "prefill_batches": 166,
+        "preserved_cleanups": 53783,
         "prewarmed_sets": 16384
       },
       "vk_prefill_pipeline": {
         "bound": true,
         "decode_async_overlap": true,
-        "pipelined_batches": 284
+        "pipelined_batches": 166
       }
     },
     "model": "muse-glimmer-1.5-30b",
@@ -2064,15 +2070,15 @@
         "worker_parallel_bundles": 0
       },
       "dual_pipeline": {
-        "bytes_rx": 1232730884,
-        "bytes_tx": 6179968,
+        "bytes_rx": 821314372,
+        "bytes_tx": 17679968,
         "dflash2_block_tokens": 4,
-        "dflash2_p_min": 0.47999998927116394,
+        "dflash2_p_min": 0.44999998807907104,
         "peer_port": 8089,
         "role": "tail",
         "rpc_port": 8089,
-        "tail_decode_steps": 3277,
-        "tail_prefill_chunks": 284
+        "tail_decode_steps": 3981,
+        "tail_prefill_chunks": 166
       },
       "embd_shard_magic": "MGEMQ801",
       "expert_cache": {
@@ -2085,29 +2091,29 @@
         "gdn_conv_silu_l2_dec1_dispatches": 0,
         "gdn_gates_dispatches": 0,
         "gdn_inplace_dispatches": 0,
-        "glim_c3_dispatches": 248029,
-        "glim_coalesced_fence_waits": 4052,
-        "glim_ffn_gu_fused_dispatches": 78688,
+        "glim_c3_dispatches": 341149,
+        "glim_coalesced_fence_waits": 4555,
+        "glim_ffn_gu_fused_dispatches": 95582,
         "glim_fgu_gemm_pkf16_dispatches": 0,
-        "glim_gemm_pkf16_dispatches": 53108,
-        "glim_mmv_4wave64_dispatches": 160733,
-        "glim_pnp_3way_dispatches": 170440,
-        "glim_qknorm_rope_dispatches": 85464,
-        "glim_qkvg_fused_dispatches": 78648,
-        "glim_soa4_transpose_us": 439482,
+        "glim_gemm_pkf16_dispatches": 31042,
+        "glim_mmv_4wave64_dispatches": 195221,
+        "glim_pnp_3way_dispatches": 198800,
+        "glim_qknorm_rope_dispatches": 99528,
+        "glim_qkvg_fused_dispatches": 95544,
+        "glim_soa4_transpose_us": 443146,
         "glim_soa4_transposed_bytes": 6884393984,
         "glim_soa4_transposed_tensors": 193,
-        "glim_wo_gated_dispatches": 78688,
-        "gpu_argmax_margin_dispatches": 3137,
+        "glim_wo_gated_dispatches": 95582,
+        "gpu_argmax_margin_dispatches": 3231,
         "mtp_shortlist_dispatches": 0,
         "rms_norm_gated128_dispatches": 0
       },
       "glim_dflash2": {
         "block_tokens": 4,
         "direct_ram_bytes": 1937056768,
-        "draft_calls": 2588,
-        "draft_us": 20558506,
-        "drafted_tokens": 7411,
+        "draft_calls": 3831,
+        "draft_us": 25541664,
+        "drafted_tokens": 10167,
         "enabled": true,
         "flexible_ram_bytes": 0,
         "idle_la_hits_a": 0,
@@ -2115,23 +2121,26 @@
         "idle_la_runs": 0,
         "idle_la_tries": 0,
         "idle_la_us": 0,
-        "inject_calls": 3294,
-        "inject_tokens": 28729,
-        "inject_us": 3008257,
+        "inject_calls": 4295,
+        "inject_tokens": 24722,
+        "inject_us": 2452930,
         "loaded": true,
-        "p_min": 0.47999998927116394
+        "p_min": 0.44999998807907104
       },
       "glim_eagle1l": {
         "direct_ram_bytes": 0,
         "loaded": false,
+        "lookahead_calls": 0,
+        "lookahead_entries": 0,
+        "lookahead_us": 0,
         "step0_calls": 0,
         "step1_calls": 0,
         "step2_calls": 0,
         "total_us": 0
       },
       "glim_plan1234": {
-        "fa_subchunks": 7920,
-        "gemm_med_64x32": 18326,
+        "fa_subchunks": 2496,
+        "gemm_med_64x32": 19261,
         "lut_decode_dispatches": 0,
         "lut_ready": 1
       },
@@ -2148,22 +2157,22 @@
       "llama_n_batch": 256,
       "llama_n_ubatch": 256,
       "m2a_uma_sync": {
-        "fallback_staged_reads": 4017,
+        "fallback_staged_reads": 4587,
         "fast_uma_bytes": 0,
         "fast_uma_reads": 0,
         "slot_map_reuses": 0,
         "slot_map_uploads": 0
       },
       "m2b_fused_rank": {
-        "flops_cap_resets": 3277,
+        "flops_cap_resets": 3981,
         "fused_router_graph_layers": 0,
         "gpu_cache_rank_dispatches": 0,
         "vk_flop_splits": 24,
-        "vk_graph_calls": 3589,
+        "vk_graph_calls": 4175,
         "vk_max_batch_nodes": 570,
-        "vk_node_cap_splits": 284,
-        "vk_submit_batches": 7434,
-        "vk_sync_calls": 61078
+        "vk_node_cap_splits": 166,
+        "vk_submit_batches": 8488,
+        "vk_sync_calls": 72300
       },
       "moe_prewarm": {
         "active_slots": 3712,
@@ -2221,15 +2230,15 @@
       "ple_fusion": {
         "joined_kv_graph_hits": 0,
         "precast_graph_hits": 0,
-        "row_cache_hits": 2517,
-        "row_cache_misses": 71,
-        "small_row_batches": 2588,
-        "small_row_logical_rows": 2588,
-        "small_row_physical_groups": 71
+        "row_cache_hits": 3711,
+        "row_cache_misses": 120,
+        "small_row_batches": 3831,
+        "small_row_logical_rows": 3831,
+        "small_row_physical_groups": 120
       },
       "prefix_cache": {
-        "available_direct_bytes": 1212809216,
-        "available_flexible_bytes": 348127232,
+        "available_direct_bytes": 1227489280,
+        "available_flexible_bytes": 364904448,
         "bpe_prefix_hits": 0,
         "bpe_reused_tokens": 0,
         "captures": 0,
@@ -2257,7 +2266,7 @@
         "ssd_hits": 0,
         "ssd_indexed_entries": 0,
         "ssd_saves": 0,
-        "total_available_direct_bytes": 1269760000,
+        "total_available_direct_bytes": 1287585792,
         "total_reused_tokens": 0,
         "turn_end_captures": 0,
         "turn_end_hits": 0,
@@ -2290,38 +2299,38 @@
         "topk_moe_f32": 0,
         "total_preparations": 1
       },
-      "requests_served": 40,
+      "requests_served": 38,
       "resident_trunk_layers": 24,
       "runtime_ssd_stream_bytes_per_token": 0,
       "shader_cache": {
         "cache_dir": "/app0/glimmer15-runtime/radv-shader-cache",
         "configured_enabled": true,
         "enabled_instances": 2,
-        "hits": 270,
-        "misses": 5,
+        "hits": 280,
+        "misses": 0,
         "profile_cache_id": "ps5-glimmer15-cumulative-compute-gl2-cache-fastwait-d60e61b0912be441",
-        "puts_done": 10,
-        "puts_queued": 10,
+        "puts_done": 0,
+        "puts_queued": 0,
         "scoped_driver_id": "5efd06cf13bf31dc0008d9048f5539ec"
       },
       "startup_timings": {
-        "backend_init_ms": 80.25422,
-        "context_init_ms": 577.306323,
-        "model_load_ms": 7981.567617,
-        "startup_to_ready_ms": 14208.432139
+        "backend_init_ms": 82.451701,
+        "context_init_ms": 587.625545,
+        "model_load_ms": 8015.657246,
+        "startup_to_ready_ms": 13969.107765
       },
       "swa_window_tokens": 2048,
       "title_id": "PPSA99195",
       "vk_desc_cache": {
-        "decode_passes": 3277,
-        "prefill_batches": 284,
-        "preserved_cleanups": 46049,
+        "decode_passes": 3981,
+        "prefill_batches": 166,
+        "preserved_cleanups": 53783,
         "prewarmed_sets": 16384
       },
       "vk_prefill_pipeline": {
         "bound": true,
         "decode_async_overlap": true,
-        "pipelined_batches": 284
+        "pipelined_batches": 166
       }
     },
     "status": "ok"
@@ -2863,6 +2872,1057 @@
       "tail_model_load_ms": 7981.567617,
       "previous_head_startup_to_ready_ms": 142204.050245,
       "previous_tail_startup_to_ready_ms": 139082.59419
+    }
+  },
+  "wave3_plans_a_to_e_verification": {
+    "target": "Sequential live Dual-PS5 hardware A/B verification of Wave 3 Plans A through E targeting >= 40 tok/s average with zero quality or quantization loss (100% Full 4.25-bit IQ4_XS across all 52 layers + output.weight, 128K context)",
+    "plan_verdicts": {
+      "plan_a_tail_idle_uninjected_lookahead": {
+        "enabled_by_default": false,
+        "reason": "Hit 31.2% (211/676 steps) and reduced dtail_wait 6.50->5.50 ms/step, but un-injected drafting reduced tok/step (2.344->2.246) and 20.3 ms multi-outcome pass overran short Head steps (CONV_MEAN 36.56->34.27 tok/s). Kept opt-in via wire flag 0x20."
+      },
+      "plan_b_q4am_top3_shortlist_preseed_and_yield_ema": {
+        "enabled_by_default": true,
+        "reason": "Pre-seeding top-3 Q4AM workgroup winning token IDs into DFlash-2 dynamic shortlist + 0.800 coverage gate kept Japanese/English chat on 0.7 ms 49K+session Shortlist LMH, cutting avg_dtail_wait from 6.47 ms/step down to 5.40-5.46 ms/step (-16.2%)."
+      },
+      "plan_c_fast_c1_single_col_default": {
+        "enabled_by_default": true,
+        "reason": "Defaulting ps5_strict_determinism=false unlocks native _c1 single-column Wave64 kernels on M=1 steps (26.50 tok/s M=1 baseline, 83-token greedy prefix parity) while preserving per-request ps5_strict_determinism=true support."
+      },
+      "plan_d_ncp2_calibrated_tree_and_two_tier_stoch_overlap": {
+        "enabled_by_default": true,
+        "reason": "Base B=4/mv=3 (_c4, N_CP=2, 2 WGs/WGP) + deterministic B=6/mv=5 linear streak promotion + mode-aware multi-seq cost gate (0.240 greedy / 0.085 kDf2FlagStochWideTree stochastic) + two-tier SACK overlap achieved 37.07-37.31 tok/s 4-chat mean and 39.69-40.05 tok/s 6-workload mean at temp=0.0 (34.67-34.74 tok/s chat / 36.79-36.84 tok/s all-6 at temp=0.6)."
+      },
+      "plan_e_head_parallel_eagle1l_full_lmh_lookahead": {
+        "enabled_by_default": false,
+        "reason": "Fixed 6-buffer glim_pnp binding and verified 605 fault-free parallel Head GPU lookahead calls (14.50 ms avg, 53.19 tok/s JSON peak), but 1-layer Eagle1L matched 52L bonus token + >=2-tok high-confidence continuation on only 9/605 steps (1.5%, 10/18 acc) while evicting Head 4 MiB RDNA2 GL2 cache (CONV_MEAN 37.31->36.01 tok/s). Kept opt-in via app.json head_eagle1l_enabled."
+      }
+    },
+    "runs": {
+      "baseline": {
+        "label": "baseline",
+        "temp0": {
+          "conv_mean_tps": 36.51,
+          "code_mean_tps": 45.71,
+          "all6_mean_tps": 39.57,
+          "telemetry": {
+            "decode_steps": 644,
+            "tok_per_step": 2.348,
+            "dtail_wait_steps": 548,
+            "avg_dtail_wait_ms_per_wait": 7.6,
+            "avg_dtail_wait_ms_per_step": 6.47,
+            "idle_la_hit_steps": 0,
+            "idle_la_hit_rate": 0.0,
+            "idle_la_hits_a": 0,
+            "idle_la_hits_b": 0,
+            "idle_la_runs": 0,
+            "avg_idle_la_ms": 0.0,
+            "sync_dft_calls": 618,
+            "avg_sync_dft_ms": 7.55,
+            "df_acc": "702/1005",
+            "df_acc_rate": 0.6985,
+            "ng_acc": "166/181",
+            "eg_acc": "0/0",
+            "head_avail_direct_mib": 2107.9,
+            "tail_avail_direct_mib": 1156.6
+          },
+          "workloads": {
+            "ja_chat_arch": {
+              "server_tps": 38.09,
+              "client_tps": 38.3,
+              "ttft_ms": 1354.28,
+              "tokens": 256,
+              "preview": "これは、**「PS5を2台使って、巨大なAIモデルをまるごと動かす」** という実験です。\n\n普通のPS5ではAIは動かせません。でも工夫をすれば、2台のPS5で1台のスーパーPC並みのAIが動くようになります。その仕組みを、料理の例えで分"
+            },
+            "ja_chat_daily": {
+              "server_tps": 33.03,
+              "client_tps": 33.16,
+              "ttft_ms": 1145.73,
+              "tokens": 256,
+              "preview": "ソフトウェア開発における **ローカルLLMエージェント** は、最近の現場で急速に注目されています。\n\nクラウドのChatGPTやGitHub Copilotのような外部サービスを使わず、自分のPCや社内サーバーで動くAIに、コードの生成"
+            },
+            "en_chat_rdna2": {
+              "server_tps": 38.5,
+              "client_tps": 38.71,
+              "ttft_ms": 1108.35,
+              "tokens": 256,
+              "preview": "On RDNA 2 (Navi 2x, `gfx1030` / `gfx1031` / `gfx1032`) a **wavefront is 64 lanes**, not 32 as on GCN / RDNA 1. That chan"
+            },
+            "en_chat_dist": {
+              "server_tps": 36.4,
+              "client_tps": 36.6,
+              "ttft_ms": 1065.29,
+              "tokens": 256,
+              "preview": "Tail latency - p99 / p999 - in a distributed system is rarely caused by the average case. It's caused by queuing, retrie"
+            },
+            "cpp20_coding": {
+              "server_tps": 40.42,
+              "client_tps": 40.66,
+              "ttft_ms": 1114.39,
+              "tokens": 256,
+              "preview": "```cpp\n// Self-contained C++20 lock-free SPSC ring buffer\n// Single Producer / Single Consumer, bounded, power-of-two ca"
+            },
+            "structured_json": {
+              "server_tps": 51.0,
+              "client_tps": 51.37,
+              "ttft_ms": 1159.51,
+              "tokens": 256,
+              "preview": "{\"cluster_id\": \"vulkan-compute-cluster-01\", \"nodes\": [{\"id\": \"node-01\", \"ip\": \"10.0.1.101\", \"gpus\": 4, \"vram_gib\": 25"
+            }
+          }
+        },
+        "temp06": {
+          "conv_mean_tps": 34.46,
+          "code_mean_tps": 40.83,
+          "all6_mean_tps": 36.58,
+          "telemetry": {
+            "decode_steps": 692,
+            "tok_per_step": 2.195,
+            "dtail_wait_steps": 602,
+            "avg_dtail_wait_ms_per_wait": 7.25,
+            "avg_dtail_wait_ms_per_step": 6.31,
+            "idle_la_hit_steps": 0,
+            "idle_la_hit_rate": 0.0,
+            "idle_la_hits_a": 0,
+            "idle_la_hits_b": 0,
+            "idle_la_runs": 0,
+            "avg_idle_la_ms": 0.0,
+            "sync_dft_calls": 775,
+            "avg_sync_dft_ms": 6.42,
+            "df_acc": "701/1060",
+            "df_acc_rate": 0.6613,
+            "ng_acc": "126/146",
+            "eg_acc": "0/0",
+            "head_avail_direct_mib": 2107.9,
+            "tail_avail_direct_mib": 1156.6
+          },
+          "workloads": {
+            "ja_chat_arch": {
+              "server_tps": 33.69,
+              "client_tps": 33.86,
+              "ttft_ms": 1353.27,
+              "tokens": 256,
+              "preview": "分かりやすく言うと、この構成は\n\n> **「PS5を2台、普通のゲーム機ではなく、2台で1台の巨大なAI計算機として使う」**\n\nという実験です。\n\nただし注意点として、以下は **理論上の構成イメージの解説** であって、現行のPS5で公"
+            },
+            "ja_chat_daily": {
+              "server_tps": 33.16,
+              "client_tps": 33.3,
+              "ttft_ms": 1146.44,
+              "tokens": 256,
+              "preview": "ソフトウェア開発現場で、ChatGPTのようなクラウドLLMではなく、**自分のPCや社内サーバーで動く「ローカルLLMエージェント」**が注目されています。\n\nなぜ今、ローカルなのか？ そして、どう使うと効果的で、どこに落とし穴があるのか"
+            },
+            "en_chat_rdna2": {
+              "server_tps": 35.94,
+              "client_tps": 36.15,
+              "ttft_ms": 1108.33,
+              "tokens": 256,
+              "preview": "On RDNA 2 - e.g. `gfx1030` / `gfx1031` / `gfx1032` - a **wavefront is 32 lanes**, a **subgroup / wave is 64 lanes** = 2 "
+            },
+            "en_chat_dist": {
+              "server_tps": 35.04,
+              "client_tps": 35.24,
+              "ttft_ms": 1060.73,
+              "tokens": 256,
+              "preview": "Tail latency - p99 / p999 latency - in a distributed system is rarely caused by the average case. It's caused by rare, c"
+            },
+            "cpp20_coding": {
+              "server_tps": 38.25,
+              "client_tps": 38.47,
+              "ttft_ms": 1112.34,
+              "tokens": 256,
+              "preview": "```cpp\n// spsc_ring_buffer.hpp\n// Self-contained C++20 lock-free Single-Producer / Single-Consumer (SPSC)\n// ring buffer"
+            },
+            "structured_json": {
+              "server_tps": 43.41,
+              "client_tps": 43.7,
+              "ttft_ms": 1164.54,
+              "tokens": 256,
+              "preview": "{\"cluster_id\": \"vulkan-compute-01\", \"nodes\": [{\"id\": \"node-01\", \"ip\": \"10.0.1.11\", \"gpus\": 4, \"vram_gib\": 24, \"status\": "
+            }
+          }
+        }
+      },
+      "stage1_planC_only": {
+        "label": "stage1_planC_only",
+        "temp0": {
+          "conv_mean_tps": 36.56,
+          "code_mean_tps": 45.41,
+          "all6_mean_tps": 39.51,
+          "telemetry": {
+            "decode_steps": 645,
+            "tok_per_step": 2.344,
+            "dtail_wait_steps": 549,
+            "avg_dtail_wait_ms_per_wait": 7.64,
+            "avg_dtail_wait_ms_per_step": 6.5,
+            "idle_la_hit_steps": 0,
+            "idle_la_hit_rate": 0.0,
+            "idle_la_hits_a": 0,
+            "idle_la_hits_b": 0,
+            "idle_la_runs": 0,
+            "avg_idle_la_ms": 0.0,
+            "sync_dft_calls": 619,
+            "avg_sync_dft_ms": 7.59,
+            "df_acc": "702/1006",
+            "df_acc_rate": 0.6978,
+            "ng_acc": "165/181",
+            "eg_acc": "0/0",
+            "head_avail_direct_mib": 2263.9,
+            "tail_avail_direct_mib": 1312.6
+          },
+          "workloads": {
+            "ja_chat_arch": {
+              "server_tps": 37.75,
+              "client_tps": 37.84,
+              "ttft_ms": 1353.08,
+              "tokens": 256,
+              "preview": "これは、**「PS5を2台使って、巨大なAIモデルをまるごと動かす」** という実験です。\n\n普通のPS5ではAIは動かせません。でも工夫をすれば、2台のPS5で1台のスーパーPC並みのAIが動くようになります。その仕組みを、料理の例えで分"
+            },
+            "ja_chat_daily": {
+              "server_tps": 33.03,
+              "client_tps": 33.15,
+              "ttft_ms": 1150.06,
+              "tokens": 256,
+              "preview": "ソフトウェア開発における **ローカルLLMエージェント** は、最近の現場で急速に注目されています。\n\nクラウドのChatGPTやGitHub Copilotのような外部サービスを使わず、自分のPCや社内サーバーで動くAIに、コードの生成"
+            },
+            "en_chat_rdna2": {
+              "server_tps": 39.08,
+              "client_tps": 39.3,
+              "ttft_ms": 1112.4,
+              "tokens": 256,
+              "preview": "On RDNA 2 (Navi 2x, `gfx1030` / `gfx1031` / `gfx1032`) a **wavefront is 64 lanes**, not 32 as on GCN / RDNA 1. That chan"
+            },
+            "en_chat_dist": {
+              "server_tps": 36.38,
+              "client_tps": 36.58,
+              "ttft_ms": 1060.28,
+              "tokens": 256,
+              "preview": "Tail latency - p99 / p999 - in a distributed system is rarely caused by the average case. It's caused by queuing, retrie"
+            },
+            "cpp20_coding": {
+              "server_tps": 40.36,
+              "client_tps": 40.6,
+              "ttft_ms": 1113.29,
+              "tokens": 256,
+              "preview": "```cpp\n// Self-contained C++20 lock-free SPSC ring buffer\n// Single Producer / Single Consumer, bounded, power-of-two ca"
+            },
+            "structured_json": {
+              "server_tps": 50.47,
+              "client_tps": 50.84,
+              "ttft_ms": 1163.42,
+              "tokens": 256,
+              "preview": "{\"cluster_id\": \"vulkan-compute-cluster-01\", \"nodes\": [{\"id\": \"node-01\", \"ip\": \"10.0.1.101\", \"gpus\": 4, \"vram_gib\": 25"
+            }
+          }
+        },
+        "temp06": null
+      },
+      "stage1_planA_plus_C": {
+        "label": "stage1_planA_plus_C",
+        "temp0": {
+          "conv_mean_tps": 34.27,
+          "code_mean_tps": 44.24,
+          "all6_mean_tps": 37.6,
+          "telemetry": {
+            "decode_steps": 676,
+            "tok_per_step": 2.246,
+            "dtail_wait_steps": 399,
+            "avg_dtail_wait_ms_per_wait": 9.32,
+            "avg_dtail_wait_ms_per_step": 5.5,
+            "idle_la_hit_steps": 211,
+            "idle_la_hit_rate": 0.3121,
+            "idle_la_hits_a": 34,
+            "idle_la_hits_b": 177,
+            "idle_la_runs": 1232,
+            "avg_idle_la_ms": 10.17,
+            "sync_dft_calls": 438,
+            "avg_sync_dft_ms": 9.22,
+            "df_acc": "701/1062",
+            "df_acc_rate": 0.6601,
+            "ng_acc": "141/150",
+            "eg_acc": "0/0",
+            "head_avail_direct_mib": 2263.9,
+            "tail_avail_direct_mib": 1312.6
+          },
+          "workloads": {
+            "ja_chat_arch": {
+              "server_tps": 33.37,
+              "client_tps": 33.48,
+              "ttft_ms": 1351.62,
+              "tokens": 256,
+              "preview": "これは、**「2台のPS5を1台のスーパーAIマシンとして使う」** という、かなり特殊で面白いアイデアです。\n\n分かりやすく、1つずつ分解して解説します。\n\n### 1. PS5を2台とも「NativeTitle」で解放する\n\n通常、PS"
+            },
+            "ja_chat_daily": {
+              "server_tps": 31.82,
+              "client_tps": 31.87,
+              "ttft_ms": 1153.23,
+              "tokens": 256,
+              "preview": "ソフトウェア開発における **ローカルLLMエージェント** は、最近の現場で急速に注目されています。\n\nクラウドのChatGPTやGitHub Copilotのような外部サービスを使わず、自分のPCや社内サーバーで動くAIに、コードの生成"
+            },
+            "en_chat_rdna2": {
+              "server_tps": 36.88,
+              "client_tps": 36.95,
+              "ttft_ms": 1113.57,
+              "tokens": 256,
+              "preview": "On RDNA 2 (Navi 2x, `gfx1030` / `gfx1031` / `gfx1032`) a **wavefront is 64 lanes**, not 32 as on NVIDIA / GCN. That chan"
+            },
+            "en_chat_dist": {
+              "server_tps": 35.03,
+              "client_tps": 35.09,
+              "ttft_ms": 1059.97,
+              "tokens": 256,
+              "preview": "Tail latency - p99 / p999 - in a distributed system is rarely caused by the average case. It's caused by rare, compoundi"
+            },
+            "cpp20_coding": {
+              "server_tps": 39.05,
+              "client_tps": 39.12,
+              "ttft_ms": 1109.35,
+              "tokens": 256,
+              "preview": "```cpp\n// Self-contained C++20 lock-free SPSC ring buffer\n// Single Producer / Single Consumer, power-of-two capacity.\n/"
+            },
+            "structured_json": {
+              "server_tps": 49.43,
+              "client_tps": 49.69,
+              "ttft_ms": 1166.16,
+              "tokens": 256,
+              "preview": "{\"cluster_id\": \"vulkan-compute-cluster-001\", \"nodes\": [{\"id\": \"node-01\", \"ip\": \"10.0.1.101\", \"gpus\": 4, \"vram_gib\": 2"
+            }
+          }
+        },
+        "temp06": {
+          "conv_mean_tps": 33.77,
+          "code_mean_tps": 43.42,
+          "all6_mean_tps": 36.98,
+          "telemetry": {
+            "decode_steps": 683,
+            "tok_per_step": 2.183,
+            "dtail_wait_steps": 600,
+            "avg_dtail_wait_ms_per_wait": 7.27,
+            "avg_dtail_wait_ms_per_step": 6.38,
+            "idle_la_hit_steps": 0,
+            "idle_la_hit_rate": 0.0,
+            "idle_la_hits_a": 0,
+            "idle_la_hits_b": 0,
+            "idle_la_runs": 12,
+            "avg_idle_la_ms": 9.15,
+            "sync_dft_calls": 769,
+            "avg_sync_dft_ms": 6.42,
+            "df_acc": "711/1064",
+            "df_acc_rate": 0.6682,
+            "ng_acc": "97/116",
+            "eg_acc": "0/0",
+            "head_avail_direct_mib": 2263.9,
+            "tail_avail_direct_mib": 1312.6
+          },
+          "workloads": {
+            "ja_chat_arch": {
+              "server_tps": 35.32,
+              "client_tps": 35.52,
+              "ttft_ms": 1358.32,
+              "tokens": 256,
+              "preview": "分かりやすく言うと、この構成は\n\n> **「PS5を2台、普通のゲーム機ではなく、2台で1台の巨大なAI計算機として使う」**\n\nという実験です。\n\nただし、ここで挙げられた要素は、すべてが公式にサポートされているわけではありません。特に「"
+            },
+            "ja_chat_daily": {
+              "server_tps": 30.2,
+              "client_tps": 30.34,
+              "ttft_ms": 1158.7,
+              "tokens": 256,
+              "preview": "ソフトウェア開発における **ローカルLLMエージェント** の活用は、2024年以降急速に注目されています。\n\nクラウドLLM（ChatGPT、Claudeなど）に頼らず、自分のPCや社内サーバーで動くLLMを「自律的にタスクをこなすエー"
+            },
+            "en_chat_rdna2": {
+              "server_tps": 34.49,
+              "client_tps": 34.67,
+              "ttft_ms": 1107.77,
+              "tokens": 256,
+              "preview": "On RDNA 2 (Navi 1x / 2x, `gfx1030`/`gfx1031`/`gfx1032`) a **Wave64** is not a hardware wavefront.\n\n* Hardware wavefront "
+            },
+            "en_chat_dist": {
+              "server_tps": 35.05,
+              "client_tps": 35.24,
+              "ttft_ms": 1063.27,
+              "tokens": 256,
+              "preview": "Tail latency - p99 / p999 latency - in a distributed system is rarely caused by the average case. It's caused by rare, c"
+            },
+            "cpp20_coding": {
+              "server_tps": 38.21,
+              "client_tps": 38.44,
+              "ttft_ms": 1112.95,
+              "tokens": 256,
+              "preview": "```cpp\n// spsc_ring_buffer.hpp\n// Self-contained C++20 lock-free Single-Producer / Single-Consumer (SPSC)\n// ring buffer"
+            },
+            "structured_json": {
+              "server_tps": 48.64,
+              "client_tps": 48.71,
+              "ttft_ms": 1166.31,
+              "tokens": 228,
+              "preview": "{\"cluster_id\": \"vulkan-compute-01\", \"nodes\": [{\"id\": \"node-01\", \"ip\": \"10.0.1.11\", \"gpus\": 4, \"vram_gib\": 24, \"status\": "
+            }
+          }
+        }
+      },
+      "stage2_linear_probe": {
+        "label": "probe_b4_mv3_linear",
+        "temp0": {
+          "conv_mean_tps": 36.75,
+          "code_mean_tps": 47.75,
+          "all6_mean_tps": 40.41,
+          "telemetry": {
+            "decode_steps": 688,
+            "tok_per_step": 2.145,
+            "dtail_wait_steps": 589,
+            "avg_dtail_wait_ms_per_wait": 6.31,
+            "avg_dtail_wait_ms_per_step": 5.4,
+            "idle_la_hit_steps": 0,
+            "idle_la_hit_rate": 0.0,
+            "idle_la_hits_a": 0,
+            "idle_la_hits_b": 0,
+            "idle_la_runs": 12,
+            "avg_idle_la_ms": 10.67,
+            "sync_dft_calls": 672,
+            "avg_sync_dft_ms": 5.8,
+            "df_acc": "638/907",
+            "df_acc_rate": 0.7034,
+            "ng_acc": "150/167",
+            "eg_acc": "0/0",
+            "head_avail_direct_mib": 2263.9,
+            "tail_avail_direct_mib": 1312.6
+          },
+          "workloads": {
+            "ja_chat_arch": {
+              "server_tps": 40.64,
+              "client_tps": 40.89,
+              "ttft_ms": 1356.17,
+              "tokens": 256,
+              "preview": "PS5を2台使って、52層の巨大モデルを動かすというのは、普通のPCではとても難しいことです。\n\nでも、以下の工夫を組み合わせると、**「2台のPS5 ＝ 1台のハイエンドGPU」** みたいに使えるようになります。\n\n### 1. Nat"
+            },
+            "ja_chat_daily": {
+              "server_tps": 32.3,
+              "client_tps": 32.46,
+              "ttft_ms": 1152.68,
+              "tokens": 256,
+              "preview": "ソフトウェア開発で「ローカルLLMエージェント」が注目される理由は、**コードを外部に送らずに、AIに自律的にコーディング・テスト・修正までさせられる**からです。\n\nクラウドのGitHub CopilotやChatGPTは便利ですが、機密"
+            },
+            "en_chat_rdna2": {
+              "server_tps": 38.75,
+              "client_tps": 38.98,
+              "ttft_ms": 1112.71,
+              "tokens": 256,
+              "preview": "On RDNA 2 (Navi 2x, `gfx1030` / `gfx1031` / `gfx1032`) a **wavefront is 64 lanes**. That is not a marketing number - it "
+            },
+            "en_chat_dist": {
+              "server_tps": 35.3,
+              "client_tps": 35.5,
+              "ttft_ms": 1065.22,
+              "tokens": 256,
+              "preview": "Tail latency - p99 / p999 - in a distributed system is rarely caused by the average case. It's caused by queuing, retrie"
+            },
+            "cpp20_coding": {
+              "server_tps": 43.34,
+              "client_tps": 43.62,
+              "ttft_ms": 1114.79,
+              "tokens": 256,
+              "preview": "```cpp\n// Self-contained C++20 lock-free SPSC ring buffer\n// Single Producer / Single Consumer, bounded, power-of-two ca"
+            },
+            "structured_json": {
+              "server_tps": 52.16,
+              "client_tps": 52.23,
+              "ttft_ms": 1161.12,
+              "tokens": 220,
+              "preview": "{\"cluster_id\": \"vulkan-compute-cluster-01\", \"nodes\": [{\"id\": \"node-01\", \"ip\": \"10.0.1.101\", \"gpus\": 4, \"vram_gib\": 24"
+            }
+          }
+        },
+        "temp06": null
+      },
+      "stage2b_planBCD_calibrated": {
+        "label": "stage2b_planBCD_calibrated",
+        "temp0": {
+          "conv_mean_tps": 37.31,
+          "code_mean_tps": 45.53,
+          "all6_mean_tps": 40.05,
+          "telemetry": {
+            "decode_steps": 651,
+            "tok_per_step": 2.326,
+            "dtail_wait_steps": 557,
+            "avg_dtail_wait_ms_per_wait": 6.38,
+            "avg_dtail_wait_ms_per_step": 5.46,
+            "idle_la_hit_steps": 0,
+            "idle_la_hit_rate": 0.0,
+            "idle_la_hits_a": 0,
+            "idle_la_hits_b": 0,
+            "idle_la_runs": 12,
+            "avg_idle_la_ms": 9.16,
+            "sync_dft_calls": 625,
+            "avg_sync_dft_ms": 6.43,
+            "df_acc": "701/1038",
+            "df_acc_rate": 0.6753,
+            "ng_acc": "162/177",
+            "eg_acc": "0/0",
+            "head_avail_direct_mib": 2263.9,
+            "tail_avail_direct_mib": 1312.6
+          },
+          "workloads": {
+            "ja_chat_arch": {
+              "server_tps": 39.39,
+              "client_tps": 39.51,
+              "ttft_ms": 1355.76,
+              "tokens": 256,
+              "preview": "これは、**「PS5を2台使って、普通のPCでは重すぎる巨大AIを、家庭用ゲーム機で動かす」** という実験です。\n\n分かりやすく、部品ごとに解説します。\n\n### 1. PS5を2台「NativeTitle」で解放する\n\nPS5は本来ゲー"
+            },
+            "ja_chat_daily": {
+              "server_tps": 32.91,
+              "client_tps": 33.07,
+              "ttft_ms": 1154.73,
+              "tokens": 256,
+              "preview": "ソフトウェア開発における **ローカルLLMエージェント** は、最近の現場で急速に注目されています。\n\nクラウドのChatGPTやGitHub Copilotのような外部サービスを使わず、自分のPCや社内サーバーで動くAIに、コード生成・"
+            },
+            "en_chat_rdna2": {
+              "server_tps": 39.46,
+              "client_tps": 39.7,
+              "ttft_ms": 1110.81,
+              "tokens": 256,
+              "preview": "On RDNA 2 (Navi 1x / 2x, `gfx1010` - `gfx1030`) a reduction is not one operation. You have two completely different mech"
+            },
+            "en_chat_dist": {
+              "server_tps": 37.5,
+              "client_tps": 37.71,
+              "ttft_ms": 1067.63,
+              "tokens": 256,
+              "preview": "Tail latency - p99 / p999 - in a distributed system over Gigabit Ethernet is rarely caused by the average link speed. 1 "
+            },
+            "cpp20_coding": {
+              "server_tps": 42.35,
+              "client_tps": 42.63,
+              "ttft_ms": 1114.73,
+              "tokens": 256,
+              "preview": "```cpp\n// Self-contained C++20 lock-free SPSC ring buffer\n// Single Producer / Single Consumer, bounded, power-of-two ca"
+            },
+            "structured_json": {
+              "server_tps": 48.72,
+              "client_tps": 49.09,
+              "ttft_ms": 1165.1,
+              "tokens": 256,
+              "preview": "{\"cluster_id\": \"vulkan-compute-01\", \"nodes\": [{\"id\": \"node-01\", \"ip\": \"10.0.1.11\", \"gpus\": 4, \"vram_gib\": 24, \"status\": "
+            }
+          }
+        },
+        "temp06": {
+          "conv_mean_tps": 32.04,
+          "code_mean_tps": 40.79,
+          "all6_mean_tps": 34.96,
+          "telemetry": {
+            "decode_steps": 747,
+            "tok_per_step": 2.032,
+            "dtail_wait_steps": 659,
+            "avg_dtail_wait_ms_per_wait": 6.85,
+            "avg_dtail_wait_ms_per_step": 6.04,
+            "idle_la_hit_steps": 0,
+            "idle_la_hit_rate": 0.0,
+            "idle_la_hits_a": 0,
+            "idle_la_hits_b": 0,
+            "idle_la_runs": 12,
+            "avg_idle_la_ms": 9.19,
+            "sync_dft_calls": 816,
+            "avg_sync_dft_ms": 6.28,
+            "df_acc": "665/1090",
+            "df_acc_rate": 0.6101,
+            "ng_acc": "106/124",
+            "eg_acc": "0/0",
+            "head_avail_direct_mib": 2263.9,
+            "tail_avail_direct_mib": 1312.6
+          },
+          "workloads": {
+            "ja_chat_arch": {
+              "server_tps": 32.67,
+              "client_tps": 32.84,
+              "ttft_ms": 1356.6,
+              "tokens": 256,
+              "preview": "結論から言うと、これは「**PS5を2台並べて、普通のPCでは重い大規模言語モデル（LLM）を、ゲーム機のGPUで動かすための工夫の集まり**」です。\n\nただ、ここで挙げられている設定は、公式にはサポートされていない改造・非公式実行環境を前"
+            },
+            "ja_chat_daily": {
+              "server_tps": 28.85,
+              "client_tps": 28.98,
+              "ttft_ms": 1155.06,
+              "tokens": 256,
+              "preview": "ソフトウェア開発における「ローカルLLMエージェント」は、最近の現場で急速に注目を集めています。\n\nクラウドのChatGPTやClaudeに頼らず、自分のPCや社内サーバーで動くAIに、コードの生成・修正・テスト・リファクタリングを自律的に"
+            },
+            "en_chat_rdna2": {
+              "server_tps": 34.09,
+              "client_tps": 34.27,
+              "ttft_ms": 1115.57,
+              "tokens": 256,
+              "preview": "On RDNA 2 - RX 6000 series, HIP / ROCm - a **Wavefront is 64 lanes**, not 32. It is executed as two 32-lane SIMD units i"
+            },
+            "en_chat_dist": {
+              "server_tps": 32.54,
+              "client_tps": 32.71,
+              "ttft_ms": 1066.59,
+              "tokens": 256,
+              "preview": "Minimizing tail latency (p99 / p999) in distributed systems is not about making the average case faster — it's about eli"
+            },
+            "cpp20_coding": {
+              "server_tps": 35.5,
+              "client_tps": 35.7,
+              "ttft_ms": 1114.75,
+              "tokens": 256,
+              "preview": "```cpp\n// spsc_ring_buffer.hpp\n// Self-contained C++20 lock-free Single-Producer Single-Consumer (SPSC)\n// ring buffer.\n"
+            },
+            "structured_json": {
+              "server_tps": 46.08,
+              "client_tps": 46.41,
+              "ttft_ms": 1165.82,
+              "tokens": 256,
+              "preview": "{\"cluster_id\": \"vulkan-compute-01\", \"nodes\": [{\"id\": \"node-01\", \"ip\": \"10.0.1.11\", \"gpus\": 4, \"vram_gib\": 256, \"status\":"
+            }
+          }
+        }
+      },
+      "stage3_planBCD_noE": {
+        "label": "stage3_planBCD_noE",
+        "temp0": {
+          "conv_mean_tps": 36.91,
+          "code_mean_tps": 44.83,
+          "all6_mean_tps": 39.55,
+          "telemetry": {
+            "decode_steps": 661,
+            "tok_per_step": 2.295,
+            "dtail_wait_steps": 563,
+            "avg_dtail_wait_ms_per_wait": 6.62,
+            "avg_dtail_wait_ms_per_step": 5.64,
+            "idle_la_hit_steps": 0,
+            "idle_la_hit_rate": 0.0,
+            "idle_la_hits_a": 0,
+            "idle_la_hits_b": 0,
+            "idle_la_runs": 0,
+            "avg_idle_la_ms": 0.0,
+            "sync_dft_calls": 633,
+            "avg_sync_dft_ms": 6.4,
+            "df_acc": "692/1035",
+            "df_acc_rate": 0.6686,
+            "ng_acc": "164/182",
+            "eg_acc": "0/0",
+            "eg_la_calls": 0,
+            "eg_la_entries": 0,
+            "avg_eg_la_ms": 0.0,
+            "head_avail_direct_mib": 1642.5,
+            "tail_avail_direct_mib": 1312.6
+          },
+          "workloads": {
+            "ja_chat_arch": {
+              "server_tps": 39.13,
+              "client_tps": 39.25,
+              "ttft_ms": 1350.87,
+              "tokens": 256,
+              "preview": "これは、**「PS5を2台使って、普通のPCでは重すぎる巨大AIを、家庭用ゲーム機で動かす」** という実験です。\n\n分かりやすく、部品ごとに解説します。\n\n### 1. PS5を2台「NativeTitle」で解放する\n\nPS5は本来ゲー"
+            },
+            "ja_chat_daily": {
+              "server_tps": 35.15,
+              "client_tps": 35.32,
+              "ttft_ms": 1153.23,
+              "tokens": 256,
+              "preview": "ソフトウェア開発における **ローカルLLMエージェント** は、最近の現場で急速に注目されています。\n\nクラウドのChatGPTやGitHub Copilotのような外部サービスを使わず、自分のPCや社内サーバーで動くAIに、コードの生成"
+            },
+            "en_chat_rdna2": {
+              "server_tps": 37.03,
+              "client_tps": 37.24,
+              "ttft_ms": 1109.2,
+              "tokens": 256,
+              "preview": "On RDNA 2 (Navi 2x, CDNA 2 is different) a **wavefront is 64 lanes**. That is the fundamental unit for both approaches, "
+            },
+            "en_chat_dist": {
+              "server_tps": 36.34,
+              "client_tps": 36.54,
+              "ttft_ms": 1063.76,
+              "tokens": 256,
+              "preview": "Tail latency - p99 / p999 - in a distributed system over Gigabit Ethernet is rarely caused by the average link speed. 1 "
+            },
+            "cpp20_coding": {
+              "server_tps": 39.69,
+              "client_tps": 39.92,
+              "ttft_ms": 1111.72,
+              "tokens": 256,
+              "preview": "```cpp\n// Self-contained C++20 lock-free SPSC ring buffer\n// Single Producer / Single Consumer, bounded, power-of-two ca"
+            },
+            "structured_json": {
+              "server_tps": 49.98,
+              "client_tps": 50.34,
+              "ttft_ms": 1161.18,
+              "tokens": 256,
+              "preview": "{\"cluster_id\": \"vulkan-compute-cluster-01\", \"nodes\": [{\"id\": \"node-01\", \"ip\": \"10.0.1.101\", \"gpus\": 4, \"vram_gib\": 25"
+            }
+          }
+        },
+        "temp06": {
+          "conv_mean_tps": 34.69,
+          "code_mean_tps": 41.01,
+          "all6_mean_tps": 36.8,
+          "telemetry": {
+            "decode_steps": 695,
+            "tok_per_step": 2.183,
+            "dtail_wait_steps": 603,
+            "avg_dtail_wait_ms_per_wait": 7.01,
+            "avg_dtail_wait_ms_per_step": 6.08,
+            "idle_la_hit_steps": 0,
+            "idle_la_hit_rate": 0.0,
+            "idle_la_hits_a": 0,
+            "idle_la_hits_b": 0,
+            "idle_la_runs": 0,
+            "avg_idle_la_ms": 0.0,
+            "sync_dft_calls": 769,
+            "avg_sync_dft_ms": 6.3,
+            "df_acc": "690/1057",
+            "df_acc_rate": 0.6528,
+            "ng_acc": "132/151",
+            "eg_acc": "0/0",
+            "eg_la_calls": 0,
+            "eg_la_entries": 0,
+            "avg_eg_la_ms": 0.0,
+            "head_avail_direct_mib": 1642.5,
+            "tail_avail_direct_mib": 1312.6
+          },
+          "workloads": {
+            "ja_chat_arch": {
+              "server_tps": 33.46,
+              "client_tps": 33.64,
+              "ttft_ms": 1354.3,
+              "tokens": 256,
+              "preview": "PS5を2台使って、52層の大規模言語モデル（LLM）を動かすという構成は、一見すると「ゲーム機でAIを動かす」という実験ですが、実は分散推論の教科書的な応用になっています。\n\n分かりやすく、構成の各要素が何を解決しているかを順番に解説しま"
+            },
+            "ja_chat_daily": {
+              "server_tps": 32.34,
+              "client_tps": 32.5,
+              "ttft_ms": 1154.4,
+              "tokens": 256,
+              "preview": "ソフトウェア開発で注目されている **ローカルLLMエージェント** とは、\n\n> **インターネットに接続せず、自分のPCや社内サーバーで動くAIモデルに、コードの読み書き・テスト実行・コマンド実行まで自律的にやらせる仕組み**\n\nのこと"
+            },
+            "en_chat_rdna2": {
+              "server_tps": 37.04,
+              "client_tps": 37.25,
+              "ttft_ms": 1110.55,
+              "tokens": 256,
+              "preview": "On RDNA 2 (Navi 1x/2x/3x - RX 6000/7000, `gfx1030`/`gfx1031`/`gfx1032`/`gfx1100` in part) there are **two completely dif"
+            },
+            "en_chat_dist": {
+              "server_tps": 35.92,
+              "client_tps": 36.13,
+              "ttft_ms": 1064.07,
+              "tokens": 256,
+              "preview": "Tail latency - usually measured as p99 or p999 - in a distributed system is rarely caused by the average case. It's caus"
+            },
+            "cpp20_coding": {
+              "server_tps": 35.96,
+              "client_tps": 36.16,
+              "ttft_ms": 1113.6,
+              "tokens": 256,
+              "preview": "```cpp\n// Self-contained C++20 lock-free SPSC (Single Producer / Single Consumer)\n// ring buffer.\n//\n// Design:\n//  * Fi"
+            },
+            "structured_json": {
+              "server_tps": 46.06,
+              "client_tps": 46.4,
+              "ttft_ms": 1165.15,
+              "tokens": 256,
+              "preview": "{\"cluster_id\": \"vulkan-compute-01\", \"nodes\": [{\"id\": \"node-01\", \"ip\": \"10.0.1.11\", \"gpus\": 4, \"vram_gib\": 256, \"status\":"
+            }
+          }
+        }
+      },
+      "stage3_planBCDE": {
+        "label": "stage3_planBCDE",
+        "temp0": {
+          "conv_mean_tps": 36.01,
+          "code_mean_tps": 47.06,
+          "all6_mean_tps": 39.7,
+          "telemetry": {
+            "decode_steps": 650,
+            "tok_per_step": 2.28,
+            "dtail_wait_steps": 549,
+            "avg_dtail_wait_ms_per_wait": 6.57,
+            "avg_dtail_wait_ms_per_step": 5.55,
+            "idle_la_hit_steps": 0,
+            "idle_la_hit_rate": 0.0,
+            "idle_la_hits_a": 0,
+            "idle_la_hits_b": 0,
+            "idle_la_runs": 0,
+            "avg_idle_la_ms": 0.0,
+            "sync_dft_calls": 629,
+            "avg_sync_dft_ms": 6.34,
+            "df_acc": "653/990",
+            "df_acc_rate": 0.6596,
+            "ng_acc": "169/183",
+            "eg_acc": "10/18",
+            "eg_la_calls": 605,
+            "eg_la_entries": 460,
+            "avg_eg_la_ms": 14.5,
+            "head_avail_direct_mib": 1642.5,
+            "tail_avail_direct_mib": 1312.6
+          },
+          "workloads": {
+            "ja_chat_arch": {
+              "server_tps": 40.22,
+              "client_tps": 40.47,
+              "ttft_ms": 1356.54,
+              "tokens": 256,
+              "preview": "これは、**「PS5を2台使って、巨大なAIをまるごと動かす」** という実験です。\n\n普通のPS5ではゲームしかできませんが、特殊な方法で **NativeTitle（PS5のネイティブアプリ）として解放** することで、PS5のGPUと"
+            },
+            "ja_chat_daily": {
+              "server_tps": 32.83,
+              "client_tps": 32.99,
+              "ttft_ms": 1155.94,
+              "tokens": 256,
+              "preview": "ソフトウェア開発で「ローカルLLMエージェント」が注目される理由は、**コードを外部に送らずにAIに開発作業を任せられる**からです。\n\nクラウドのGitHub CopilotやChatGPTは便利ですが、機密コード・未公開プロジェクト・顧"
+            },
+            "en_chat_rdna2": {
+              "server_tps": 35.28,
+              "client_tps": 35.46,
+              "ttft_ms": 1111.39,
+              "tokens": 256,
+              "preview": "On RDNA 2 (Navi 2x, CDNA 2 is different) a **wavefront is 64 lanes**. That is the fundamental unit for both approaches, "
+            },
+            "en_chat_dist": {
+              "server_tps": 35.72,
+              "client_tps": 35.92,
+              "ttft_ms": 1063.38,
+              "tokens": 256,
+              "preview": "Tail latency - p99 / p999 - in a distributed system over Gigabit Ethernet is rarely caused by the average link speed. 1 "
+            },
+            "cpp20_coding": {
+              "server_tps": 40.94,
+              "client_tps": 41.2,
+              "ttft_ms": 1113.29,
+              "tokens": 256,
+              "preview": "```cpp\n// Self-contained C++20 lock-free SPSC ring buffer\n// Single Producer / Single Consumer, bounded, power-of-two ca"
+            },
+            "structured_json": {
+              "server_tps": 53.19,
+              "client_tps": 53.25,
+              "ttft_ms": 1163.64,
+              "tokens": 225,
+              "preview": "{\"cluster_id\": \"vulkan-compute-cluster-001\", \"nodes\": [{\"id\": \"node-01\", \"ip\": \"10.0.1.101\", \"gpus\": 4, \"vram_gib\": 2"
+            }
+          }
+        },
+        "temp06": {
+          "conv_mean_tps": 34.74,
+          "code_mean_tps": 41.03,
+          "all6_mean_tps": 36.84,
+          "telemetry": {
+            "decode_steps": 695,
+            "tok_per_step": 2.183,
+            "dtail_wait_steps": 603,
+            "avg_dtail_wait_ms_per_wait": 6.93,
+            "avg_dtail_wait_ms_per_step": 6.02,
+            "idle_la_hit_steps": 0,
+            "idle_la_hit_rate": 0.0,
+            "idle_la_hits_a": 0,
+            "idle_la_hits_b": 0,
+            "idle_la_runs": 0,
+            "avg_idle_la_ms": 0.0,
+            "sync_dft_calls": 769,
+            "avg_sync_dft_ms": 6.24,
+            "df_acc": "690/1057",
+            "df_acc_rate": 0.6528,
+            "ng_acc": "132/151",
+            "eg_acc": "0/0",
+            "eg_la_calls": 0,
+            "eg_la_entries": 0,
+            "avg_eg_la_ms": 0.0,
+            "head_avail_direct_mib": 1642.5,
+            "tail_avail_direct_mib": 1312.6
+          },
+          "workloads": {
+            "ja_chat_arch": {
+              "server_tps": 33.49,
+              "client_tps": 33.67,
+              "ttft_ms": 1353.32,
+              "tokens": 256,
+              "preview": "PS5を2台使って、52層の大規模言語モデル（LLM）を動かすという構成は、一見すると「ゲーム機でAIを動かす」という実験ですが、実は分散推論の教科書的な応用になっています。\n\n分かりやすく、構成の各要素が何を解決しているかを順番に解説しま"
+            },
+            "ja_chat_daily": {
+              "server_tps": 32.4,
+              "client_tps": 32.57,
+              "ttft_ms": 1153.28,
+              "tokens": 256,
+              "preview": "ソフトウェア開発で注目されている **ローカルLLMエージェント** とは、\n\n> **インターネットに接続せず、自分のPCや社内サーバーで動くAIモデルに、コードの読み書き・テスト実行・コマンド実行まで自律的にやらせる仕組み**\n\nのこと"
+            },
+            "en_chat_rdna2": {
+              "server_tps": 37.1,
+              "client_tps": 37.31,
+              "ttft_ms": 1108.96,
+              "tokens": 256,
+              "preview": "On RDNA 2 (Navi 1x/2x/3x - RX 6000/7000, `gfx1030`/`gfx1031`/`gfx1032`/`gfx1100` in part) there are **two completely dif"
+            },
+            "en_chat_dist": {
+              "server_tps": 35.97,
+              "client_tps": 36.17,
+              "ttft_ms": 1063.41,
+              "tokens": 256,
+              "preview": "Tail latency - usually measured as p99 or p999 - in a distributed system is rarely caused by the average case. It's caus"
+            },
+            "cpp20_coding": {
+              "server_tps": 35.96,
+              "client_tps": 36.16,
+              "ttft_ms": 1113.18,
+              "tokens": 256,
+              "preview": "```cpp\n// Self-contained C++20 lock-free SPSC (Single Producer / Single Consumer)\n// ring buffer.\n//\n// Design:\n//  * Fi"
+            },
+            "structured_json": {
+              "server_tps": 46.09,
+              "client_tps": 46.43,
+              "ttft_ms": 1164.05,
+              "tokens": 256,
+              "preview": "{\"cluster_id\": \"vulkan-compute-01\", \"nodes\": [{\"id\": \"node-01\", \"ip\": \"10.0.1.11\", \"gpus\": 4, \"vram_gib\": 256, \"status\":"
+            }
+          }
+        }
+      },
+      "final_production_planBCD": {
+        "label": "wave3_final",
+        "temp0": {
+          "conv_mean_tps": 37.07,
+          "code_mean_tps": 44.93,
+          "all6_mean_tps": 39.69,
+          "telemetry": {
+            "decode_steps": 661,
+            "tok_per_step": 2.295,
+            "dtail_wait_steps": 563,
+            "avg_dtail_wait_ms_per_wait": 6.36,
+            "avg_dtail_wait_ms_per_step": 5.42,
+            "idle_la_hit_steps": 0,
+            "idle_la_hit_rate": 0.0,
+            "idle_la_hits_a": 0,
+            "idle_la_hits_b": 0,
+            "idle_la_runs": 0,
+            "avg_idle_la_ms": 0.0,
+            "sync_dft_calls": 633,
+            "avg_sync_dft_ms": 6.39,
+            "df_acc": "692/1035",
+            "df_acc_rate": 0.6686,
+            "ng_acc": "164/182",
+            "eg_acc": "0/0",
+            "eg_la_calls": 0,
+            "eg_la_entries": 0,
+            "avg_eg_la_ms": 0.0,
+            "head_avail_direct_mib": 2263.9,
+            "tail_avail_direct_mib": 1312.6
+          },
+          "workloads": {
+            "ja_chat_arch": {
+              "server_tps": 39.3,
+              "client_tps": 39.42,
+              "ttft_ms": 1349.88,
+              "tokens": 256,
+              "preview": "これは、**「PS5を2台使って、普通のPCでは重すぎる巨大AIを、家庭用ゲーム機で動かす」** という実験です。\n\n分かりやすく、部品ごとに解説します。\n\n### 1. PS5を2台「NativeTitle」で解放する\n\nPS5は本来ゲー"
+            },
+            "ja_chat_daily": {
+              "server_tps": 35.29,
+              "client_tps": 35.47,
+              "ttft_ms": 1155.94,
+              "tokens": 256,
+              "preview": "ソフトウェア開発における **ローカルLLMエージェント** は、最近の現場で急速に注目されています。\n\nクラウドのChatGPTやGitHub Copilotのような外部サービスを使わず、自分のPCや社内サーバーで動くAIに、コードの生成"
+            },
+            "en_chat_rdna2": {
+              "server_tps": 37.21,
+              "client_tps": 37.41,
+              "ttft_ms": 1110.73,
+              "tokens": 256,
+              "preview": "On RDNA 2 (Navi 2x, CDNA 2 is different) a **wavefront is 64 lanes**. That is the fundamental unit for both approaches, "
+            },
+            "en_chat_dist": {
+              "server_tps": 36.49,
+              "client_tps": 36.69,
+              "ttft_ms": 1063.9,
+              "tokens": 256,
+              "preview": "Tail latency - p99 / p999 - in a distributed system over Gigabit Ethernet is rarely caused by the average link speed. 1 "
+            },
+            "cpp20_coding": {
+              "server_tps": 39.8,
+              "client_tps": 40.04,
+              "ttft_ms": 1110.67,
+              "tokens": 256,
+              "preview": "```cpp\n// Self-contained C++20 lock-free SPSC ring buffer\n// Single Producer / Single Consumer, bounded, power-of-two ca"
+            },
+            "structured_json": {
+              "server_tps": 50.06,
+              "client_tps": 50.42,
+              "ttft_ms": 1162.78,
+              "tokens": 256,
+              "preview": "{\"cluster_id\": \"vulkan-compute-cluster-01\", \"nodes\": [{\"id\": \"node-01\", \"ip\": \"10.0.1.101\", \"gpus\": 4, \"vram_gib\": 25"
+            }
+          }
+        },
+        "temp06": {
+          "conv_mean_tps": 34.67,
+          "code_mean_tps": 41.0,
+          "all6_mean_tps": 36.79,
+          "telemetry": {
+            "decode_steps": 695,
+            "tok_per_step": 2.183,
+            "dtail_wait_steps": 603,
+            "avg_dtail_wait_ms_per_wait": 7.0,
+            "avg_dtail_wait_ms_per_step": 6.07,
+            "idle_la_hit_steps": 0,
+            "idle_la_hit_rate": 0.0,
+            "idle_la_hits_a": 0,
+            "idle_la_hits_b": 0,
+            "idle_la_runs": 0,
+            "avg_idle_la_ms": 0.0,
+            "sync_dft_calls": 769,
+            "avg_sync_dft_ms": 6.29,
+            "df_acc": "690/1057",
+            "df_acc_rate": 0.6528,
+            "ng_acc": "132/151",
+            "eg_acc": "0/0",
+            "eg_la_calls": 0,
+            "eg_la_entries": 0,
+            "avg_eg_la_ms": 0.0,
+            "head_avail_direct_mib": 2263.9,
+            "tail_avail_direct_mib": 1312.6
+          },
+          "workloads": {
+            "ja_chat_arch": {
+              "server_tps": 33.42,
+              "client_tps": 33.59,
+              "ttft_ms": 1353.77,
+              "tokens": 256,
+              "preview": "PS5を2台使って、52層の大規模言語モデル（LLM）を動かすという構成は、一見すると「ゲーム機でAIを動かす」という実験ですが、実は分散推論の教科書的な応用になっています。\n\n分かりやすく、構成の各要素が何を解決しているかを順番に解説しま"
+            },
+            "ja_chat_daily": {
+              "server_tps": 32.32,
+              "client_tps": 32.48,
+              "ttft_ms": 1155.65,
+              "tokens": 256,
+              "preview": "ソフトウェア開発で注目されている **ローカルLLMエージェント** とは、\n\n> **インターネットに接続せず、自分のPCや社内サーバーで動くAIモデルに、コードの読み書き・テスト実行・コマンド実行まで自律的にやらせる仕組み**\n\nのこと"
+            },
+            "en_chat_rdna2": {
+              "server_tps": 37.03,
+              "client_tps": 37.24,
+              "ttft_ms": 1110.96,
+              "tokens": 256,
+              "preview": "On RDNA 2 (Navi 1x/2x/3x - RX 6000/7000, `gfx1030`/`gfx1031`/`gfx1032`/`gfx1100` in part) there are **two completely dif"
+            },
+            "en_chat_dist": {
+              "server_tps": 35.93,
+              "client_tps": 36.14,
+              "ttft_ms": 1062.57,
+              "tokens": 256,
+              "preview": "Tail latency - usually measured as p99 or p999 - in a distributed system is rarely caused by the average case. It's caus"
+            },
+            "cpp20_coding": {
+              "server_tps": 35.96,
+              "client_tps": 36.16,
+              "ttft_ms": 1112.65,
+              "tokens": 256,
+              "preview": "```cpp\n// Self-contained C++20 lock-free SPSC (Single Producer / Single Consumer)\n// ring buffer.\n//\n// Design:\n//  * Fi"
+            },
+            "structured_json": {
+              "server_tps": 46.05,
+              "client_tps": 46.38,
+              "ttft_ms": 1162.34,
+              "tokens": 256,
+              "preview": "{\"cluster_id\": \"vulkan-compute-01\", \"nodes\": [{\"id\": \"node-01\", \"ip\": \"10.0.1.11\", \"gpus\": 4, \"vram_gib\": 256, \"status\":"
+            }
+          }
+        }
+      }
     }
   }
 }

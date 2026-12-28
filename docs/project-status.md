@@ -1,8 +1,8 @@
 # Project Status
 
-Status date: **2026-12-28**. Both **offline host verification (`45 / 45` tests across 9 suites, `PS5_operations = 0`)** and **live PlayStation 5 hardware qualification (`Title PPSA99195`, `:8088`)** are complete for both supported configurations:
+Status date: **2026-12-28**. Both **offline host verification (`46 / 46` tests across 9 suites, `PS5_operations = 0`)** and **live PlayStation 5 hardware qualification (`Title PPSA99195`, `:8088`)** are complete for both supported configurations:
 
-1. **Main Configuration — Dual-PS5 Full 4.25-Bit (`IQ4_XS`, `28L + 24L`, `n_ctx = 131,072` `128K`, Single-Submit 5-Layer `DFlash-2` Aged-LFU & Sequoia `CTree-4/6` + Lossless Stochastic/GBNF `Q4SK`/`FCOL` Tree Rejection + 32-Slot 8-GiB Head/Tail NVMe SSD & `2,048`-Tok `DFlash-2` KV Sync + Verified-Split Fast Boot)**: [`docs/qualification-dual-ps5-iq4xs.json`](qualification-dual-ps5-iq4xs.json)
+1. **Main Configuration — Dual-PS5 Full 4.25-Bit (`IQ4_XS`, `28L + 24L`, `n_ctx = 131,072` `128K`, Single-Submit 5-Layer `DFlash-2` `Q4AM`-Preseeded Aged-LFU & Mode-Aware Sequoia `CTree-4/6` + Fast `_c1` Single-Col Default + Two-Tier Lossless Stochastic/GBNF `Q4SK`/`SACK`/`FCOL` Tree Rejection + 32-Slot 8-GiB Head/Tail NVMe SSD & `2,048`-Tok `DFlash-2` KV Sync + Verified-Split Fast Boot)**: [`docs/qualification-dual-ps5-iq4xs.json`](qualification-dual-ps5-iq4xs.json)
 2. **Standalone Configuration — Single-PS5 2-Bit Hybrid (`profile_b_resident`, `n_ctx = 65,536` `64K`, 1-Layer `GlimmerEagle1L`)**: [`docs/qualification-profile-b-resident.json`](qualification-profile-b-resident.json)
 
 Committed console execution and deployment flags in [`config/development.json`](../config/development.json) remain disabled (`false`), and automated CI / GitHub Actions remain disabled.
@@ -29,12 +29,12 @@ Committed console execution and deployment flags in [`config/development.json`](
 | Benchmark Category | Measured Performance | Conditions & Receipt Details ([`qualification-dual-ps5-iq4xs.json`](qualification-dual-ps5-iq4xs.json)) |
 | --- | :---: | --- |
 | **1. Startup-to-Ready & Model Load** | **Head `12.96 s` / Tail `14.21 s`** | Warm boot-to-ready w/ verified-split stamps (`-90.9%` vs `142.2 s`; model load Head `8.38 s` / Tail `7.98 s`) |
-| **2. Live Free Memory Headroom** | **Head `2,134–3,644 MiB` / Tail `1,211–2,209 MiB`** | Free Direct RAM (idle to multi-WS cached; Free Flexible RAM: Head `420 MiB` / Tail `332–392 MiB`; floors `>= 1,024 / 264 MiB`) |
-| **3. Cold Prompt Prefill** | **`271.3 – 279.5 tok/s`** | `5K–13.1K` cold prompts (`kPrefillFaChunkQ = 128`); short-prompt raw TTFT `1.08–1.16 s`, visible TTFT **`1.04–1.23 s`** (`-66.5%`) |
-| **4. Japanese Technical Prose Decode** | **`36.53 – 40.74 tok/s`** | Streaming SSE (Qual `38.78 tok/s`; **`37.89–43.84 tok/s`** at `temperature = 0.6`) |
-| **5. English Technical Analysis Decode** | **`38.52 – 40.29 tok/s`** | Streaming SSE `38.52–39.02 tok/s` (`40.29 tok/s` & `1.04 s` TTFT at `reasoning_effort="none"`) |
-| **6. C++20 / JSON / GBNF Tool Decode** | **`40.41 – 45.67 tok/s`** (JSON **`56.53`** / GBNF **`60.08 tok/s`**) | `13K` C++ `45.67 tok/s`; `tool_choice="required"` **`60.08 tok/s`** (`57.06` at `temp=0.4`); `json_schema` **`41.79 tok/s`** (`exact_match=true`) |
-| **7. Non-Speculative Baseline (`M = 1`)** | **`25.75 – 26.55 tok/s`** | Pure 4.25-bit GPU decode (`28.79–32.59 tok/s` Suffix-only; `96/96` exact w/ `ps5_strict_determinism`) |
+| **2. Live Free Memory Headroom** | **Head `2,264–3,660 MiB` / Tail `1,313–2,209 MiB`** | Free Direct RAM (idle to multi-WS cached; Free Flexible RAM: Head `420 MiB` / Tail `332–420 MiB`; floors `>= 1,024 / 264 MiB`) |
+| **3. Cold Prompt Prefill** | **`271.3 – 279.5 tok/s`** | `5K–13.1K` cold prompts (`kPrefillFaChunkQ = 128`); short-prompt raw TTFT `1.06–1.16 s`, visible TTFT **`1.04–1.23 s`** (`-66.5%`) |
+| **4. Japanese Chat & Technical Decode** | **`35.29 – 40.74 tok/s`** | Streaming SSE (Qual `38.19`, arch `39.30–40.64 tok/s`; **`33.4–43.8 tok/s`** at `temperature = 0.6`) |
+| **5. English Chat & Technical Decode** | **`36.49 – 40.29 tok/s`** | Streaming SSE `37.21–39.46 tok/s` (Qual `38.49`; `40.29 tok/s` & `1.04 s` TTFT at `reasoning_effort="none"`) |
+| **6. C++20 / JSON / GBNF Tool Decode** | **`39.80 – 45.67 tok/s`** (JSON **`50.1–56.5`** / GBNF **`60.08 tok/s`**) | Turn-2 C++20 **`40.14 tok/s`** (Qual `42.23`); `tool_choice="required"` **`60.08 tok/s`** (`57.06` at `temp=0.4`); `json_schema` **`41.79 tok/s`** (`exact_match=true`) |
+| **7. Non-Speculative Baseline (`M = 1`)** | **`25.75 – 26.55 tok/s`** | Pure 4.25-bit GPU decode (`26.50 tok/s` fast `_c1` default; `29.48–32.59 tok/s` Suffix-only) |
 | **8. OpenCode Multi-Turn / WS Switch** | **`0.44 – 0.78 s` TTFT · `40.6 – 54.6 tok/s`** | `13.2K` Live-KV Turn 2 **`0.44 s` (`46.68 tok/s`)**; `5.5K` WS return **`0.58 s` (`52.23 tok/s`)**; 32-slot SSD + `2,048`-tok `DFlash-2` restore |
 
 ### 2. Single-PS5 2-Bit Hybrid (`Profile B` · `64K` Context · 1-Layer `Eagle1L`)

@@ -203,6 +203,7 @@ struct GlimmerDFlash2VkState {
         int32_t  anchor_pos = -1;
         int32_t  root_tok = -1;
         int32_t  last_unmasked_tok = -1;
+        uint32_t match_branch = 0u; // 0 = Branch A prefix, 1 = Branch B rescue prefix
         uint32_t prefix_na = 0u;
         int32_t  prefix_a[7]{};
         uint32_t n_cols = 0u;
@@ -214,9 +215,11 @@ struct GlimmerDFlash2VkState {
     struct Df2IdleLookaheadCache {
         Df2SavedLattice pass_a;
         Df2SavedLattice pass_b;
+        Df2SavedLattice pass_c;
         void clear() noexcept {
             pass_a.valid = false;
             pass_b.valid = false;
+            pass_c.valid = false;
         }
     } idle_la;
 
@@ -2226,9 +2229,43 @@ extern "C" __attribute__((visibility("default"))) bool qwen_glim_dflash2_read_co
     return true;
 }
 
-static constexpr uint32_t kDf2FlagShortlistLmh = (1u << 20u);
+extern "C" __attribute__((visibility("default"))) bool qwen_glim_dflash2_read_committed_h51_f32(
+    const uint32_t * col_indices,
+    uint32_t n_tok,
+    float * dst_h51) noexcept
+{
+    std::lock_guard<std::mutex> lk(g_glim_dflash2.mtx);
+    auto & df = g_glim_dflash2;
+    if (!df.loaded || !df.tail_tap_buf || !df.tail_tap_buf->ptr || !col_indices || n_tok == 0u ||
+        n_tok > kTailH51DecodeCols || !dst_h51) {
+        return false;
+    }
+    if ((df.tail_captured_mask & (1u << 5u)) == 0u) {
+        return false;
+    }
+    const uint8_t * base = static_cast<const uint8_t *>(df.tail_tap_buf->ptr);
+    const size_t cap = df.tail_tap_buf->size;
+    _mm_mfence();
+    for (uint32_t i = 0u; i < n_tok; ++i) {
+        const uint32_t c = col_indices[i];
+        if (c >= df.tail_captured_cols[5]) {
+            return false;
+        }
+        qwen_wc_stream_copy_span(
+            reinterpret_cast<uint8_t *>(dst_h51 + size_t(i) * 6656ull),
+            base,
+            5ull * kTailTapSlotBytes + size_t(c) * kHeadTapColBytes,
+            kHeadTapColBytes,
+            cap);
+    }
+    return true;
+}
+
+static constexpr uint32_t kDf2FlagStochWideTree = (1u << 19u);
+static constexpr uint32_t kDf2FlagShortlistLmh  = (1u << 20u);
 static constexpr uint32_t kDf2FlagCapturePassA = (1u << 21u);
 static constexpr uint32_t kDf2FlagCapturePassB = (1u << 22u);
+static constexpr uint32_t kDf2FlagCapturePassC = (1u << 23u);
 
 struct DFlash2FusedInjectArgs {
     int32_t          pos_base;
@@ -2242,6 +2279,7 @@ struct DFlash2FusedInjectArgs {
 struct DFlash2PassBPrefixArgs {
     uint32_t        prefix_na;
     const int32_t * prefix_a;
+    uint32_t        match_branch = 0u;
 };
 
 // Run 5-Layer DFlash-2 Block-Diffusion from `anchor_tok_id` at `anchor_pos` (`B = clamp(block_len, 2, 16)`),
@@ -2272,8 +2310,10 @@ static uint32_t qwen_glim_dflash2_draft_block_impl(
     const bool exact_kv_lattice_mode = (lattice_query9 != nullptr && out_lattice4x21 != nullptr);
     const bool unmasked_prefix_pass  = exact_kv_lattice_mode && ((block_len & (1u << 19u)) != 0u);
     const bool capture_pass_a_mode   = !exact_kv_lattice_mode && ((block_len & kDf2FlagCapturePassA) != 0u);
+    const bool capture_pass_c_slot   = !exact_kv_lattice_mode && !capture_pass_a_mode &&
+                                       ((block_len & kDf2FlagCapturePassC) != 0u);
     const bool capture_pass_b_mode   = !exact_kv_lattice_mode && !capture_pass_a_mode &&
-                                       ((block_len & kDf2FlagCapturePassB) != 0u) &&
+                                       (((block_len & kDf2FlagCapturePassB) != 0u) || capture_pass_c_slot) &&
                                        (pass_b_args != nullptr) && (pass_b_args->prefix_na >= 1u) &&
                                        (pass_b_args->prefix_na <= 7u) && (pass_b_args->prefix_a != nullptr);
     const bool req_shortlist_lmh     = ((block_len & kDf2FlagShortlistLmh) != 0u);
@@ -3009,15 +3049,19 @@ static uint32_t qwen_glim_dflash2_draft_block_impl(
                 df.work_buf->size);
             gate_staged = true;
         }
-        auto & dst_lat = capture_pass_a_mode ? df.idle_la.pass_a : df.idle_la.pass_b;
+        auto & dst_lat = capture_pass_a_mode
+            ? df.idle_la.pass_a
+            : (capture_pass_c_slot ? df.idle_la.pass_c : df.idle_la.pass_b);
         if (capture_pass_a_mode) {
             df.idle_la.pass_b.valid = false;
+            df.idle_la.pass_c.valid = false;
         }
         dst_lat.valid             = true;
         dst_lat.req_gen           = df.req_gen;
         dst_lat.anchor_pos        = anchor_pos;
         dst_lat.root_tok          = anchor_tok_id;
         dst_lat.last_unmasked_tok = last_unmasked_tok;
+        dst_lat.match_branch      = capture_pass_b_mode ? pass_b_args->match_branch : 0u;
         dst_lat.prefix_na         = capture_pass_b_mode ? pass_b_args->prefix_na : 0u;
         for (uint32_t j = 0u; j < 7u; ++j) {
             dst_lat.prefix_a[j] = (capture_pass_b_mode && j < pass_b_args->prefix_na) ? pass_b_args->prefix_a[j] : -1;
@@ -3321,11 +3365,16 @@ static uint32_t qwen_glim_dflash2_draft_block_impl(
         return n_emit;
     }
 
-    // Keep tree verification within N_CP=2 `_c4` (`max_tot_draft = 3`, 4 total cols) for `B == 4`,
-    // and only cross into N_CP=3 `_c5/_c6` (`4..5` drafts) when `B >= 5` or `cap_draft` explicitly requests > 4 with high-mass tokens!
+    // Wave 3 Plan B (Hardware-Calibrated Linear-First + Multi-Seq-Cost-Gated Sequoia Tree Builder):
+    // - Live Dual-PS5 measurement proved single-sequence linear verify (`seq 0` only, 56.5 ms/step) is ~6.0 ms/step faster
+    //   than multi-sequence tree verify (`seq 0, 1, 2`, ~62.5 ms/step).
+    // - Therefore we keep full Path-A linear chains (`[a0..a2]` in `_c4` or `[a0..a3]` in `_c5`, `n_ttiles = 1`) untouched by default,
+    //   and ONLY activate multi-sequence side branches (`Branch B / C`) when their net expected token gain >= 0.22f!
+    const bool no_side_tree    = ((block_len & (1u << 15u)) != 0u);
+    const bool stoch_wide_tree = ((block_len & kDf2FlagStochWideTree) != 0u);
     const uint32_t max_tot_draft = tree8_mode
         ? std::min<uint32_t>(7u, (B <= 4u) ? std::min<uint32_t>(3u, (cap_draft >= 1u) ? cap_draft : 3u)
-                                           : ((cap_draft >= 1u) ? cap_draft : (B - 1u)))
+                                           : ((cap_draft >= 1u) ? cap_draft : std::min<uint32_t>(5u, B - 1u)))
         : eff_draft_cap;
 
     struct ForkCand {
@@ -3353,8 +3402,6 @@ static uint32_t qwen_glim_dflash2_draft_block_impl(
     float reach_p = 1.0f;
     const uint32_t max_a = std::min<uint32_t>(K, max_tot_draft);
 
-    bool used_split_frontier = false;
-    bool root_rescue_fanout  = false;
     float root_p2_saved = 0.0f;
     for (uint32_t step = 0u; step < max_a; ++step) {
         int32_t id1 = -1, id2 = -1, id3 = -1;
@@ -3362,29 +3409,31 @@ static uint32_t qwen_glim_dflash2_draft_block_impl(
         if (!eval_step_top3(step, prev_tok, id1, p1, id2, p2, id3, p3)) {
             break;
         }
-        // Plan 2 (Sequoia / EAGLE-3 Hardware-Cost-Aware Dynamic Tree Packing):
-        // - Primary Path A thresholds (`p_min`, `0.94 * p_min`, `0.90 * p_min`), guarding N_CP=2->3 (`step >= 3`) at `>= 0.42f`.
-        // - Never waste a sunk DFlash-2 pass on a 0-draft (`M=1`) fallback when root `p1 >= 0.18f`: emit a wide 1-level
-        //   root fan-out `[a0, b0, c0]` (`N_CP <= 2`) instead!
-        // - Harvest runner-up forks down to `raw_mass >= 0.08f` so already-paid-for N_CP=2 (`4th` col) / N_CP=3 (`6th` col)
-        //   slots never go empty, while strictly guarding N_CP boundary crossings by marginal GPU column cost!
-        const float eff_root_pmin = remote_la_mode ? std::max<float>(0.61f, p_min + 0.03f) : p_min;
-        const float step_p_min = (step == 0u)
-            ? eff_root_pmin
-            : (used_split_frontier
-                ? ((step == 1u) ? std::max<float>(0.56f, eff_root_pmin + 0.04f) : 1.01f)
-                : ((step == 1u) ? (eff_root_pmin * 0.94f) : (eff_root_pmin * 0.90f)));
-        const bool frontier_tree_split =
-            (!remote_la_mode && tree8_mode && !used_split_frontier && step <= 2u &&
-             p1 < step_p_min && (n_a + 2u <= max_tot_draft) && id2 >= 0 && id2 != id1 &&
-             p1 >= 0.25f && p2 >= 0.13f &&
-             (reach_p * p1) >= 0.20f && (reach_p * p2) >= 0.12f &&
-             (p1 + p2) >= 0.50f);
-        const bool root_wide_rescue =
-            (!remote_la_mode && tree8_mode && step == 0u &&
-             p1 < step_p_min && !frontier_tree_split && id1 >= 0 && p1 >= 0.18f);
-        if ((step_p_min > 0.0f && p1 < step_p_min && !frontier_tree_split && !root_wide_rescue) ||
-            (step >= 3u && (reach_p * p1) < 0.42f)) {
+        const float cand_mass = reach_p * p1;
+        bool accept_a = false;
+        if (remote_la_mode || !tree8_mode) {
+            const float eff_root_pmin = remote_la_mode ? std::max<float>(0.61f, p_min + 0.03f) : p_min;
+            const float step_p_min = (step == 0u) ? eff_root_pmin : ((step == 1u) ? (eff_root_pmin * 0.94f) : (eff_root_pmin * 0.90f));
+            accept_a = (p1 >= step_p_min) && (step < 3u || cand_mass >= 0.36f);
+        } else {
+            const float root_lin_min = std::min<float>(p_min, 0.36f);
+            const float alt_root_mass = ((id2 >= 0 && id2 != id1) ? p2 : 0.0f) +
+                                        ((id3 >= 0 && id3 != id1 && id3 != id2) ? p3 : 0.0f);
+            if (step == 0u) {
+                const bool root_tree_rescue =
+                    (!no_side_tree && id1 >= 0 && p1 >= 0.22f && alt_root_mass >= 0.22f && (p1 + alt_root_mass) >= 0.48f);
+                accept_a = (id1 >= 0 && p1 >= root_lin_min) || root_tree_rescue;
+            } else if (step == 1u) {
+                accept_a = (id1 >= 0) &&
+                           ((p1 >= p_min * 0.90f && cand_mass >= 0.175f) ||
+                            (p1 >= 0.60f && cand_mass >= 0.145f));
+            } else if (step == 2u) {
+                accept_a = (id1 >= 0 && p1 >= 0.28f && cand_mass >= 0.105f);
+            } else {
+                accept_a = (id1 >= 0 && p1 >= 0.54f && cand_mass >= 0.380f);
+            }
+        }
+        if (!accept_a) {
             if (out_cands9 && step == 0u && id1 >= 0 && n_divs < 8u) {
                 divs[n_divs++] = DivCand{ 0u, 0u, id1, p1 };
                 if (id2 >= 0 && id2 != id1 && n_divs < 8u) {
@@ -3393,52 +3442,23 @@ static uint32_t qwen_glim_dflash2_draft_block_impl(
             }
             break;
         }
-        if (root_wide_rescue) {
-            root_rescue_fanout = true;
-            if (id2 >= 0 && id2 != id1 && p2 >= 0.11f && (p1 + p2) >= 0.34f && n_forks < 14u) {
-                root_p2_saved = p2;
-                forks[n_forks++] = ForkCand{ 0u, id2, p2 + 1.0f, p2 };
-                if (id3 >= 0 && id3 != id1 && id3 != id2 && p3 >= 0.09f && n_forks < 14u) {
-                    forks[n_forks++] = ForkCand{ 0u, id3, p3, p3 };
-                }
-            }
-        } else if (frontier_tree_split) {
-            used_split_frontier = true;
-            const float f_mass = reach_p * p2;
-            if (step == 0u) {
-                root_p2_saved = p2;
-            }
-            if (n_forks < 14u) {
-                forks[n_forks++] = ForkCand{ step, id2, f_mass + 1.0f, f_mass };
-            }
-            if (step == 0u && id3 >= 0 && id3 != id1 && id3 != id2 && p3 >= 0.10f && n_forks < 14u) {
-                forks[n_forks++] = ForkCand{ 0u, id3, p3, p3 };
-            }
-        } else {
-            if (!remote_la_mode && tree8_mode && step <= 2u && id2 >= 0 && id2 != id1 &&
-                p2 >= 0.10f && (reach_p * p2) >= 0.08f && n_forks < 14u) {
+        if (!remote_la_mode && tree8_mode && !no_side_tree) {
+            if (step <= 2u && id2 >= 0 && id2 != id1 && p2 >= 0.09f && (reach_p * p2) >= 0.080f && n_forks < 14u) {
                 const float f_mass = reach_p * p2;
+                if (step == 0u) root_p2_saved = p2;
                 forks[n_forks++] = ForkCand{ step, id2, f_mass, f_mass };
             }
-            if (!remote_la_mode && tree8_mode && step == 0u &&
-                id3 >= 0 && id3 != id1 && id3 != id2 && p3 >= 0.10f && n_forks < 14u) {
+            if (step == 0u && id3 >= 0 && id3 != id1 && id3 != id2 && p3 >= 0.080f && n_forks < 14u) {
                 forks[n_forks++] = ForkCand{ 0u, id3, p3, p3 };
             }
             if (out_cands9 && step <= 1u && id2 >= 0 && id2 != id1 && n_divs < 8u) {
                 divs[n_divs++] = DivCand{ 0u, step, id2, reach_p * p2 };
             }
         }
-        a_mass[n_a] = reach_p * p1;
+        a_mass[n_a] = cand_mass;
         a_buf[n_a++] = id1;
         prev_tok = id1;
-        reach_p *= p1;
-        if (root_rescue_fanout) {
-            break;
-        }
-        // Reserve 1 draft slot for the frontier split's Branch B partner `id2`!
-        if (used_split_frontier && (n_a + 1u >= max_tot_draft)) {
-            break;
-        }
+        reach_p = cand_mass;
     }
 
     auto populate_next_cands = [&](int32_t rescue_b0_tok) noexcept {
@@ -3529,7 +3549,7 @@ static uint32_t qwen_glim_dflash2_draft_block_impl(
     uint32_t n_b = 0u, split_b = 0u;
     uint32_t n_c = 0u, split_c = 0u;
     int32_t rescue_b0 = -1;
-    if (n_a > 0u && n_forks > 0u) {
+    if (!no_side_tree && n_a > 0u && n_forks > 0u) {
         for (uint32_t i = 0u; i < n_forks; ++i) {
             for (uint32_t j = i + 1u; j < n_forks; ++j) {
                 if (forks[j].q > forks[i].q) {
@@ -3539,97 +3559,94 @@ static uint32_t qwen_glim_dflash2_draft_block_impl(
                 }
             }
         }
-        // Never cross from N_CP=2 (`n_cols <= 4`, i.e. `<= 3` total drafts) into N_CP=3 (`n_cols >= 5`) for a low-mass side branch!
-        const uint32_t side_branch_cap = (n_a >= 4u || forks[0].raw_mass >= 0.36f)
-            ? max_tot_draft
-            : std::min<uint32_t>(3u, max_tot_draft);
-        // Hardware-cost-aware marginal column threshold:
-        // - Draft #2 (`2 -> 3` cols, entering N_CP=2): >= 0.125f
-        // - Draft #3 (`3 -> 4` cols, FREE 4th col inside N_CP=2!): >= 0.080f
-        // - Draft #4 (`4 -> 5` cols, entering N_CP=3): >= 0.340f
-        // - Draft #5 (`5 -> 6` cols, FREE 6th col inside N_CP=3!): >= 0.090f
-        auto min_mass_for_next_slot = [](uint32_t cur_drafted) noexcept -> float {
-            if (cur_drafted == 1u) return 0.125f;
-            if (cur_drafted == 2u) return 0.080f;
-            if (cur_drafted == 3u) return 0.340f;
-            if (cur_drafted == 4u) return 0.090f;
-            return 0.160f;
-        };
-        // If Path A filled all `side_branch_cap` slots, preempt the lowest-value tail token `a_buf[n_a - 1]`
-        // whenever an earlier root/mid fork `forks[0]` has strictly higher unconditional probability mass (`+0.015`).
-        if ((n_a == side_branch_cap || n_a == max_tot_draft) && n_a >= 2u && forks[0].step + 1u < n_a &&
-            forks[0].tok >= 0 && forks[0].tok != a_buf[forks[0].step] &&
-            forks[0].raw_mass > a_mass[n_a - 1u] + 0.015f) {
-            --n_a;
-            out_draft_ids[0] = static_cast<int32_t>(n_a);
-            if (n_a < 7u) out_draft_ids[1u + n_a] = 0;
+        // Keep multi-seq tree verification strictly inside N_CP=2 `_c4` (`<= 3` total drafts = 4 verify cols)!
+        const uint32_t side_branch_cap = std::min<uint32_t>(3u, max_tot_draft);
+        uint32_t sim_na = n_a;
+        float lost_a_mass = 0.0f;
+        if ((sim_na == side_branch_cap || sim_na == max_tot_draft) && sim_na >= 2u &&
+            forks[0].step + 1u < sim_na && forks[0].tok >= 0 && forks[0].tok != a_buf[forks[0].step] &&
+            forks[0].raw_mass > a_mass[sim_na - 1u] + 0.04f) {
+            lost_a_mass = a_mass[sim_na - 1u];
+            --sim_na;
         }
-        int32_t b0_placed = -1;
-        if (n_a < side_branch_cap && forks[0].step < n_a && forks[0].tok >= 0 &&
-            forks[0].tok != a_buf[forks[0].step] &&
-            forks[0].raw_mass >= min_mass_for_next_slot(n_a)) {
-            split_b = forks[0].step;
-            const int32_t b0_id = forks[0].tok;
-            b0_placed = b0_id;
-            out_draft_ids[8]  = static_cast<int32_t>(split_b);
-            out_draft_ids[10] = b0_id;
-            n_b = 1u;
+        if (sim_na < side_branch_cap && forks[0].step < sim_na && forks[0].tok >= 0 &&
+            forks[0].tok != a_buf[forks[0].step]) {
+            const uint32_t cand_sb = forks[0].step;
+            const int32_t  cand_b0 = forks[0].tok;
+            const float    b0_mass = forks[0].raw_mass;
 
-            const float c_slot_min = min_mass_for_next_slot(n_a + 1u);
-            // Find best distinct candidate for Branch C (`seq_id = 2`) before deciding whether a lone
-            // remaining slot should go to `b[1]` vs `c[0]`.
             int best_c_idx = -1;
             for (uint32_t fi = 1u; fi < n_forks; ++fi) {
-                if (forks[fi].step < n_a && forks[fi].tok >= 0 &&
-                    forks[fi].raw_mass >= c_slot_min &&
+                if (forks[fi].step < sim_na && forks[fi].tok >= 0 &&
+                    forks[fi].raw_mass >= 0.080f &&
                     forks[fi].tok != a_buf[forks[fi].step] &&
-                    !(forks[fi].step == split_b && forks[fi].tok == b0_id)) {
+                    !(forks[fi].step == cand_sb && forks[fi].tok == cand_b0)) {
                     best_c_idx = static_cast<int>(fi);
                     break;
                 }
             }
-            const float best_c_mass = (best_c_idx >= 0) ? forks[best_c_idx].raw_mass : 0.0f;
+            const float c0_mass_avail = (best_c_idx >= 0) ? forks[best_c_idx].raw_mass : 0.0f;
 
-            if ((n_a + 2u <= side_branch_cap) && (split_b + 1u < K)) {
+            int32_t cand_b1 = -1;
+            float   b1_mass = 0.0f;
+            if ((sim_na + 2u <= side_branch_cap) && (cand_sb + 1u < K)) {
                 int32_t b1_1 = -1, b1_2 = -1, b1_3 = -1;
                 float   bp1_1 = 0.0f, bp1_2 = 0.0f, bp1_3 = 0.0f;
-                if (eval_step_top3(split_b + 1u, b0_id, b1_1, bp1_1, b1_2, bp1_2, b1_3, bp1_3) &&
-                    b1_1 >= 0 && bp1_1 >= 0.45f && (forks[0].raw_mass * bp1_1) >= c_slot_min) {
-                    const float b1_mass = forks[0].raw_mass * bp1_1;
-                    if ((n_a + 3u <= side_branch_cap) || (b1_mass >= best_c_mass)) {
-                        out_draft_ids[11] = b1_1;
-                        n_b = 2u;
-                    }
+                if (eval_step_top3(cand_sb + 1u, cand_b0, b1_1, bp1_1, b1_2, bp1_2, b1_3, bp1_3) &&
+                    b1_1 >= 0 && bp1_1 >= 0.45f && (b0_mass * bp1_1) >= 0.080f) {
+                    cand_b1 = b1_1;
+                    b1_mass = b0_mass * bp1_1;
                 }
             }
-            out_draft_ids[9] = static_cast<int32_t>(n_b);
-            if (split_b == 0u) {
-                rescue_b0 = b0_id;
-                if (root_p2_saved <= 0.0f) root_p2_saved = forks[0].raw_mass;
-            }
-        }
 
-        // Plan 2 (Sequoia Cost-Aware Branch C): Populate Branch C (`seq_id = 2`, 1 token `c0` at `split_c`)
-        // whenever a spare draft slot exists inside `side_branch_cap` and clears `min_mass_for_next_slot(n_a + n_b)`!
-        if (b0_placed >= 0 && (n_a + n_b) < side_branch_cap) {
-            const float c_min = min_mass_for_next_slot(n_a + n_b);
-            int best_c_idx = -1;
-            for (uint32_t fi = 1u; fi < n_forks; ++fi) {
-                if (forks[fi].step < n_a && forks[fi].tok >= 0 &&
-                    forks[fi].raw_mass >= c_min &&
-                    forks[fi].tok != a_buf[forks[fi].step] &&
-                    !(forks[fi].step == split_b && forks[fi].tok == b0_placed)) {
-                    best_c_idx = static_cast<int>(fi);
-                    break;
+            const uint32_t rem_slots = side_branch_cap - sim_na;
+            bool take_b1 = false;
+            bool take_c0 = false;
+            float extra_side_mass = b0_mass;
+            if (rem_slots >= 3u) {
+                if (cand_b1 >= 0) { take_b1 = true; extra_side_mass += b1_mass; }
+                if (best_c_idx >= 0) { take_c0 = true; extra_side_mass += c0_mass_avail; }
+            } else if (rem_slots == 2u) {
+                if (cand_b1 >= 0 && b1_mass >= c0_mass_avail) {
+                    take_b1 = true;
+                    extra_side_mass += b1_mass;
+                } else if (best_c_idx >= 0) {
+                    take_c0 = true;
+                    extra_side_mass += c0_mass_avail;
                 }
             }
-            if (best_c_idx >= 0) {
-                const ForkCand & fc = forks[best_c_idx];
-                split_c = fc.step;
-                n_c = 1u;
-                out_draft_ids[14] = static_cast<int32_t>(split_c);
-                out_draft_ids[15] = 1;
-                out_draft_ids[16] = fc.tok;
+
+            // Multi-sequence tree cost gate:
+            // - Greedy (`temp = 0`): only activate `seq 1 / seq 2` (+6.0 ms/step) when side branches yield >= +0.24 net tokens.
+            // - Stochastic (`temp > 0`, `stoch_wide_tree`): activate wide sibling proposals down to +0.085 net mass!
+            const float min_tree_gain = stoch_wide_tree ? 0.085f : 0.240f;
+            const float net_tree_gain = extra_side_mass - lost_a_mass;
+            if (net_tree_gain >= min_tree_gain) {
+                if (sim_na < n_a) {
+                    n_a = sim_na;
+                    out_draft_ids[0] = static_cast<int32_t>(n_a);
+                    if (n_a < 7u) out_draft_ids[1u + n_a] = 0;
+                }
+                split_b = cand_sb;
+                out_draft_ids[8]  = static_cast<int32_t>(split_b);
+                out_draft_ids[10] = cand_b0;
+                n_b = 1u;
+                if (take_b1 && cand_b1 >= 0) {
+                    out_draft_ids[11] = cand_b1;
+                    n_b = 2u;
+                }
+                out_draft_ids[9] = static_cast<int32_t>(n_b);
+                if (split_b == 0u) {
+                    rescue_b0 = cand_b0;
+                    if (root_p2_saved <= 0.0f) root_p2_saved = b0_mass;
+                }
+                if (take_c0 && best_c_idx >= 0 && (n_a + n_b) < side_branch_cap) {
+                    split_c = forks[best_c_idx].step;
+                    n_c = 1u;
+                    out_draft_ids[14] = static_cast<int32_t>(split_c);
+                    out_draft_ids[15] = 1;
+                    out_draft_ids[16] = forks[best_c_idx].tok;
+                }
             }
         }
     }
@@ -4514,6 +4531,7 @@ static uint32_t qwen_df2_walk_saved_lattice_unlocked(
     int32_t  prev_tok = bonus_tok;
     float    reach_p  = 1.0f;
     bool     used_split = false;
+    bool     root_wide  = false;
 
     for (uint32_t rel = 0u; rel < max_a; ++rel) {
         int32_t id1 = -1, id2 = -1, id3 = -1;
@@ -4527,32 +4545,41 @@ static uint32_t qwen_df2_walk_saved_lattice_unlocked(
         const float step_p_min = (rel == 0u)
             ? root_p_min
             : (used_split
-                ? ((rel == 1u) ? std::max<float>(0.58f, root_p_min + 0.04f) : 1.01f)
+                ? ((rel == 1u) ? std::max<float>(0.56f, root_p_min + 0.04f) : 1.01f)
                 : ((rel == 1u) ? (root_p_min * 0.94f) : (root_p_min * 0.90f)));
         const bool frontier_split =
             (allow_tree && !used_split && rel <= 2u && p1 < step_p_min &&
              (n_a + 2u <= max_tot) && id2 >= 0 && id2 != id1 &&
-             p1 >= 0.30f && p2 >= 0.16f &&
-             (reach_p * p1) >= 0.24f && (reach_p * p2) >= 0.15f &&
-             (p1 + p2) >= 0.58f);
-        if ((step_p_min > 0.0f && p1 < step_p_min && !frontier_split) ||
-            (rel >= 3u && (reach_p * p1) < 0.38f)) {
+             p1 >= 0.27f && p2 >= 0.14f &&
+             (reach_p * p1) >= 0.21f && (reach_p * p2) >= 0.12f &&
+             (p1 + p2) >= 0.50f);
+        const bool root_rescue =
+            (allow_tree && rel == 0u && p1 < step_p_min && !frontier_split &&
+             id1 >= 0 && id2 >= 0 && id2 != id1 && p1 >= 0.24f && p2 >= 0.12f && (p1 + p2) >= 0.42f);
+        if ((step_p_min > 0.0f && p1 < step_p_min && !frontier_split && !root_rescue) ||
+            (rel >= 3u && (reach_p * p1) < 0.42f)) {
             break;
         }
-        if (frontier_split) {
+        if (root_rescue) {
+            root_wide = true;
+            if (n_forks < 12u) forks[n_forks++] = ForkCand{ 0u, id2, p2 + 1.0f, p2 };
+            if (id3 >= 0 && id3 != id1 && id3 != id2 && p3 >= 0.10f && n_forks < 12u) {
+                forks[n_forks++] = ForkCand{ 0u, id3, p3, p3 };
+            }
+        } else if (frontier_split) {
             used_split = true;
             const float fm = reach_p * p2;
             if (n_forks < 12u) forks[n_forks++] = ForkCand{ rel, id2, fm + 1.0f, fm };
-            if (rel == 0u && id3 >= 0 && id3 != id1 && id3 != id2 && p3 >= 0.19f && n_forks < 12u) {
+            if (rel == 0u && id3 >= 0 && id3 != id1 && id3 != id2 && p3 >= 0.11f && n_forks < 12u) {
                 forks[n_forks++] = ForkCand{ 0u, id3, p3, p3 };
             }
         } else {
             if (allow_tree && rel <= 2u && id2 >= 0 && id2 != id1 &&
-                p2 >= 0.16f && (reach_p * p2) >= 0.15f && n_forks < 12u) {
+                p2 >= 0.11f && (reach_p * p2) >= 0.09f && n_forks < 12u) {
                 const float fm = reach_p * p2;
                 forks[n_forks++] = ForkCand{ rel, id2, fm, fm };
             }
-            if (allow_tree && rel == 0u && id3 >= 0 && id3 != id1 && id3 != id2 && p3 >= 0.19f && n_forks < 12u) {
+            if (allow_tree && rel == 0u && id3 >= 0 && id3 != id1 && id3 != id2 && p3 >= 0.10f && n_forks < 12u) {
                 forks[n_forks++] = ForkCand{ 0u, id3, p3, p3 };
             }
         }
@@ -4560,6 +4587,9 @@ static uint32_t qwen_df2_walk_saved_lattice_unlocked(
         a_buf[n_a++] = id1;
         prev_tok     = id1;
         reach_p     *= p1;
+        if (root_wide) {
+            break;
+        }
         if (used_split && (n_a + 1u >= max_tot)) {
             break;
         }
@@ -4582,17 +4612,24 @@ static uint32_t qwen_df2_walk_saved_lattice_unlocked(
                 }
             }
         }
-        if (n_a == max_tot && n_a >= 2u && forks[0].rel_step + 1u < n_a &&
+        auto min_mass_slot = [](uint32_t cur_d) noexcept -> float {
+            if (cur_d == 1u) return 0.125f;
+            if (cur_d == 2u) return 0.085f;
+            if (cur_d == 3u) return 0.340f;
+            return 0.110f;
+        };
+        const uint32_t side_cap = (n_a >= 4u || forks[0].raw_mass >= 0.36f) ? max_tot : std::min<uint32_t>(3u, max_tot);
+        if ((n_a == side_cap || n_a == max_tot) && n_a >= 2u && forks[0].rel_step + 1u < n_a &&
             forks[0].tok >= 0 && forks[0].tok != a_buf[forks[0].rel_step] &&
-            forks[0].raw_mass > a_mass[n_a - 1u] + 0.03f) {
+            forks[0].raw_mass > a_mass[n_a - 1u] + 0.02f) {
             --n_a;
             out_tree18[0] = static_cast<int32_t>(n_a);
             out_tree18[1u + n_a] = 0;
         }
-        const uint32_t side_cap = (forks[0].raw_mass >= 0.36f) ? max_tot : std::min<uint32_t>(3u, max_tot);
         int32_t b0_placed = -1;
         if (n_a < side_cap && forks[0].rel_step < n_a &&
-            forks[0].tok >= 0 && forks[0].tok != a_buf[forks[0].rel_step]) {
+            forks[0].tok >= 0 && forks[0].tok != a_buf[forks[0].rel_step] &&
+            forks[0].raw_mass >= min_mass_slot(n_a)) {
             split_b   = forks[0].rel_step;
             b0_placed = forks[0].tok;
             out_tree18[8]  = static_cast<int32_t>(split_b);
@@ -4602,7 +4639,7 @@ static uint32_t qwen_df2_walk_saved_lattice_unlocked(
                 int32_t b1_1 = -1, b1_2 = -1, b1_3 = -1;
                 float bp1_1 = 0.0f, bp1_2 = 0.0f, bp1_3 = 0.0f;
                 if (eval_lat_top3(start_step + split_b + 1u, b0_placed, b1_1, bp1_1, b1_2, bp1_2, b1_3, bp1_3) &&
-                    b1_1 >= 0 && bp1_1 >= 0.52f && (forks[0].raw_mass * bp1_1) >= 0.15f) {
+                    b1_1 >= 0 && bp1_1 >= 0.46f && (forks[0].raw_mass * bp1_1) >= min_mass_slot(n_a + 1u)) {
                     out_tree18[11] = b1_1;
                     n_b = 2u;
                 }
@@ -4610,9 +4647,10 @@ static uint32_t qwen_df2_walk_saved_lattice_unlocked(
             out_tree18[9] = static_cast<int32_t>(n_b);
         }
         if (b0_placed >= 0 && (n_a + n_b) < side_cap) {
+            const float c_min = min_mass_slot(n_a + n_b);
             for (uint32_t fi = 1u; fi < n_forks; ++fi) {
                 if (forks[fi].rel_step < n_a && forks[fi].tok >= 0 &&
-                    forks[fi].raw_mass >= 0.19f &&
+                    forks[fi].raw_mass >= c_min &&
                     forks[fi].tok != a_buf[forks[fi].rel_step] &&
                     !(forks[fi].rel_step == split_b && forks[fi].tok == b0_placed)) {
                     out_tree18[14] = static_cast<int32_t>(forks[fi].rel_step);
@@ -4648,39 +4686,57 @@ extern "C" __attribute__((visibility("default"))) bool qwen_glim_dflash2_try_res
     df.idle_la_tries.fetch_add(1u, std::memory_order_relaxed);
     qwen_df2_observe_tokens_unlocked(&bonus_tok, 1u);
 
-    // 1. Check Pass B (`[embd(root), embd(a_0..a_{na-1}), MASK x K_b]`) on full Branch-A acceptance!
-    const auto & pb = df.idle_la.pass_b;
-    if (pb.valid && pb.req_gen == df.req_gen && pb.anchor_pos == cur_pos &&
-        !tail_rescued_b && !tail_rescued_c &&
-        uint32_t(tail_n_acc) == pb.prefix_na && pb.n_cols >= 2u && sent_draft_ids != nullptr) {
-        bool prefix_exact = true;
-        for (uint32_t j = 0u; j < pb.prefix_na; ++j) {
-            if (sent_draft_ids[j] != pb.prefix_a[j]) {
-                prefix_exact = false;
+    const uint32_t actual_branch = tail_rescued_b ? 1u : (tail_rescued_c ? 2u : 0u);
+    auto try_unmasked_slot = [&](const GlimmerDFlash2VkState::Df2SavedLattice & sl) noexcept -> bool {
+        if (!sl.valid || sl.req_gen != df.req_gen || sl.anchor_pos != cur_pos ||
+            sl.match_branch != actual_branch || uint32_t(tail_n_acc) != sl.prefix_na ||
+            sl.n_cols < 2u || sent_draft_ids == nullptr) {
+            return false;
+        }
+        if (sl.match_branch == 0u) {
+            for (uint32_t j = 0u; j < sl.prefix_na; ++j) {
+                if (sent_draft_ids[j] != sl.prefix_a[j]) return false;
+            }
+        } else if (sl.match_branch == 1u) {
+            for (uint32_t j = 0u; j + 1u < sl.prefix_na; ++j) {
+                if (sent_draft_ids[j] != sl.prefix_a[j]) return false;
+            }
+        } else {
+            return false;
+        }
+        int bonus_rank = -1;
+        for (uint32_t k = 0u; k < 8u; ++k) {
+            if (sl.top16[2u * k + 1u] == uint32_t(bonus_tok)) {
+                bonus_rank = static_cast<int>(k);
                 break;
             }
         }
-        // 1. Check Pass B (`[embd(root), embd(a_0..a_{na-1}), MASK x 4]`) on full Branch-A acceptance!
-        // Require >= 2 confident draft tokens (or 3+ with high root_p1) so Lookahead NEVER degrades tok/step vs fresh DFlash-2!
-        if (prefix_exact) {
-            float root_p1 = 0.0f;
-            const float la_pm_b = std::max<float>(0.54f, p_min + 0.06f);
-            const uint32_t tot = qwen_df2_walk_saved_lattice_unlocked(
-                pb, /*start_step=*/1u, bonus_tok, max_tot_draft, la_pm_b, allow_tree, out_tree18, &root_p1);
-            const uint32_t na = (out_tree18[0] > 0) ? static_cast<uint32_t>(out_tree18[0]) : 0u;
-            if (tot > 0u && ((na >= 2u && root_p1 >= 0.60f) || (na == 1u && max_tot_draft == 1u && root_p1 >= 0.68f))) {
-                df.idle_la_hits_b.fetch_add(1u, std::memory_order_relaxed);
-                df.drafted_tokens.fetch_add(tot, std::memory_order_relaxed);
-                return true;
-            }
+        if (bonus_rank < 0) return false;
+
+        float root_p1 = 0.0f;
+        const float la_pm = std::max<float>(0.48f, p_min + (bonus_rank <= 2 ? 0.01f : 0.04f));
+        const uint32_t tot = qwen_df2_walk_saved_lattice_unlocked(
+            sl, /*start_step=*/1u, bonus_tok, max_tot_draft, la_pm, allow_tree, out_tree18, &root_p1);
+        const uint32_t na = (out_tree18[0] > 0) ? static_cast<uint32_t>(out_tree18[0]) : 0u;
+        if (tot > 0u &&
+            ((tot >= 2u && root_p1 >= (bonus_rank <= 2 ? 0.34f : 0.48f)) ||
+             (na >= 2u && root_p1 >= 0.46f) ||
+             (na == 1u && (max_tot_draft == 1u || bonus_rank == 0) && root_p1 >= 0.60f))) {
+            df.idle_la_hits_b.fetch_add(1u, std::memory_order_relaxed);
+            df.drafted_tokens.fetch_add(tot, std::memory_order_relaxed);
+            return true;
         }
+        return false;
+    };
+
+    if (try_unmasked_slot(df.idle_la.pass_b) || try_unmasked_slot(df.idle_la.pass_c)) {
+        return true;
     }
 
-    // 2. Check Pass A (`[embd(root), MASK_0..MASK_4]`) ONLY for shallow acc_u <= 1 where bonus_tok was in Top-4!
     const auto & pa = df.idle_la.pass_a;
     const uint32_t acc_u = static_cast<uint32_t>(tail_n_acc);
     if (pa.valid && pa.req_gen == df.req_gen && pa.anchor_pos == cur_pos &&
-        acc_u <= 1u && (acc_u + 2u) < pa.n_cols) {
+        actual_branch == 0u && acc_u <= 1u && (acc_u + 2u) <= pa.n_cols) {
         const uint32_t * bonus_col_top = pa.top16 + acc_u * 32u;
         bool bonus_in_top4 = false;
         for (uint32_t k = 0u; k < 4u; ++k) {
@@ -4691,11 +4747,11 @@ extern "C" __attribute__((visibility("default"))) bool qwen_glim_dflash2_try_res
         }
         if (bonus_in_top4) {
             float root_p1 = 0.0f;
-            const float la_pm_a = std::max<float>(0.56f, p_min + 0.08f);
+            const float la_pm_a = std::max<float>(0.52f, p_min + 0.05f);
             const uint32_t tot = qwen_df2_walk_saved_lattice_unlocked(
                 pa, /*start_step=*/acc_u + 1u, bonus_tok, max_tot_draft, la_pm_a, allow_tree, out_tree18, &root_p1);
             const uint32_t na = (out_tree18[0] > 0) ? static_cast<uint32_t>(out_tree18[0]) : 0u;
-            if (tot > 0u && na >= 2u && root_p1 >= 0.64f) {
+            if (tot >= 2u && ((na >= 2u && root_p1 >= 0.54f) || (tot >= 3u && root_p1 >= 0.42f))) {
                 df.idle_la_hits_a.fetch_add(1u, std::memory_order_relaxed);
                 df.drafted_tokens.fetch_add(tot, std::memory_order_relaxed);
                 return true;
@@ -4719,18 +4775,49 @@ extern "C" __attribute__((visibility("default"))) void qwen_glim_dflash2_run_idl
     uint32_t block_len_flags,
     float p_min) noexcept
 {
-    // Strictly execute AT MOST ONE GPU pass (~8.9-9.5 ms << 20.8 ms Head 28-layer compute!)
-    // so Tail NEVER overflows Head's 20.8 ms window:
-    // - On a Lookahead Hit (`need_inject_and_pass_a == true`):
-    //   * If `allow_pass_b && sent_na >= 2`, fuse `inject_kv` directly into `Pass B` (`[bonus_tok, sent_a..., MASK x 4]`, 1 submit, ~9.6 ms)!
-    //   * Otherwise fuse `inject_kv` into `Pass A` (`B = 6`, `_c6` coop-LDS, 1 submit, ~9.1 ms)!
-    // - On a Lookahead Miss (`need_inject_and_pass_a == false`):
-    //   * `Pass A` was already captured at 0 extra passes; run `Pass B` (~9.2 ms << 20.8 ms) when `allow_pass_b && sent_na >= 1`!
+    // Wave 3 Plan A: Execute up to TWO fast (~6.5 ms each = ~13.0 ms << 28.5 ms Head 28-layer compute!)
+    // unmasked contingency lookahead passes (`pass_b` = full Branch-A accept, `pass_c` = partial `acc==1` OR Branch-B rescue)
+    // inside Tail's 100% idle window while Head computes Layers 0..27!
     const uint32_t sl_flag = block_len_flags & kDf2FlagShortlistLmh;
     const uint32_t raw_bt  = std::clamp<uint32_t>(block_len_flags & 0xFFu, 5u, 6u);
+    const uint32_t unp_na  = sent_na & 0xFFu;
+    const uint32_t unp_sb  = (sent_na >> 8u) & 0xFFu;
+    const uint32_t unp_nb  = (sent_na >> 16u) & 0xFFu;
+
+    auto maybe_run_pass_c = [&]() noexcept {
+        if (!allow_pass_b || sent_a == nullptr) return;
+        int32_t pc_prefix[7]{};
+        uint32_t pc_len = 0u;
+        uint32_t pc_branch = 0u;
+        if (unp_na >= 2u && unp_na <= 6u && sent_a[0] >= 0) {
+            pc_prefix[0] = sent_a[0];
+            pc_len       = 1u;
+            pc_branch    = 0u;
+        } else if (unp_na == 1u && unp_nb >= 1u && unp_sb == 0u && sent_a[1] >= 0) {
+            pc_prefix[0] = sent_a[1];
+            pc_len       = 1u;
+            pc_branch    = 1u;
+        }
+        if (pc_len > 0u) {
+            const DFlash2PassBPrefixArgs cargs{ pc_len, pc_prefix, pc_branch };
+            (void)qwen_glim_dflash2_draft_block_impl(
+                anchor_tok_id,
+                anchor_pos,
+                raw_bt | kDf2FlagCapturePassC | sl_flag,
+                p_min,
+                nullptr,
+                nullptr,
+                nullptr,
+                nullptr,
+                nullptr,
+                nullptr,
+                &cargs);
+        }
+    };
+
     if (need_inject_and_pass_a) {
         g_glim_dflash2.idle_la.clear();
-        if (allow_pass_b && sent_na >= 2u && sent_na <= 6u && sent_a != nullptr &&
+        if (allow_pass_b && unp_na >= 1u && unp_na <= 6u && sent_a != nullptr &&
             n_inject >= 1u && n_inject <= 16u && inject_pos_base >= 0) {
             bool inj_ok = false;
             const DFlash2FusedInjectArgs fargs{
@@ -4741,7 +4828,7 @@ extern "C" __attribute__((visibility("default"))) void qwen_glim_dflash2_run_idl
                 col_indices,
                 &inj_ok
             };
-            const DFlash2PassBPrefixArgs bargs{ sent_na, sent_a };
+            const DFlash2PassBPrefixArgs bargs{ unp_na, sent_a, 0u };
             (void)qwen_glim_dflash2_draft_block_impl(
                 anchor_tok_id,
                 anchor_pos,
@@ -4755,6 +4842,7 @@ extern "C" __attribute__((visibility("default"))) void qwen_glim_dflash2_run_idl
                 &fargs,
                 &bargs);
             if (inj_ok) {
+                maybe_run_pass_c();
                 return;
             }
         }
@@ -4803,8 +4891,8 @@ extern "C" __attribute__((visibility("default"))) void qwen_glim_dflash2_run_idl
         return;
     }
 
-    if (allow_pass_b && sent_na >= 1u && sent_na <= 6u && sent_a != nullptr) {
-        const DFlash2PassBPrefixArgs bargs{ sent_na, sent_a };
+    if (allow_pass_b && unp_na >= 1u && unp_na <= 6u && sent_a != nullptr) {
+        const DFlash2PassBPrefixArgs bargs{ unp_na, sent_a, 0u };
         (void)qwen_glim_dflash2_draft_block_impl(
             anchor_tok_id,
             anchor_pos,
@@ -4817,6 +4905,7 @@ extern "C" __attribute__((visibility("default"))) void qwen_glim_dflash2_run_idl
             nullptr,
             nullptr,
             &bargs);
+        maybe_run_pass_c();
     }
 }
 

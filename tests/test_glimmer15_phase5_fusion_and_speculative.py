@@ -184,11 +184,12 @@ class Glimmer15Phase5FusionAndSpeculativeTest(unittest.TestCase):
         atem_text = (ROOT / "native/glimmer15/glimmer15_atem_protocol.h").read_text(encoding="utf-8")
         base_build_text = (ROOT / "tools/build_openai_api_server.py").read_text(encoding="utf-8")
 
-        # Plan 1 & 2: DFlash-2 aged-lfu dynamic shortlist, 0-step shortlist LMH, Sequoia root_wide_rescue, spec SACK overlap
+        # Plan 1 & 2 + Wave 3 Plan D: DFlash-2 aged-lfu dynamic shortlist, 0-step shortlist LMH, Sequoia mode-aware tree gate, two-tier SACK overlap
         self.assertIn("sl_obs_tick", df2_text)
         self.assertIn("sl_dyn_freq", df2_text)
-        self.assertIn("root_wide_rescue", df2_text)
-        self.assertIn("min_path_mgn >= 0.85f", tail_text)
+        self.assertIn("kDf2FlagStochWideTree", df2_text)
+        self.assertIn("min_path_mgn >= 1.25f", tail_text)
+        self.assertIn("min_path_mgn >= 0.35f", tail_text)
         self.assertIn("promote_c6_streak", optim_text)
 
         # Plan 3 & 6: GBNF speculative tree verification + in-band FCOL full-logits fallback + response_format GBNF + auto effort
@@ -203,13 +204,14 @@ class Glimmer15Phase5FusionAndSpeculativeTest(unittest.TestCase):
         self.assertIn("/verified-splits", optim_text)
         self.assertIn("qwen_api_opt::verify_model_file_cached(model_file(startup.model_receipt,", base_build_text)
 
-        # Plan 8 & 9: Symmetric 32-slot 8 GiB aged-lfu SSD cache + 2048-tok DFlash-2 snap + 640 MiB 128K ceiling + default strict det
+        # Plan 8 & 9 + Wave 3 Plan C: Symmetric 32-slot 8 GiB aged-lfu SSD cache + 2048-tok DFlash-2 snap + _c1 fast default (per-request strict opt-in)
         self.assertIn("kDf2SnapWindowTokens = 2048", df2_text)
         self.assertIn("kTailMaxSsdPrefixSlots     = 32u", tail_text)
         self.assertIn("kTailMaxSsdTotalBytes      = (8192ull << 20)", tail_text)
         self.assertIn("touch_ssd_entry_aged_lfu", optim_text)
         self.assertIn("touch_tail_ssd_aged_lfu", tail_text)
-        self.assertIn("bool ps5_strict_determinism = true;", srv_text)
+        self.assertIn("bool ps5_strict_determinism = false;", srv_text)
+        self.assertIn('body.contains("ps5_strict_determinism")', srv_text)
         self.assertIn('{"runtime", std::move(rt)}', tail_text)
         self.assertIn('"avg_dtail_wait_us"', tail_text)
 

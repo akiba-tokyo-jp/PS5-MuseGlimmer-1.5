@@ -117,7 +117,7 @@ struct ApiRequest {
     float ps5_dflash2_p_min = -1.0f; // < 0 = server default, [0.0, 0.95] = per-request DFlash-2 confidence cutoff override
     bool ps5_reset_session = false;
     bool ps5_return_token_trace = false;
-    bool ps5_strict_determinism = true;
+    bool ps5_strict_determinism = false;
     glimmer15::GlimmerSamplingParams sampling{};
     std::vector<std::string> prior_assistant_replies;
     std::string latest_user_content;
