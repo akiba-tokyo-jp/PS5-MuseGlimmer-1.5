@@ -2455,6 +2455,10 @@ def build_ps5_gdn_fused_spv_header(
             fused_kernels.append(
                 ("qwen_ps5_glim_gqa16_fa_spv", "ps5_glim_gqa16_fa.comp", [vk_inc, app_inc_flag])
             )
+        if (app_inc / "ps5_glim_gqa16_prefill_fa.comp").is_file():
+            fused_kernels.append(
+                ("qwen_ps5_glim_gqa16_prefill_fa_spv", "ps5_glim_gqa16_prefill_fa.comp", [vk_inc, app_inc_flag])
+            )
         if (app_inc / "ps5_glim_gemm_fp16_128x128.comp").is_file():
             fused_kernels.extend([
                 ("qwen_ps5_glim_pack_x_fp16_spv",            "ps5_glim_pack_x_fp16.comp",       [vk_inc, app_inc_flag]),

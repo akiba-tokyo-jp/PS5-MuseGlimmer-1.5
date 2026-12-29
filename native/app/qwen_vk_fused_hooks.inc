@@ -349,6 +349,27 @@ struct QwenGlimGqa16FaPushConstants {
 };
 static_assert(sizeof(QwenGlimGqa16FaPushConstants) == 84, "QwenGlimGqa16FaPushConstants size mismatch");
 
+struct QwenGlimGqa16PrefillFaPushConstants {
+    uint32_t n_tok;
+    uint32_t kv_len;
+    uint32_t q_off_f32;
+    uint32_t nbq1_f32;
+    uint32_t nbq2_f32;
+    uint32_t k_off_blk;
+    uint32_t nbk1_blk;
+    uint32_t nbk2_blk;
+    uint32_t v_off_blk;
+    uint32_t nbv1_blk;
+    uint32_t nbv2_blk;
+    uint32_t m_off_f16;
+    uint32_t nbm1_f16;
+    uint32_t d_off_f32;
+    uint32_t nbd1_f32;
+    uint32_t nbd2_f32;
+    float    scale;
+};
+static_assert(sizeof(QwenGlimGqa16PrefillFaPushConstants) == 68, "QwenGlimGqa16PrefillFaPushConstants size mismatch");
+
 struct QwenGlimPackXFp16PushConstants {
     uint32_t ncols;
     uint32_t n_cols;
@@ -490,6 +511,7 @@ struct QwenGdnFusedPipelines {
     vk_pipeline glim_lmh_top2_iq4_xs_c6;
     vk_pipeline glim_lmh_top2_iq4_xs_c8;
     vk_pipeline glim_gqa16_fa;
+    vk_pipeline glim_gqa16_prefill_fa;
     vk_pipeline glim_pack_x_fp16;
     vk_pipeline glim_gemm_fp16_128x128;
     vk_pipeline glim_qkvg_gemm_fp16_128x128;
@@ -516,6 +538,7 @@ static std::atomic<bool> g_qwen_glim_fp16_x_ready{false};
 static std::atomic<uint64_t> g_qwen_glim_fp16_gemm_dispatches{0};
 static constexpr size_t kQwenGlimFp16XBufBytes = 41943040ull; // 40.00 MiB GL2-cached activation/gated tile ring (supports up to N=1024, 1.0-1.6 MiB per 128-col strip)
 static std::atomic<bool> g_qwen_glim_enable_gqa16_fa{true};
+static std::atomic<bool> g_qwen_glim_enable_gqa16_prefill_fa{true};
 static const ggml_tensor * g_qwen_lmh_top2_tensor = nullptr;
 
 static constexpr uint32_t kPs5Iq2xsPacked32[256] = {
@@ -1456,6 +1479,10 @@ static void qwen_ensure_gdn_pipelines(ggml_backend_vk_context * ctx) {
             dev, "qwen_ps5_glim_gqa16_fa",
             qwen_ps5_glim_gqa16_fa_spv, qwen_ps5_glim_gqa16_fa_spv_bytes,
             6, sizeof(QwenGlimGqa16FaPushConstants), {1u, 1u, 1u}, true, sg);
+        g_qwen_gdn_pipes.glim_gqa16_prefill_fa = qwen_create_raw_spv_pipeline(
+            dev, "qwen_ps5_glim_gqa16_prefill_fa",
+            qwen_ps5_glim_gqa16_prefill_fa_spv, qwen_ps5_glim_gqa16_prefill_fa_spv_bytes,
+            5, sizeof(QwenGlimGqa16PrefillFaPushConstants), {1u, 1u, 1u}, true, sg);
         g_qwen_gdn_pipes.glim_pack_x_fp16 = qwen_create_raw_spv_pipeline(
             dev, "qwen_ps5_glim_pack_x_fp16",
             qwen_ps5_glim_pack_x_fp16_spv, qwen_ps5_glim_pack_x_fp16_spv_bytes,
@@ -3329,6 +3356,117 @@ static bool qwen_glim_try_dispatch_gqa16_fa(
     return true;
 }
 
+extern "C" __attribute__((visibility("default"))) void qwen_glim_set_enable_gqa16_prefill_fa(bool enable) noexcept {
+    g_qwen_glim_enable_gqa16_prefill_fa.store(enable, std::memory_order_relaxed);
+}
+
+static bool qwen_glim_try_dispatch_gqa16_prefill_fa(
+    ggml_backend_vk_context * ctx,
+    vk_context & subctx,
+    const ggml_tensor * q,
+    const ggml_tensor * k,
+    const ggml_tensor * v,
+    const ggml_tensor * mask,
+    const ggml_tensor * sinks,
+    ggml_tensor * dst)
+{
+    if (!g_qwen_glim_enable_gqa16_prefill_fa.load(std::memory_order_relaxed)) {
+        return false;
+    }
+    if (!ctx || !ctx->device || ctx->device->subgroup_size != 64u ||
+        !q || !k || !v || !mask || sinks != nullptr || !dst) {
+        return false;
+    }
+    if (q->type != GGML_TYPE_F32 || dst->type != GGML_TYPE_F32 || mask->type != GGML_TYPE_F16 ||
+        k->type != GGML_TYPE_Q8_0 || v->type != GGML_TYPE_Q4_0) {
+        return false;
+    }
+    if (q->ne[0] != 128 || k->ne[0] != 128 || v->ne[0] != 128 || dst->ne[0] != 128 ||
+        q->ne[1] < 32 || q->ne[1] > 2048 ||
+        q->ne[2] != 32 || k->ne[2] != 2 || v->ne[2] != 2 ||
+        q->ne[3] != 1 || k->ne[3] != 1 || v->ne[3] != 1 ||
+        k->ne[1] < 64 || v->ne[1] != k->ne[1] ||
+        mask->ne[0] < k->ne[1] || mask->ne[1] < q->ne[1] || mask->ne[2] != 1 || mask->ne[3] != 1 ||
+        dst->ne[1] != 32 || dst->ne[2] != q->ne[1] || dst->ne[3] != 1) {
+        return false;
+    }
+    if (q->nb[0] != sizeof(float) || dst->nb[0] != sizeof(float) || mask->nb[0] != 2u ||
+        k->nb[0] != 34u || v->nb[0] != 18u) {
+        return false;
+    }
+    float scale = 1.0f, max_bias = 0.0f, logit_softcap = 0.0f;
+    std::memcpy(&scale,         reinterpret_cast<const float *>(dst->op_params) + 0, sizeof(float));
+    std::memcpy(&max_bias,      reinterpret_cast<const float *>(dst->op_params) + 1, sizeof(float));
+    std::memcpy(&logit_softcap, reinterpret_cast<const float *>(dst->op_params) + 2, sizeof(float));
+    if (max_bias != 0.0f || logit_softcap != 0.0f) {
+        return false;
+    }
+
+    const uint32_t q_mis = get_misalign_bytes(ctx, q);
+    const uint32_t k_mis = get_misalign_bytes(ctx, k);
+    const uint32_t v_mis = get_misalign_bytes(ctx, v);
+    const uint32_t m_mis = get_misalign_bytes(ctx, mask);
+    const uint32_t d_mis = get_misalign_bytes(ctx, dst);
+    if (((q_mis | d_mis) & 15u) != 0u || ((q->nb[1] | q->nb[2] | dst->nb[1] | dst->nb[2]) & 15u) != 0u ||
+        ((m_mis | mask->nb[1]) & 1u) != 0u ||
+        (k_mis % 34u) != 0u || (k->nb[1] % 34u) != 0u || (k->nb[2] % 34u) != 0u ||
+        (v_mis % 18u) != 0u || (v->nb[1] % 18u) != 0u || (v->nb[2] % 18u) != 0u) {
+        return false;
+    }
+
+    qwen_ensure_gdn_pipelines(ctx);
+    if (!g_qwen_gdn_pipes.glim_gqa16_prefill_fa) {
+        return false;
+    }
+
+    const vk_subbuffer b_q   = _Z24ggml_vk_tensor_subbufferPK23ggml_backend_vk_contextPK11ggml_tensorb(ctx, q,    true);
+    const vk_subbuffer b_k   = _Z24ggml_vk_tensor_subbufferPK23ggml_backend_vk_contextPK11ggml_tensorb(ctx, k,    true);
+    const vk_subbuffer b_v   = _Z24ggml_vk_tensor_subbufferPK23ggml_backend_vk_contextPK11ggml_tensorb(ctx, v,    true);
+    const vk_subbuffer b_m   = _Z24ggml_vk_tensor_subbufferPK23ggml_backend_vk_contextPK11ggml_tensorb(ctx, mask, true);
+    const vk_subbuffer b_dst = _Z24ggml_vk_tensor_subbufferPK23ggml_backend_vk_contextPK11ggml_tensorb(ctx, dst,  true);
+    if (!b_q.buffer || !b_k.buffer || !b_v.buffer || !b_m.buffer || !b_dst.buffer ||
+        b_k.size > ctx->device->properties.limits.maxStorageBufferRange ||
+        b_v.size > ctx->device->properties.limits.maxStorageBufferRange) {
+        return false;
+    }
+
+    const uint32_t n_tok      = static_cast<uint32_t>(q->ne[1]);
+    const uint32_t kv_len     = static_cast<uint32_t>(k->ne[1]);
+    const uint32_t n_qt_tiles = (n_tok + 3u) >> 2u;
+
+    const QwenGlimGqa16PrefillFaPushConstants pc{
+        n_tok,
+        kv_len,
+        q_mis / 4u,
+        static_cast<uint32_t>(q->nb[1] / 4u),
+        static_cast<uint32_t>(q->nb[2] / 4u),
+        k_mis / 34u,
+        static_cast<uint32_t>(k->nb[1] / 34u),
+        static_cast<uint32_t>(k->nb[2] / 34u),
+        v_mis / 18u,
+        static_cast<uint32_t>(v->nb[1] / 18u),
+        static_cast<uint32_t>(v->nb[2] / 18u),
+        m_mis / 2u,
+        static_cast<uint32_t>(mask->nb[1] / 2u),
+        d_mis / 4u,
+        static_cast<uint32_t>(dst->nb[1] / 4u),
+        static_cast<uint32_t>(dst->nb[2] / 4u),
+        scale,
+    };
+
+    auto & pipe = g_qwen_gdn_pipes.glim_gqa16_prefill_fa;
+    _Z37ggml_pipeline_request_descriptor_setsP23ggml_backend_vk_contextRNSt3__110shared_ptrI18vk_pipeline_structEEj(
+        ctx, pipe, 1u);
+
+    ggml_vk_dispatch_pipeline(
+        ctx, subctx, pipe,
+        { b_q, b_k, b_v, b_m, b_dst },
+        pc, { n_qt_tiles, 2u, 1u });
+
+    g_qwen_glim_plan1234_counts[0].fetch_add(1, std::memory_order_relaxed);
+    return true;
+}
+
 namespace {
 static std::atomic<bool>     g_qwen_glim_quest_q_armed{false};
 static std::atomic<uint32_t> g_qwen_glim_quest_q_max_toks{32u};
@@ -3547,6 +3685,9 @@ void __wrap__Z18ggml_vk_flash_attnP23ggml_backend_vk_contextRNSt3__110shared_ptr
                 mask = &m_span_view;
             }
         }
+    }
+    if (qwen_glim_try_dispatch_gqa16_prefill_fa(ctx, subctx, q, k, v, mask, sinks, dst)) {
+        return;
     }
 #else
     constexpr int64_t kPrefillFaChunkQ = 32;

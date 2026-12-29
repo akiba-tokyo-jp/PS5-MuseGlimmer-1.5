@@ -50,8 +50,10 @@ class Glimmer15Phase5FusionAndSpeculativeTest(unittest.TestCase):
             self.assertTrue(hdr.is_file())
             hdr_txt = hdr.read_text(encoding="utf-8")
             spv_files = sorted((out_dir / "ps5_gdn_shaders").glob("qwen_ps5_glim_*.spv"))
-            self.assertEqual(len(spv_files), 114)
+            self.assertEqual(len(spv_files), 115)
             for req_sym in (
+                "qwen_ps5_glim_gqa16_fa_spv",
+                "qwen_ps5_glim_gqa16_prefill_fa_spv",
                 "qwen_ps5_glim_pack_x_fp16_spv",
                 "qwen_ps5_glim_gemm_fp16_128x128_spv",
                 "qwen_ps5_glim_qkvg_gemm_fp16_128x128_spv",
@@ -367,6 +369,7 @@ class Glimmer15Phase5FusionAndSpeculativeTest(unittest.TestCase):
             rr = subprocess.run([str(exe)], capture_output=True, text=True)
             self.assertEqual(rr.returncode, 0, rr.stderr)
 
+
     def test_stage_a_pnp_qknr_wog_numerical_parity_and_fence_coalescing(self) -> None:
         hooks_text = (ROOT / "native/app/qwen_vk_fused_hooks.inc").read_text(encoding="utf-8")
         base_build_text = (ROOT / "tools/build_openai_api_server.py").read_text(encoding="utf-8")
@@ -507,6 +510,7 @@ class Glimmer15Phase5FusionAndSpeculativeTest(unittest.TestCase):
             self.assertEqual(rc.returncode, 0, rc.stderr)
             rr = subprocess.run([str(exe)], capture_output=True, text=True)
             self.assertEqual(rr.returncode, 0, rr.stderr)
+
 
     def test_stage_b_soa4_transposer_and_v_pk_fma_f16_gemm_parity(self) -> None:
         hooks_text = (ROOT / "native/app/qwen_vk_fused_hooks.inc").read_text(encoding="utf-8")
@@ -868,6 +872,7 @@ class Glimmer15Phase5FusionAndSpeculativeTest(unittest.TestCase):
             rr = subprocess.run([str(exe)], capture_output=True, text=True)
             self.assertEqual(rr.returncode, 0, rr.stderr)
 
+
     def test_c3_wave64_dispatch_and_eagle1l_direct_ram_safety_contracts(self) -> None:
         import pack_glimmer15_eagle1l as pack_eg
 
@@ -1199,6 +1204,7 @@ class Glimmer15Phase5FusionAndSpeculativeTest(unittest.TestCase):
             self.assertEqual(rc.returncode, 0, rc.stderr)
             rr = subprocess.run([str(exe)], capture_output=True, text=True)
             self.assertEqual(rr.returncode, 0, rr.stderr)
+
 
     def test_loop_breaker_and_softcapped_sampling_controller_cpp20(self) -> None:
         cxx = shutil.which("clang++") or shutil.which("g++")
@@ -1771,6 +1777,7 @@ class Glimmer15Phase5FusionAndSpeculativeTest(unittest.TestCase):
             self.assertEqual(rc.returncode, 0, rc.stderr)
             rr = subprocess.run([str(exe)], capture_output=True, text=True)
             self.assertEqual(rr.returncode, 0, rr.stderr)
+
 
     def test_dual_bigapp_q16_q4_q4t2_wire_compression_and_early_logit_tree8_rpc(self) -> None:
         cxx = shutil.which("clang++") or shutil.which("g++")
@@ -2622,6 +2629,293 @@ class Glimmer15Phase5FusionAndSpeculativeTest(unittest.TestCase):
                             }
                         }
                     }
+                    return 0;
+                }
+                """,
+                encoding="utf-8",
+            )
+            rc = subprocess.run([cxx, "-std=c++20", "-O2", str(src), "-o", str(exe)], capture_output=True, text=True)
+            self.assertEqual(rc.returncode, 0, rc.stderr)
+            rr = subprocess.run([str(exe)], capture_output=True, text=True)
+            self.assertEqual(rr.returncode, 0, rr.stderr)
+
+    def test_gqa16_prefill_fa_direct_quant_numerical_parity(self) -> None:
+        comp_txt = (ROOT / "native/app/ps5_glim_gqa16_prefill_fa.comp").read_text(encoding="utf-8")
+        hooks_txt = (ROOT / "native/app/qwen_vk_fused_hooks.inc").read_text(encoding="utf-8")
+        self.assertIn("shared uvec4 sh_kv[16][17];", comp_txt)
+        self.assertIn("subgroupBallot(m_ok)", comp_txt)
+        self.assertIn("exp2(my_sc[t] - m_new)", comp_txt)
+        self.assertIn("qwen_glim_try_dispatch_gqa16_prefill_fa(ctx, subctx, q, k, v, mask, sinks, dst)", hooks_txt)
+
+        cxx = shutil.which("clang++") or shutil.which("g++")
+        if not cxx:
+            self.skipTest("Host C++20 compiler not available")
+
+        with tempfile.TemporaryDirectory() as td:
+            src = Path(td) / "gqa16_prefill_fa_parity.cpp"
+            exe = Path(td) / "gqa16_prefill_fa_parity"
+            src.write_text(
+                r"""
+                #include <algorithm>
+                #include <cassert>
+                #include <cmath>
+                #include <cstdint>
+                #include <cstring>
+                #include <limits>
+                #include <random>
+                #include <vector>
+
+                static uint16_t f32_to_f16(float f) {
+                    uint32_t x;
+                    std::memcpy(&x, &f, 4);
+                    uint32_t sign = (x >> 16) & 0x8000u;
+                    int32_t exp = int32_t((x >> 23) & 0xFFu) - 127 + 15;
+                    uint32_t mant = x & 0x7FFFFFu;
+                    if (exp <= 0) {
+                        if (exp < -10) return uint16_t(sign);
+                        mant = (mant | 0x800000u) >> (1 - exp);
+                        return uint16_t(sign | ((mant + 0x1000u) >> 13));
+                    } else if (exp >= 31) {
+                        return uint16_t(sign | 0x7C00u | (mant ? 0x200u : 0u));
+                    }
+                    uint32_t r = mant + 0xFFFU + ((mant >> 13) & 1u);
+                    if (r >= 0x800000u) { r = 0; ++exp; if (exp >= 31) return uint16_t(sign | 0x7C00u); }
+                    return uint16_t(sign | (uint32_t(exp) << 10) | (r >> 13));
+                }
+
+                static float f16_to_f32(uint16_t h) {
+                    uint32_t sign = uint32_t(h & 0x8000u) << 16;
+                    uint32_t exp  = (h >> 10) & 0x1Fu;
+                    uint32_t mant = h & 0x3FFu;
+                    uint32_t out;
+                    if (exp == 0) {
+                        if (mant == 0) out = sign;
+                        else {
+                            exp = 1;
+                            while ((mant & 0x400u) == 0) { mant <<= 1; --exp; }
+                            mant &= 0x3FFu;
+                            out = sign | ((exp + 127 - 15) << 23) | (mant << 13);
+                        }
+                    } else if (exp == 31) {
+                        out = sign | 0x7F800000u | (mant << 13);
+                    } else {
+                        out = sign | ((exp + 127 - 15) << 23) | (mant << 13);
+                    }
+                    float f;
+                    std::memcpy(&f, &out, 4);
+                    return f;
+                }
+
+                static inline float r16(float v) { return f16_to_f32(f32_to_f16(v)); }
+
+                struct BlockQ8 { uint16_t d; int8_t  qs[32]; };
+                struct BlockQ4 { uint16_t d; uint8_t qs[16]; };
+
+                int main() {
+                    constexpr uint32_t N_Q = 67u;   // non-multiple of 4!
+                    constexpr uint32_t KV  = 320u;  // 20 Bc=16 tiles (covers all-INF, all-zero, and partial boundary tiles)
+                    constexpr uint32_t QH  = 32u;
+                    constexpr uint32_t KVH = 2u;
+                    constexpr uint32_t D   = 128u;
+                    constexpr float SCALE  = 0.0883883476f;
+                    constexpr float LOG2_E = 1.4426950408889634f;
+
+                    std::mt19937 rng(20261229u);
+                    std::normal_distribution<float> nd(0.0f, 0.65f);
+
+                    std::vector<float> Q(N_Q * QH * D);
+                    for (float & v : Q) v = nd(rng);
+
+                    std::vector<BlockQ8> Kq(KV * KVH * 4u);
+                    std::vector<BlockQ4> Vq(KV * KVH * 4u);
+                    std::vector<float> K_ref(KV * KVH * D), V_ref(KV * KVH * D);
+
+                    for (uint32_t pos = 0; pos < KV; ++pos) {
+                        for (uint32_t kh = 0; kh < KVH; ++kh) {
+                            for (uint32_t ib = 0; ib < 4u; ++ib) {
+                                float raw_k[32], raw_v[32], amax_k = 0.0f, amax_v = 0.0f;
+                                for (int i = 0; i < 32; ++i) {
+                                    raw_k[i] = nd(rng); raw_v[i] = nd(rng);
+                                    amax_k = std::max(amax_k, std::abs(raw_k[i]));
+                                    amax_v = std::max(amax_v, std::abs(raw_v[i]));
+                                }
+                                BlockQ8 & bk = Kq[(pos * KVH + kh) * 4u + ib];
+                                bk.d = f32_to_f16(amax_k / 127.0f);
+                                const float dk = f16_to_f32(bk.d);
+                                for (int i = 0; i < 32; ++i) {
+                                    bk.qs[i] = int8_t(std::clamp(int(std::round(raw_k[i] / dk)), -127, 127));
+                                    K_ref[(pos * KVH + kh) * D + ib * 32u + i] = float(bk.qs[i]) * dk;
+                                }
+
+                                BlockQ4 & bv = Vq[(pos * KVH + kh) * 4u + ib];
+                                bv.d = f32_to_f16(amax_v / 7.0f);
+                                const float dv = f16_to_f32(bv.d);
+                                for (int i = 0; i < 16; ++i) {
+                                    int q0 = std::clamp(int(std::round(raw_v[i] / dv)) + 8, 0, 15);
+                                    int q1 = std::clamp(int(std::round(raw_v[16 + i] / dv)) + 8, 0, 15);
+                                    bv.qs[i] = uint8_t(q0 | (q1 << 4));
+                                    V_ref[(pos * KVH + kh) * D + ib * 32u + i]      = float(q0 - 8) * dv;
+                                    V_ref[(pos * KVH + kh) * D + ib * 32u + 16 + i] = float(q1 - 8) * dv;
+                                }
+                            }
+                        }
+                    }
+
+                    // SWA-128 + causal mask (produces skipped -INF tiles, all-zero interior tiles, and diagonal boundary tiles)
+                    std::vector<uint16_t> mask_f16(N_Q * KV);
+                    const uint16_t h_zero = f32_to_f16(0.0f);
+                    const uint16_t h_ninf = 0xFC00u;
+                    for (uint32_t qt = 0; qt < N_Q; ++qt) {
+                        const int32_t p1 = 220 + int32_t(qt);
+                        for (uint32_t kp = 0; kp < KV; ++kp) {
+                            const int32_t p0 = int32_t(kp);
+                            const bool keep = (p0 <= p1) && ((p1 - p0) < 128);
+                            mask_f16[qt * KV + kp] = keep ? h_zero : h_ninf;
+                        }
+                    }
+
+                    std::vector<float> out_ref(N_Q * QH * D, 0.0f);
+                    std::vector<float> out_sim(N_Q * QH * D, 0.0f);
+
+                    // 1. Exact FP64 Reference
+                    for (uint32_t qt = 0; qt < N_Q; ++qt) {
+                        for (uint32_t qh = 0; qh < QH; ++qh) {
+                            const uint32_t kh = qh / 16u;
+                            double mmax = -1e300;
+                            std::vector<double> sc(KV, -1e300);
+                            for (uint32_t kp = 0; kp < KV; ++kp) {
+                                const float mv = f16_to_f32(mask_f16[qt * KV + kp]);
+                                if (!(mv > -1.0e30f)) continue;
+                                double dot = 0.0;
+                                for (uint32_t d = 0; d < D; ++d) {
+                                    dot += double(Q[(qt * QH + qh) * D + d]) * double(K_ref[(kp * KVH + kh) * D + d]);
+                                }
+                                sc[kp] = dot * double(SCALE) + double(mv);
+                                if (sc[kp] > mmax) mmax = sc[kp];
+                            }
+                            double lsum = 0.0;
+                            double acc[D]{};
+                            for (uint32_t kp = 0; kp < KV; ++kp) {
+                                if (sc[kp] <= -1e100) continue;
+                                const double w = std::exp(sc[kp] - mmax);
+                                lsum += w;
+                                for (uint32_t d = 0; d < D; ++d) acc[d] += w * double(V_ref[(kp * KVH + kh) * D + d]);
+                            }
+                            for (uint32_t d = 0; d < D; ++d) out_ref[(qt * QH + qh) * D + d] = float(acc[d] / lsum);
+                        }
+                    }
+
+                    // 2. Exact simulation of ps5_glim_gqa16_prefill_fa.comp (4-tok x 16-GQA-head WGs, Bc=16, FP16x2 QK^T + exp2 + FP32 PV)
+                    const uint32_t n_qt_tiles = (N_Q + 3u) >> 2u;
+                    for (uint32_t kh = 0; kh < KVH; ++kh) {
+                        for (uint32_t qtile = 0; qtile < n_qt_tiles; ++qtile) {
+                            const uint32_t tok_base = qtile * 4u;
+                            const uint32_t tile_toks = std::min<uint32_t>(4u, N_Q - tok_base);
+                            for (uint32_t g16 = 0; g16 < 16u; ++g16) {
+                                const uint32_t qh = kh * 16u + g16;
+                                float q_fp16[4][D]{};
+                                float acc[4][D]{};
+                                float m_max[4] = {-1e30f, -1e30f, -1e30f, -1e30f};
+                                float l_sum[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+                                for (uint32_t t = 0; t < tile_toks; ++t) {
+                                    for (uint32_t d = 0; d < D; ++d) {
+                                        q_fp16[t][d] = r16(Q[((tok_base + t) * QH + qh) * D + d] * (SCALE * LOG2_E));
+                                    }
+                                }
+
+                                for (uint32_t pos0 = 0; pos0 < KV; pos0 += 16u) {
+                                    uint32_t valid_bits = 0u;
+                                    bool all_zero = true;
+                                    float sh_m[4][16]{};
+                                    for (uint32_t mt = 0; mt < 4u; ++mt) {
+                                        for (uint32_t ms = 0; ms < 16u; ++ms) {
+                                            const uint32_t kp = pos0 + ms;
+                                            const bool in_b = (mt < tile_toks) && (kp < KV);
+                                            const float mr = in_b ? f16_to_f32(mask_f16[(tok_base + mt) * KV + kp]) : -1.0e34f;
+                                            const bool mok = in_b && (mr > -1.0e30f);
+                                            sh_m[mt][ms] = mok ? (mr * LOG2_E) : -1.0e34f;
+                                            if (mok) valid_bits |= (1u << ms);
+                                            const bool zlane = (mt >= tile_toks) ? (kp < KV) : (mok && mr == 0.0f);
+                                            if (!zlane) all_zero = false;
+                                        }
+                                    }
+                                    all_zero = all_zero && (valid_bits == 0xFFFFu);
+                                    if (valid_bits == 0u) continue;
+
+                                    float sc[4][16];
+                                    for (uint32_t t = 0; t < 4u; ++t)
+                                        for (uint32_t s = 0; s < 16u; ++s) sc[t][s] = -1.0e34f;
+
+                                    for (uint32_t s = 0; s < 16u; ++s) {
+                                        if (!all_zero && ((valid_bits >> s) & 1u) == 0u) continue;
+                                        const uint32_t kp = pos0 + s;
+                                        for (uint32_t t = 0; t < 4u; ++t) {
+                                            if (!all_zero && !(t < tile_toks && sh_m[t][s] > -1.0e30f)) continue;
+                                            float dp = 0.0f;
+                                            for (uint32_t l16 = 0; l16 < 16u; ++l16) {
+                                                const uint32_t ib = l16 >> 2u, in4 = l16 & 3u;
+                                                const uint32_t b0 = ib * 32u + in4 * 4u;
+                                                const uint32_t b1 = b0 + 16u;
+                                                const float * kr = &K_ref[(kp * KVH + kh) * D];
+                                                const float p0x = r16(q_fp16[t][b0+0] * r16(kr[b0+0]) + q_fp16[t][b0+2] * r16(kr[b0+2]));
+                                                const float p0y = r16(q_fp16[t][b0+1] * r16(kr[b0+1]) + q_fp16[t][b0+3] * r16(kr[b0+3]));
+                                                const float p1x = r16(q_fp16[t][b1+0] * r16(kr[b1+0]) + q_fp16[t][b1+2] * r16(kr[b1+2]));
+                                                const float p1y = r16(q_fp16[t][b1+1] * r16(kr[b1+1]) + q_fp16[t][b1+3] * r16(kr[b1+3]));
+                                                dp += r16(p0x + p1x) + r16(p0y + p1y);
+                                            }
+                                            sc[t][s] = all_zero ? dp : (dp + sh_m[t][s]);
+                                        }
+                                    }
+
+                                    float beta[4][16]{};
+                                    for (uint32_t t = 0; t < tile_toks; ++t) {
+                                        float bmax = -1.0e34f;
+                                        for (uint32_t s = 0; s < 16u; ++s) bmax = std::max(bmax, sc[t][s]);
+                                        const bool has_v = (bmax > -1.0e30f);
+                                        const float m_new = has_v ? std::max(m_max[t], bmax) : m_max[t];
+                                        const float alpha = has_v ? std::exp2(m_max[t] - m_new) : 1.0f;
+                                        for (uint32_t d = 0; d < D; ++d) acc[t][d] *= alpha;
+                                        l_sum[t] *= alpha;
+                                        m_max[t]  = m_new;
+                                        for (uint32_t s = 0; s < 16u; ++s) {
+                                            beta[t][s] = (sc[t][s] > -1.0e30f) ? std::exp2(sc[t][s] - m_new) : 0.0f;
+                                            l_sum[t] += beta[t][s];
+                                        }
+                                    }
+
+                                    for (uint32_t s = 0; s < 16u; ++s) {
+                                        if (!all_zero && ((valid_bits >> s) & 1u) == 0u) continue;
+                                        const uint32_t kp = pos0 + s;
+                                        for (uint32_t t = 0; t < tile_toks; ++t) {
+                                            for (uint32_t d = 0; d < D; ++d) {
+                                                acc[t][d] += r16(V_ref[(kp * KVH + kh) * D + d]) * beta[t][s];
+                                            }
+                                        }
+                                    }
+                                }
+
+                                for (uint32_t t = 0; t < tile_toks; ++t) {
+                                    const float inv_l = (l_sum[t] > 0.0f) ? (1.0f / l_sum[t]) : 0.0f;
+                                    for (uint32_t d = 0; d < D; ++d) {
+                                        out_sim[((tok_base + t) * QH + qh) * D + d] = acc[t][d] * inv_l;
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    double dot_ab = 0.0, na = 0.0, nb = 0.0;
+                    float max_abs_err = 0.0f;
+                    for (size_t i = 0; i < out_ref.size(); ++i) {
+                        assert(std::isfinite(out_sim[i]));
+                        max_abs_err = std::max(max_abs_err, std::abs(out_ref[i] - out_sim[i]));
+                        dot_ab += double(out_ref[i]) * double(out_sim[i]);
+                        na     += double(out_ref[i]) * double(out_ref[i]);
+                        nb     += double(out_sim[i]) * double(out_sim[i]);
+                    }
+                    const double cos_sim = dot_ab / (std::sqrt(na) * std::sqrt(nb));
+                    assert(max_abs_err < 1.5e-3f);
+                    assert(cos_sim > 0.999999);
                     return 0;
                 }
                 """,
