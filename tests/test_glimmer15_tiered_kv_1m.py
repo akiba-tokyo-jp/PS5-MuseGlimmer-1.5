@@ -540,8 +540,10 @@ int main(int argc, char ** argv) {
                 assert(pager_s1.before_batch(&gpu_s1, p0, 512u));
                 assert(gpu_s1.insert_tokens(p0, 512u, chunk_inter.data()));
                 if (g_base + 8u == 640u) {
-                    // Note: save checkpoint at 636 pages (`40,704` tokens) even after streaming 640 pages!
-                    assert(pager_s1.save_vault_checkpoint(&gpu_s1, kCkptPages, expected_df2.data(), expected_df2.size()));
+                    // Item 1A: Save checkpoint asynchronously (`async_write = true`) at 636 pages (`40,704` tokens)
+                    // so NVMe checkpoint persistence runs on `io_thread_` without blocking the caller!
+                    assert(pager_s1.save_vault_checkpoint(
+                        &gpu_s1, kCkptPages, expected_df2.data(), expected_df2.size(), /*async_write=*/true));
                 }
             }
             const auto st_v1 = pager_s1.get_stats();
@@ -603,7 +605,8 @@ int main(int argc, char ** argv) {
                 assert(pager_reboot.before_batch(&gpu_reboot, p0, kPageToks));
                 assert(gpu_reboot.insert_tokens(p0, kPageToks, inter_buf.data()));
             }
-            assert(pager_reboot.save_vault_checkpoint(&gpu_reboot, kDocPages, expected_df2.data(), expected_df2.size()));
+            assert(pager_reboot.save_vault_checkpoint(
+                &gpu_reboot, kDocPages, expected_df2.data(), expected_df2.size(), /*async_write=*/true));
 
             // Run Quest Top-K retrieval against the lazy-restored Vault and verify all 4 needles + Neighbor Halo 96
             // are pulled on-demand from `vault_1m_vtest_pages.bin` and match BIT-FOR-BIT!

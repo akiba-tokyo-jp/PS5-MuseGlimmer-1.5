@@ -139,6 +139,8 @@ def transform_candidate_entry(
         'extern "C" __attribute__((weak)) bool qwen_glim_eagle1l_is_ready() noexcept;',
         'extern "C" __attribute__((weak)) void qwen_glim_eagle1l_stats(std::uint64_t * out6) noexcept;',
         'extern "C" __attribute__((weak)) bool qwen_glim_head_tap_init(ggml_backend_t, std::uint64_t, std::uint32_t) noexcept;',
+        'extern "C" __attribute__((weak)) bool qwen_glim_fp16_prefill_ring_init(ggml_backend_t, std::uint64_t) noexcept;',
+        'extern "C" __attribute__((weak)) void qwen_glim_fp16_gemm_stats(std::uint64_t *, std::uint64_t *) noexcept;',
         'extern "C" __attribute__((weak)) void qwen_glim_head_tap_arm(bool, bool) noexcept;',
         'extern "C" __attribute__((weak)) void qwen_glim_head_tap_arm_decode_wire(bool, bool) noexcept;',
         'extern "C" __attribute__((weak)) bool qwen_glim_head_tap_is_wire_packed() noexcept;',
@@ -2453,6 +2455,13 @@ def build_ps5_gdn_fused_spv_header(
             fused_kernels.append(
                 ("qwen_ps5_glim_gqa16_fa_spv", "ps5_glim_gqa16_fa.comp", [vk_inc, app_inc_flag])
             )
+        if (app_inc / "ps5_glim_gemm_fp16_128x128.comp").is_file():
+            fused_kernels.extend([
+                ("qwen_ps5_glim_pack_x_fp16_spv",            "ps5_glim_pack_x_fp16.comp",       [vk_inc, app_inc_flag]),
+                ("qwen_ps5_glim_gemm_fp16_128x128_spv",      "ps5_glim_gemm_fp16_128x128.comp", [vk_inc, app_inc_flag]),
+                ("qwen_ps5_glim_qkvg_gemm_fp16_128x128_spv", "ps5_glim_gemm_fp16_128x128.comp", [vk_inc, app_inc_flag, "-DGLIM_FP16_QKVG=1"]),
+                ("qwen_ps5_glim_fgu_gemm_fp16_128x128_spv",  "ps5_glim_gemm_fp16_128x128.comp", [vk_inc, app_inc_flag, "-DGLIM_FP16_FGU=1"]),
+            ])
     lines = ["#pragma once", "#include <cstddef>", "#include <cstdint>", ""]
     for sym, fname, extra_args in fused_kernels:
         src_path = app_inc / fname

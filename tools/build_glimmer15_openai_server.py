@@ -428,7 +428,7 @@ def _patch_muse_glimmer_final_layer_crop(muse_src_text: str) -> str:
         "                model.layers[il].wo->ne[0] == 4096 && model.layers[il].wo->ne[1] == 6656 &&\n"
         "                cur->type == GGML_TYPE_F32 && gate->type == GGML_TYPE_F32 &&\n"
         "                ggml_is_contiguous(cur) && ggml_is_contiguous(gate) &&\n"
-        "                cur->ne[0] == 4096 && cur->ne[1] >= 1 && cur->ne[1] <= 16 && cur->ne[2] == 1 && cur->ne[3] == 1 &&\n"
+        "                cur->ne[0] == 4096 && cur->ne[1] >= 1 && (cur->ne[1] <= 16 || (model.layers[il].wo->type == GGML_TYPE_IQ4_XS && cur->ne[1] <= 512)) && cur->ne[2] == 1 && cur->ne[3] == 1 &&\n"
         "                gate->ne[0] == 4096 && gate->ne[1] == cur->ne[1] && gate->ne[2] == 1 && gate->ne[3] == 1;\n"
         "            if (can_fuse_wog) {\n"
         "                ggml_tensor * wog = ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, 6656, cur->ne[1]);\n"

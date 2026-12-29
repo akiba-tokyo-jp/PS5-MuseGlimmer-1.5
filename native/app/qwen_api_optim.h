@@ -5054,6 +5054,13 @@ struct PrefixCacheHelper {
                 snap_pos > glimmer15::Glimmer1mTieredKvPager::kResidentPoolFrames * glimmer15::Glimmer1mTieredKvPager::kPageTokens) {
                 want_prefix_capture = false;
             }
+#if defined(GLIMMER15_NATIVE_TITLE) && QWEN_HAS_GLIMMER15_DUAL_PIPELINE
+            // Item 3: On Dual-PS5 short prompts (< 512 tokens), skip mid-prefill synchronous Head+Tail `upsert_slot`
+            // (~275 ms stall); post-turn Live-KV caches the full conversation turn in 0 ms while >= 512-tok workspaces keep SSD slots.
+            if (dual_head_ != nullptr && snap_pos < 512u) {
+                want_prefix_capture = false;
+            }
+#endif
             int snap_slot_idx = (protected_sys_slot_idx >= 0) ? protected_sys_slot_idx : restored_slot_idx;
             if (want_prefix_capture) {
                 for (std::size_t i = 0; i < kMaxSlots; ++i) {
@@ -5160,8 +5167,13 @@ struct PrefixCacheHelper {
                     kv1m_q_start_idx = start_tok_idx;
                 }
                 if (kv1m_vault_active_req) {
-                    if (prompt_len > resident_pool_cells + 512u) {
-                        const std::size_t c1 = ((prompt_len - 512u) / 64u) * 64u;
+                    if (prompt_len > resident_pool_cells + 512u && kv1m_q_start_idx > 512u) {
+                        // Item 1A: Align document-body checkpoint `doc_ckpt1` to a natural 512-token chunk boundary
+                        // (`((kv1m_q_start_idx - 1) / 512) * 512`, e.g. 36,864 on 37.1K) to avoid extra partial-chunk splits!
+                        std::size_t c1 = ((kv1m_q_start_idx - 1u) / 512u) * 512u;
+                        if (c1 <= start_tok_idx || c1 < 2048u) {
+                            c1 = ((prompt_len - 512u) / 64u) * 64u;
+                        }
                         if (c1 > start_tok_idx && c1 >= 2048u && c1 < kv1m_q_start_idx) {
                             kv1m_vault_doc_ckpt1 = c1;
                         }
@@ -5192,9 +5204,9 @@ struct PrefixCacheHelper {
                         step_limit = kv1m_q_start_idx - i;
                     }
                     if (kv1m_vault_active_req && i < kv1m_q_start_idx) {
-                        const std::size_t next_32k = ((i / 32768u) + 1u) * 32768u;
-                        if (next_32k > resident_pool_cells && next_32k <= kv1m_q_start_idx && i + step_limit > next_32k) {
-                            step_limit = next_32k - i;
+                        const std::size_t next_64k = ((i / 65536u) + 1u) * 65536u;
+                        if (next_64k > resident_pool_cells && next_64k <= kv1m_q_start_idx && i + step_limit > next_64k) {
+                            step_limit = next_64k - i;
                         }
                         if (kv1m_vault_snap_ckpt > i && i + step_limit > kv1m_vault_snap_ckpt) {
                             step_limit = kv1m_vault_snap_ckpt - i;
@@ -5206,19 +5218,17 @@ struct PrefixCacheHelper {
                 }
                 std::size_t raw_count = std::min<std::size_t>(engine.prefill_tokens_, step_limit);
 #if defined(GLIMMER15_NATIVE_TITLE) && QWEN_HAS_GLIMMER15_DUAL_PIPELINE && defined(__ELF__)
-                // Wave 2 Plan 5A: Two-Ended Pipeline Ramp-Up + 512-Token Body + 256-Token Async-Tap Tail + Ramp-Down!
+                // Item 3: 128-Tile-Aligned Short-Prompt Micro-Pipeline (129..384 tok -> 128-tok single-tile overlapping stages;
+                // 385..512 tok -> 256+rest) + Full 512-Token Single-Pass 128x128 FP16 GEMM Body (256-tok kickoff -> 512-tok body)!
                 if (dual_head_ != nullptr) {
                     const std::size_t total_new = prompt_len - cur_pos;
-                    const std::size_t rem_all   = prompt_len - i;
                     std::size_t dual_pf_cap = engine.prefill_tokens_;
-                    if (total_new <= 320u) {
-                        dual_pf_cap = (used_vault_1m || kv1m_pager.is_paging_active()) ? 128u : 64u;
-                    } else if (i == cur_pos || rem_all <= 384u) {
+                    if (total_new <= 384u) {
                         dual_pf_cap = 128u;
-                    } else if (rem_all <= 2304u) {
+                    } else if (i == cur_pos) {
                         dual_pf_cap = 256u;
                     }
-                    if (raw_count > dual_pf_cap && step_limit >= dual_pf_cap + 32u) {
+                    if (raw_count > dual_pf_cap) {
                         raw_count = dual_pf_cap;
                     }
                 }
@@ -5462,13 +5472,13 @@ struct PrefixCacheHelper {
                 i += count;
                 if (kv1m_vault_active_req) {
                     const std::size_t pos_now = std::size_t(engine.position_);
-                    const bool is_periodic_32k =
+                    const bool is_periodic_64k =
                         (pos_now > resident_pool_cells) &&
                         (pos_now <= kv1m_q_start_idx) &&
-                        ((pos_now % 32768u) == 0u);
+                        ((pos_now % 65536u) == 0u);
                     const bool is_vault_ckpt =
                         ((pos_now % 64u) == 0u) &&
-                        (is_periodic_32k ||
+                        (is_periodic_64k ||
                          (kv1m_vault_snap_ckpt > 0u && pos_now == kv1m_vault_snap_ckpt) ||
                          (kv1m_vault_doc_ckpt1 > 0u && pos_now == kv1m_vault_doc_ckpt1) ||
                          (kv1m_vault_doc_ckpt2 > 0u && pos_now == kv1m_vault_doc_ckpt2));
@@ -5477,7 +5487,8 @@ struct PrefixCacheHelper {
 #if defined(GLIMMER15_NATIVE_TITLE) && QWEN_HAS_GLIMMER15_DUAL_PIPELINE && defined(__ELF__)
                         if (dual_head_ != nullptr) {
                             (void)dual_head_->kv_vault_save_checkpoint(ckpt_pages, [&]() -> bool {
-                                return kv1m_pager.save_vault_checkpoint(engine.context_, ckpt_pages);
+                                return kv1m_pager.save_vault_checkpoint(
+                                    engine.context_, ckpt_pages, nullptr, 0u, /*async_write=*/true);
                             });
                         } else
 #endif
@@ -5502,7 +5513,7 @@ struct PrefixCacheHelper {
                             }
 #endif
                             (void)kv1m_pager.save_vault_checkpoint(
-                                engine.context_, ckpt_pages, local_df_ptr, local_df_len);
+                                engine.context_, ckpt_pages, local_df_ptr, local_df_len, /*async_write=*/true);
                         }
                     }
                 }

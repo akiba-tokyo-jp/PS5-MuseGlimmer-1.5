@@ -1,0 +1,82 @@
+// SPDX-License-Identifier: MIT
+// PS5 gfx1013 2-Wave64 (128-thread) Activation Pre-Pack & Fused Sigmoid-Gate Kernel:
+// - mode 0: Pack FP32 `X [ncols, n_cols]` -> 128x32 Tile-Swizzled FP16 (`uvec4` 4-col x K-pair)
+// - mode 1: Fuse `X * sigmoid(Gate)` -> 128x32 Tile-Swizzled FP16 (eliminates `ggml_sigmoid` + `ggml_mul` on WOG N > 64!)
+// - mode 2: Fuse `X * sigmoid(Gate)` -> Contiguous FP32 `[ncols, n_cols]` (eliminates `ggml_sigmoid` + `ggml_mul` on WOG N = 17..64!)
+#version 450
+#extension GL_EXT_control_flow_attributes : enable
+
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant) uniform Parameters {
+    uint ncols;
+    uint n_cols;
+    uint x_v4_off;
+    uint x_v4_stride;
+    uint g_v4_off;
+    uint g_v4_stride;
+    uint mode;
+} p;
+
+layout(binding = 0) readonly  buffer XBuf4    { vec4  x_v4[];     };
+layout(binding = 1) readonly  buffer GateBuf4 { vec4  g_v4[];     };
+layout(binding = 2) writeonly buffer DstUBuf4 { uvec4 dst_x_u4[]; };
+layout(binding = 2) writeonly buffer DstFBuf4 { vec4  dst_x_v4[]; };
+
+shared uint s_xh[128 * 17];
+
+void main() {
+    const uint tid = gl_LocalInvocationID.x;
+
+    if (p.mode == 2u) {
+        const uint n_v4_col = p.ncols >> 2u;
+        const uint kv4      = gl_WorkGroupID.x * 128u + tid;
+        const uint col      = gl_WorkGroupID.y;
+        if (kv4 < n_v4_col && col < p.n_cols) {
+            const vec4 xv = x_v4[p.x_v4_off + col * p.x_v4_stride + kv4];
+            const vec4 gv = g_v4[p.g_v4_off + col * p.g_v4_stride + kv4];
+            dst_x_v4[col * n_v4_col + kv4] = xv / (vec4(1.0f) + exp(-gv));
+        }
+        return;
+    }
+
+    const uint k32       = gl_WorkGroupID.x;
+    const uint wg_y      = gl_WorkGroupID.y;
+    const uint n_k32     = p.ncols >> 5u;
+    const uint b_k4      = tid & 7u;
+    const uint c16       = tid >> 3u;
+    const uint k_v4      = (k32 << 3u) + b_k4;
+    const uint wg_col0   = wg_y * 128u;
+    const bool has_gate  = (p.mode == 1u);
+
+    [[unroll]] for (uint s = 0u; s < 8u; ++s) {
+        const uint lcol = (s << 4u) + c16;
+        const uint gcol = wg_col0 + lcol;
+        vec4 xv = vec4(0.0f);
+        if (gcol < p.n_cols) {
+            xv = x_v4[p.x_v4_off + gcol * p.x_v4_stride + k_v4];
+            if (has_gate) {
+                const vec4 gv = g_v4[p.g_v4_off + gcol * p.g_v4_stride + k_v4];
+                xv = xv / (vec4(1.0f) + exp(-gv));
+            }
+            xv = clamp(xv, vec4(-65504.0f), vec4(65504.0f));
+        }
+        const uint xh_off = lcol * 17u + (b_k4 << 1u);
+        s_xh[xh_off + 0u] = packHalf2x16(xv.xy);
+        s_xh[xh_off + 1u] = packHalf2x16(xv.zw);
+    }
+    barrier();
+
+    const uint out_base = (wg_y * n_k32 + k32) * 512u;
+    [[unroll]] for (uint q = 0u; q < 4u; ++q) {
+        const uint idx = tid + (q << 7u);
+        const uint c32 = idx >> 4u;
+        const uint kp  = idx & 15u;
+        const uint c0  = c32 << 2u;
+        dst_x_u4[out_base + idx] = uvec4(
+            s_xh[(c0 + 0u) * 17u + kp],
+            s_xh[(c0 + 1u) * 17u + kp],
+            s_xh[(c0 + 2u) * 17u + kp],
+            s_xh[(c0 + 3u) * 17u + kp]);
+    }
+}

@@ -433,6 +433,11 @@
                     (void)qwen_glim_eagle1l_init(vk_be, t_out, t_embd, cand2.c_str(), avail_dir);
                 }
             }
+            if (qwen_glim_fp16_prefill_ring_init && qwen_context_get_vk_backend) {
+                if (ggml_backend_t vk_be = qwen_context_get_vk_backend(context)) {
+                    (void)qwen_glim_fp16_prefill_ring_init(vk_be, qwen_api_opt::query_available_direct_bytes());
+                }
+            }
 #endif
 #if defined(QWEN4_NATIVE_TITLE) || defined(GLIMMER15_NATIVE_TITLE)
             if (mtp_decoder.init(model, context, configured_n_ctx, configured_prefill_tokens, qwen4_mtp_speculative_enabled, qwen4_kv_q8_0)) {
@@ -841,11 +846,17 @@
                 if (qwen_glim_plan1234_stats) {
                     qwen_glim_plan1234_stats(p1234);
                 }
+                std::uint64_t fp16_disp = 0ull, fp16_x_bytes = 0ull;
+                if (qwen_glim_fp16_gemm_stats) {
+                    qwen_glim_fp16_gemm_stats(&fp16_disp, &fp16_x_bytes);
+                }
                 ex["glim_plan1234"] = {
                     {"fa_subchunks", p1234[0]},
                     {"gemm_med_64x32", p1234[1]},
                     {"lut_decode_dispatches", p1234[2]},
-                    {"lut_ready", p1234[3]}
+                    {"lut_ready", p1234[3]},
+                    {"fp16_gemm_128x128_dispatches", fp16_disp},
+                    {"fp16_x_ring_bytes", fp16_x_bytes}
                 };
                 std::uint64_t eg_st[6]{};
                 if (qwen_glim_eagle1l_stats) {
@@ -1564,12 +1575,161 @@
             static constexpr std::size_t   kTailMaxSsdPrefixSlots     = 32u;  // Wave 2 Plan 8: symmetric 32-workspace Tail NVMe SSD cache
             static constexpr std::size_t   kTailMinDirectReserveBytes = (1216u << 20); // >= 1,216 MiB free Direct RAM floor (+192 MiB above OS floor)
             static constexpr std::uint64_t kTailMaxSsdTotalBytes      = (8192ull << 20); // <= 8 GiB bounded NVMe SSD cache
-            std::vector<float>        x27_buf(std::size_t(glimmer15_dual::kDualMaxPrefill) * glimmer15_dual::kDualEmbdDim);
-            std::vector<std::uint8_t> x27_q16_buf(std::size_t(glimmer15_dual::kDualMaxPrefill) * glimmer15_dual::kDualX27Q16Bytes);
-            std::vector<std::uint8_t> tap_q8_buf(std::size_t(glimmer15_dual::kDualMaxPrefill) * glimmer15_dual::kDualTapQ8Bytes);
-            std::vector<float>        tap_f32_buf(std::size_t(kTailTapDeqSubCols) * glimmer15_dual::kDualTapFloats);
-            std::vector<float>        tap_f32_stage(std::size_t(kTailTapStageMaxCols) * glimmer15_dual::kDualTapFloats);
-            std::vector<float>        tx_logits_buf(std::size_t(glimmer15_dual::kDualMaxVerifyCols) * tail_n_vocab);
+            struct TailPrefillRxSlot {
+                std::vector<float>        x27_f32;
+                std::vector<std::uint8_t> x27_q16;
+                std::vector<std::uint8_t> tap_raw;
+            };
+            TailPrefillRxSlot pf_rx_slots[2];
+            for (int si = 0; si < 2; ++si) {
+                pf_rx_slots[si].x27_f32.resize(std::size_t(glimmer15_dual::kDualMaxPrefill) * glimmer15_dual::kDualEmbdDim);
+                pf_rx_slots[si].x27_q16.resize(std::size_t(glimmer15_dual::kDualMaxPrefill) * glimmer15_dual::kDualX27Q16Bytes);
+                pf_rx_slots[si].tap_raw.resize(std::size_t(glimmer15_dual::kDualMaxPrefill) * glimmer15_dual::kDualTapQ8Bytes);
+            }
+            auto & x27_buf     = pf_rx_slots[0].x27_f32;
+            auto & x27_q16_buf = pf_rx_slots[0].x27_q16;
+            auto & tap_q8_buf  = pf_rx_slots[0].tap_raw;
+            std::vector<float> tap_f32_buf(std::size_t(kTailTapDeqSubCols) * glimmer15_dual::kDualTapFloats);
+            std::vector<float> tap_f32_stage(std::size_t(kTailTapStageMaxCols) * glimmer15_dual::kDualTapFloats);
+            std::vector<float> tx_logits_buf(std::size_t(glimmer15_dual::kDualMaxVerifyCols) * tail_n_vocab);
+
+            struct TailPrefillPrefetchedMsg {
+                bool                              has_header            = false;
+                bool                              prefill_payload_ready = false;
+                bool                              eof_or_err            = false;
+                int                               slot_idx              = 0;
+                std::size_t                       rx_bytes_added        = 0u;
+                glimmer15_dual::DualRpcReqHeader  req{};
+            };
+
+            // Item 1B: Double-Buffered Background 1GbE Prefill Receiver + AVX2 Q16_0 Dequantizer!
+            // Overlaps Chunk `k+1`'s 65-125 ms 1GbE receive + Q16_0 dequantization 100% behind Main Tail Thread's
+            // Chunk `k` Vulkan GPU execution while keeping 100% of `llama_context` / RADV calls on Main Tail Thread.
+            struct TailPrefillRxPrefetcher {
+                std::mutex               mtx;
+                std::condition_variable  cv;
+                std::condition_variable  done_cv;
+                int                      cfd      = -1;
+                int                      slot_idx = 0;
+                TailPrefillRxSlot *      slot     = nullptr;
+                TailPrefillPrefetchedMsg result{};
+                bool                     armed    = false;
+                bool                     ready    = false;
+                bool                     stop     = false;
+                std::thread              th;
+
+                TailPrefillRxPrefetcher() {
+                    th = std::thread([this]() {
+                        for (;;) {
+                            int local_fd = -1;
+                            int local_slot_idx = 0;
+                            TailPrefillRxSlot * local_slot = nullptr;
+                            {
+                                std::unique_lock<std::mutex> lk(mtx);
+                                cv.wait(lk, [&]() { return stop || armed; });
+                                if (stop && !armed) return;
+                                local_fd       = cfd;
+                                local_slot_idx = slot_idx;
+                                local_slot     = slot;
+                            }
+
+                            TailPrefillPrefetchedMsg out{};
+                            out.slot_idx = local_slot_idx;
+                            if (local_fd < 0 || !local_slot ||
+                                !glimmer15_dual::recv_all_exact(local_fd, &out.req, sizeof(out.req)) ||
+                                out.req.magic != glimmer15_dual::kDualReqMagic) {
+                                out.eof_or_err = true;
+                            } else {
+                                out.has_header     = true;
+                                out.rx_bytes_added = sizeof(out.req) + out.req.payload_bytes;
+                                if (out.req.cmd == glimmer15_dual::kDualCmdPrefillChunk) {
+                                    const std::int32_t  pbase   = out.req.arg0;
+                                    const std::uint32_t cnt     = static_cast<std::uint32_t>(out.req.arg1);
+                                    const std::uint32_t t_off   = out.req.arg2 & 0xFFFu;
+                                    const std::uint32_t t_cnt   = (out.req.arg2 >> 12u) & 0xFFFu;
+                                    const bool          x27_q16 = (out.req.flags & glimmer15_dual::kDualPrefillFlagX27Q16) != 0u;
+                                    const bool          taps_q4 = (out.req.flags & glimmer15_dual::kDualPrefillFlagTapsQ4) != 0u;
+                                    const std::size_t   x27_wb  = x27_q16
+                                        ? (std::size_t(cnt) * glimmer15_dual::kDualX27Q16Bytes)
+                                        : (std::size_t(cnt) * glimmer15_dual::kDualEmbdDim * sizeof(float));
+                                    const std::size_t   tap_sb  = taps_q4
+                                        ? glimmer15_dual::kDualTapQ4Bytes
+                                        : glimmer15_dual::kDualTapQ8Bytes;
+                                    const std::size_t   tap_wb  = std::size_t(t_cnt) * tap_sb;
+                                    if (pbase < 0 || cnt == 0u || cnt > glimmer15_dual::kDualMaxPrefill ||
+                                        t_off + t_cnt > cnt || out.req.payload_bytes != x27_wb + tap_wb) {
+                                        out.eof_or_err = true;
+                                    } else if (x27_q16) {
+                                        if (!glimmer15_dual::recv_all_exact(local_fd, local_slot->x27_q16.data(), x27_wb) ||
+                                            (tap_wb > 0u && !glimmer15_dual::recv_all_exact(local_fd, local_slot->tap_raw.data(), tap_wb))) {
+                                            out.eof_or_err = true;
+                                        } else {
+                                            glimmer15_dual::dequantize_q16_0_span_f32(
+                                                local_slot->x27_q16.data(),
+                                                cnt * glimmer15_dual::kDualEmbdDim,
+                                                local_slot->x27_f32.data());
+                                            out.prefill_payload_ready = true;
+                                        }
+                                    } else {
+                                        if (!glimmer15_dual::recv_all_exact(local_fd, local_slot->x27_f32.data(), x27_wb) ||
+                                            (tap_wb > 0u && !glimmer15_dual::recv_all_exact(local_fd, local_slot->tap_raw.data(), tap_wb))) {
+                                            out.eof_or_err = true;
+                                        } else {
+                                            out.prefill_payload_ready = true;
+                                        }
+                                    }
+                                }
+                            }
+
+                            {
+                                std::lock_guard<std::mutex> lk(mtx);
+                                result = out;
+                                armed  = false;
+                                ready  = true;
+                            }
+                            done_cv.notify_one();
+                        }
+                    });
+                }
+                ~TailPrefillRxPrefetcher() {
+                    {
+                        std::lock_guard<std::mutex> lk(mtx);
+                        stop = true;
+                    }
+                    cv.notify_one();
+                    if (th.joinable()) th.join();
+                }
+                void start_prefetch(int fd, int next_slot_idx, TailPrefillRxSlot * dst_slot) {
+                    {
+                        std::unique_lock<std::mutex> lk(mtx);
+                        done_cv.wait(lk, [&]() { return !armed; });
+                        cfd      = fd;
+                        slot_idx = next_slot_idx;
+                        slot     = dst_slot;
+                        result   = {};
+                        ready    = false;
+                        armed    = true;
+                    }
+                    cv.notify_one();
+                }
+                bool consume_if_active(TailPrefillPrefetchedMsg & out) {
+                    std::unique_lock<std::mutex> lk(mtx);
+                    if (!armed && !ready) return false;
+                    done_cv.wait(lk, [&]() { return !armed; });
+                    out    = result;
+                    result = {};
+                    ready  = false;
+                    return true;
+                }
+                void wait_and_reset() noexcept {
+                    std::unique_lock<std::mutex> lk(mtx);
+                    done_cv.wait(lk, [&]() { return !armed; });
+                    result = {};
+                    ready  = false;
+                    cfd    = -1;
+                    slot   = nullptr;
+                }
+            } tail_rx_prefetcher;
 
             struct TailPrefillDeqWorker {
                 std::mutex              mtx;
@@ -1952,14 +2112,36 @@
                 }
                 glimmer15_dual::configure_pipeline_socket(cfd);
                 glimmer15_dual::active_tail_rpc_cfd().store(cfd, std::memory_order_release);
+                struct TailConnPrefetchCleanup {
+                    int                       fd;
+                    TailPrefillRxPrefetcher & pf;
+                    void abort_and_wait() noexcept {
+                        if (fd >= 0) {
+                            (void)::shutdown(fd, SHUT_RDWR);
+                        }
+                        pf.wait_and_reset();
+                    }
+                    ~TailConnPrefetchCleanup() {
+                        abort_and_wait();
+                    }
+                } conn_pf_cleanup{ cfd, tail_rx_prefetcher };
 
                 for (;;) {
+                    TailPrefillPrefetchedMsg prefetched_msg{};
                     glimmer15_dual::DualRpcReqHeader req{};
-                    if (!glimmer15_dual::recv_all_exact(cfd, &req, sizeof(req)) ||
-                        req.magic != glimmer15_dual::kDualReqMagic) {
-                        break;
+                    if (tail_rx_prefetcher.consume_if_active(prefetched_msg)) {
+                        if (prefetched_msg.eof_or_err || !prefetched_msg.has_header) {
+                            break;
+                        }
+                        req = prefetched_msg.req;
+                        tail_rpc_bytes_rx.fetch_add(prefetched_msg.rx_bytes_added, std::memory_order_relaxed);
+                    } else {
+                        if (!glimmer15_dual::recv_all_exact(cfd, &req, sizeof(req)) ||
+                            req.magic != glimmer15_dual::kDualReqMagic) {
+                            break;
+                        }
+                        tail_rpc_bytes_rx.fetch_add(sizeof(req) + req.payload_bytes, std::memory_order_relaxed);
                     }
-                    tail_rpc_bytes_rx.fetch_add(sizeof(req) + req.payload_bytes, std::memory_order_relaxed);
 
                     try {
                         if (req.cmd == glimmer15_dual::kDualCmdPingStatus) {
@@ -2419,7 +2601,7 @@
                                         }
                                     }
                                     if (!glimmer15::glimmer15_tiered_kv_1m().save_vault_checkpoint(
-                                            context, ckpt_pages, df_ptr, df_len)) {
+                                            context, ckpt_pages, df_ptr, df_len, /*async_write=*/true)) {
                                         status = glimmer15_dual::kDualStatusMiss;
                                     }
                                 } else {
@@ -2498,42 +2680,63 @@
                                 ~TailDeqJoinGuard() { w.wait(); }
                             } deq_join_guard{ tail_deq_worker };
 
-                            if (pf_x27_q16) {
-                                if (!glimmer15_dual::recv_all_exact(cfd, x27_q16_buf.data(), x27_wire_bytes)) break;
-                                if (tap_bytes > 0u) {
-                                    // Stage 3A (Plan 9): Overlap x27 Q16_0 dequantization with 1GbE recv of tap_bytes!
-                                    tail_deq_worker.run_async([&]() {
-                                        glimmer15_dual::dequantize_q16_0_span_f32(
-                                            x27_q16_buf.data(), count * glimmer15_dual::kDualEmbdDim, x27_buf.data());
-                                    });
-                                    const bool rx_taps_ok = glimmer15_dual::recv_all_exact(cfd, tap_q8_buf.data(), tap_bytes);
-                                    tail_deq_worker.wait();
-                                    if (!rx_taps_ok) break;
-                                } else if (count >= 16u) {
-                                    const std::uint32_t c_half = count >> 1u;
-                                    tail_deq_worker.run_async([&, c_half]() {
-                                        glimmer15_dual::dequantize_q16_0_span_f32(
-                                            x27_q16_buf.data(), c_half * glimmer15_dual::kDualEmbdDim, x27_buf.data());
-                                    });
-                                    glimmer15_dual::dequantize_q16_0_span_f32(
-                                        x27_q16_buf.data() + std::size_t(c_half) * glimmer15_dual::kDualX27Q16Bytes,
-                                        (count - c_half) * glimmer15_dual::kDualEmbdDim,
-                                        x27_buf.data() + std::size_t(c_half) * glimmer15_dual::kDualEmbdDim);
-                                    tail_deq_worker.wait();
-                                } else {
-                                    glimmer15_dual::dequantize_q16_0_span_f32(
-                                        x27_q16_buf.data(), count * glimmer15_dual::kDualEmbdDim, x27_buf.data());
-                                }
+                            int cur_pf_slot = 0;
+                            if (prefetched_msg.prefill_payload_ready) {
+                                cur_pf_slot = prefetched_msg.slot_idx;
                             } else {
-                                if (!glimmer15_dual::recv_all_exact(cfd, x27_buf.data(), x27_wire_bytes)) break;
-                                if (tap_bytes > 0u && !glimmer15_dual::recv_all_exact(cfd, tap_q8_buf.data(), tap_bytes)) break;
+                                auto & s0 = pf_rx_slots[0];
+                                if (pf_x27_q16) {
+                                    if (!glimmer15_dual::recv_all_exact(cfd, s0.x27_q16.data(), x27_wire_bytes)) break;
+                                    if (tap_bytes > 0u) {
+                                        tail_deq_worker.run_async([&]() {
+                                            glimmer15_dual::dequantize_q16_0_span_f32(
+                                                s0.x27_q16.data(), count * glimmer15_dual::kDualEmbdDim, s0.x27_f32.data());
+                                        });
+                                        const bool rx_taps_ok = glimmer15_dual::recv_all_exact(cfd, s0.tap_raw.data(), tap_bytes);
+                                        tail_deq_worker.wait();
+                                        if (!rx_taps_ok) break;
+                                    } else if (count >= 16u) {
+                                        const std::uint32_t c_half = count >> 1u;
+                                        tail_deq_worker.run_async([&, c_half]() {
+                                            glimmer15_dual::dequantize_q16_0_span_f32(
+                                                s0.x27_q16.data(), c_half * glimmer15_dual::kDualEmbdDim, s0.x27_f32.data());
+                                        });
+                                        glimmer15_dual::dequantize_q16_0_span_f32(
+                                            s0.x27_q16.data() + std::size_t(c_half) * glimmer15_dual::kDualX27Q16Bytes,
+                                            (count - c_half) * glimmer15_dual::kDualEmbdDim,
+                                            s0.x27_f32.data() + std::size_t(c_half) * glimmer15_dual::kDualEmbdDim);
+                                        tail_deq_worker.wait();
+                                    } else {
+                                        glimmer15_dual::dequantize_q16_0_span_f32(
+                                            s0.x27_q16.data(), count * glimmer15_dual::kDualEmbdDim, s0.x27_f32.data());
+                                    }
+                                } else {
+                                    if (!glimmer15_dual::recv_all_exact(cfd, s0.x27_f32.data(), x27_wire_bytes)) break;
+                                    if (tap_bytes > 0u && !glimmer15_dual::recv_all_exact(cfd, s0.tap_raw.data(), tap_bytes)) break;
+                                }
                             }
+                            auto & cur_pf = pf_rx_slots[cur_pf_slot];
 
                             const bool is_final_chunk    = (req.flags & glimmer15_dual::kDualPrefillFlagFinalChunk) != 0u;
                             const bool need_full_logits  = (req.flags & glimmer15_dual::kDualPrefillFlagFullLogits) != 0u;
                             const bool pf_compact_sample = (!need_full_logits && ((req.flags & glimmer15_dual::kDualPrefillFlagCompactSample) != 0u));
                             const bool save_live_swa     = (req.flags & glimmer15_dual::kDualPrefillFlagSaveLiveSwa) != 0u;
                             const bool want_dflash       = (req.flags & glimmer15_dual::kDualPrefillFlagWantDflash) != 0u;
+
+                            // Item 1B: On non-final chunks, immediately ACK Head (`16 B`) and arm `tail_rx_prefetcher`
+                            // into `pf_rx_slots[cur_pf_slot ^ 1]` BEFORE starting Tail's 24-layer GPU pass so Head streams
+                            // Chunk `k+1` over 1GbE + Tail CPU dequantizes Chunk `k+1` concurrently with Tail GPU Chunk `k`!
+                            if (!is_final_chunk) {
+                                glimmer15_dual::DualRpcRespHeader early_resp{};
+                                early_resp.magic  = glimmer15_dual::kDualRespMagic;
+                                early_resp.cmd    = req.cmd;
+                                early_resp.status = glimmer15_dual::kDualStatusOk;
+                                early_resp.seq_no = req.seq_no;
+                                if (!glimmer15_dual::send_all_exact(cfd, &early_resp, sizeof(early_resp))) break;
+                                tail_rpc_bytes_tx.fetch_add(sizeof(early_resp), std::memory_order_relaxed);
+                                const int next_pf_slot = cur_pf_slot ^ 1;
+                                tail_rx_prefetcher.start_prefetch(cfd, next_pf_slot, &pf_rx_slots[next_pf_slot]);
+                            }
 
                             if (is_final_chunk) {
                                 tail_req_df_steps = 0u;
@@ -2585,7 +2788,7 @@
                             llama_batch_ext_clear(tail_batch);
                             for (std::uint32_t i = 0u; i < count; ++i) {
                                 const llama_embd embd_i{
-                                    x27_buf.data() + std::size_t(i) * glimmer15_dual::kDualEmbdDim,
+                                    cur_pf.x27_f32.data() + std::size_t(i) * glimmer15_dual::kDualEmbdDim,
                                     1u,
                                     glimmer15_dual::kDualEmbdDim
                                 };
@@ -2606,9 +2809,9 @@
                                 // Stage 3A (Plan 9): Hide 100% of 3x6656 Q4_0/Q8_0 tap dequantization behind Tail's 24-layer GPU pass!
                                 tail_deq_worker.run_async([&]() {
                                     if (pf_taps_q4) {
-                                        glimmer15_dual::dequantize_taps_3x6656_q4_0(tap_q8_buf.data(), tap_count, tap_f32_stage.data());
+                                        glimmer15_dual::dequantize_taps_3x6656_q4_0(cur_pf.tap_raw.data(), tap_count, tap_f32_stage.data());
                                     } else {
-                                        glimmer15_dual::dequantize_taps_3x6656_q8_0(tap_q8_buf.data(), tap_count, tap_f32_stage.data());
+                                        glimmer15_dual::dequantize_taps_3x6656_q8_0(cur_pf.tap_raw.data(), tap_count, tap_f32_stage.data());
                                     }
                                 });
                             }
@@ -2682,12 +2885,12 @@
                                         const std::uint32_t tm = std::min<std::uint32_t>(kTailTapDeqSubCols, tap_count - toff);
                                         if (pf_taps_q4) {
                                             glimmer15_dual::dequantize_taps_3x6656_q4_0(
-                                                tap_q8_buf.data() + std::size_t(toff) * glimmer15_dual::kDualTapQ4Bytes,
+                                                cur_pf.tap_raw.data() + std::size_t(toff) * glimmer15_dual::kDualTapQ4Bytes,
                                                 tm,
                                                 tap_f32_buf.data());
                                         } else {
                                             glimmer15_dual::dequantize_taps_3x6656_q8_0(
-                                                tap_q8_buf.data() + std::size_t(toff) * glimmer15_dual::kDualTapQ8Bytes,
+                                                cur_pf.tap_raw.data() + std::size_t(toff) * glimmer15_dual::kDualTapQ8Bytes,
                                                 tm,
                                                 tap_f32_buf.data());
                                         }
@@ -2702,13 +2905,6 @@
                             tail_rpc_prefill_chunks.fetch_add(1u, std::memory_order_relaxed);
 
                             if (!is_final_chunk) {
-                                glimmer15_dual::DualRpcRespHeader resp{};
-                                resp.magic  = glimmer15_dual::kDualRespMagic;
-                                resp.cmd    = req.cmd;
-                                resp.status = glimmer15_dual::kDualStatusOk;
-                                resp.seq_no = req.seq_no;
-                                if (!glimmer15_dual::send_all_exact(cfd, &resp, sizeof(resp))) break;
-                                tail_rpc_bytes_tx.fetch_add(sizeof(resp), std::memory_order_relaxed);
                                 continue;
                             }
 
@@ -4124,11 +4320,13 @@
 
                         break;
                     } catch (...) {
+                        conn_pf_cleanup.abort_and_wait();
                         drv_epoch.retain();
                         glimmer15_dual::close_active_tail_rpc_cfd_on_fault();
                         throw;
                     }
                 }
+                conn_pf_cleanup.abort_and_wait();
                 if (drv_epoch.active) {
                     try {
                         qwen_app_complete_predictive_expert();

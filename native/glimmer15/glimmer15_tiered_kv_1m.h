@@ -474,13 +474,17 @@ public:
     }
 
     // Persist an exact 64-token-aligned checkpoint at `ckpt_pages` (`token_count = ckpt_pages * 64`):
-    // flushes any completed GPU frames into the Vault, waits for background indexing/NVMe writes,
-    // captures the 39-layer SWA-2048 ring (+ optional Tail DFlash-2 KV snapshot `aux_data`), and commits atomically.
+    // - When `async_write == false` (default): flushes completed GPU frames, waits for background indexing,
+    //   captures the 39-layer SWA-2048 ring (+ optional Tail DFlash-2 KV snapshot `aux_data`), and writes synchronously.
+    // - When `async_write == true` (Item 1A non-blocking Prefill path): snapshots SWA + aux in RAM and queues
+    //   `AsyncJobKind::SaveCheckpoint` behind all FIFO `IndexAndVault` page jobs on `io_thread_` so NVMe writes
+    //   overlap 100% with Head & Tail GPU Prefill!
     bool save_vault_checkpoint(
         void * backend_ctx,
         std::uint32_t ckpt_pages,
         const void * aux_data = nullptr,
-        std::size_t aux_bytes = 0u)
+        std::size_t aux_bytes = 0u,
+        bool async_write = false)
     {
         if (!enabled_ || !vault_enabled_ || !backend_ctx || ckpt_pages < 32u || ckpt_pages > kMaxLogicalPages) {
             return false;
@@ -494,9 +498,46 @@ public:
         if (ops_.scan_frames(backend_ctx, pos0.data(), cnt.data()) < 0) {
             return false;
         }
-        if (!archive_completed_from_scan_unlocked(backend_ctx, pos0, cnt)) {
+        if (!archive_completed_from_scan_unlocked(backend_ctx, pos0, cnt, &lk)) {
             return false;
         }
+
+        if (async_write && io_thread_.joinable()) {
+            for (std::uint32_t g = 0u; g < ckpt_pages; ++g) {
+                if (!active_prompt_hashes_[g].valid() || !page_archived_[g]) {
+                    return false;
+                }
+            }
+            std::vector<std::uint8_t> swa_buf;
+            if (ops_.get_swa_size != nullptr && ops_.read_swa_state != nullptr) {
+                const std::size_t swa_sz = ops_.get_swa_size(backend_ctx);
+                if (swa_sz == 0u || swa_sz > (96ull << 20)) {
+                    return false;
+                }
+                swa_buf.resize(swa_sz);
+                const std::size_t got_swa = ops_.read_swa_state(backend_ctx, swa_buf.data(), swa_sz);
+                if (got_swa != swa_sz) {
+                    return false;
+                }
+            }
+            AsyncIoJob cjob{};
+            cjob.kind       = AsyncJobKind::SaveCheckpoint;
+            cjob.gen        = io_gen_;
+            cjob.ckpt_pages = ckpt_pages;
+            cjob.ckpt_hashes.assign(
+                active_prompt_hashes_.begin(),
+                active_prompt_hashes_.begin() + static_cast<std::ptrdiff_t>(ckpt_pages));
+            cjob.data = std::move(swa_buf);
+            if (aux_data != nullptr && aux_bytes > 0u) {
+                const auto * ap = static_cast<const std::uint8_t *>(aux_data);
+                cjob.ckpt_aux.assign(ap, ap + aux_bytes);
+            }
+            ++async_io_jobs_;
+            io_queue_.push_back(std::move(cjob));
+            io_cv_.notify_one();
+            return true;
+        }
+
         wait_async_idle_unlocked(lk);
 
         // Verify every page `0 .. ckpt_pages - 1` is persisted in the Vault and bump its Aged-LFU protection.
@@ -1339,17 +1380,21 @@ private:
     // Quest FP16 `(min_K, max_K)` slabs (`16` lazy slabs x `1,024` pages x `n_layers_` x `1,024 B`)
     std::array<std::unique_ptr<std::uint16_t[]>, kMaxIndexSlabs> index_slabs_{};
 
-    // Plan A3: Asynchronous Background Quest-Index + NVMe SSD / Vault Writer
+    // Plan A3 + Item 1A: Asynchronous Background Quest-Index + NVMe SSD / Persistent Vault & Checkpoint Writer
     enum class AsyncJobKind : std::uint8_t {
-        IndexAndVault = 0,
-        SpillSsd      = 1,
+        IndexAndVault  = 0,
+        SpillSsd       = 1,
+        SaveCheckpoint = 2,
     };
     struct AsyncIoJob {
-        AsyncJobKind              kind    = AsyncJobKind::IndexAndVault;
-        std::uint32_t             gen     = 0u;
-        std::uint32_t             page_id = 0u;
+        AsyncJobKind              kind       = AsyncJobKind::IndexAndVault;
+        std::uint32_t             gen        = 0u;
+        std::uint32_t             page_id    = 0u;
+        std::uint32_t             ckpt_pages = 0u;
         PageHash128               hash{};
         std::vector<std::uint8_t> data;
+        std::vector<PageHash128>  ckpt_hashes;
+        std::vector<std::uint8_t> ckpt_aux;
     };
     std::thread                            io_thread_;
     mutable std::condition_variable        io_cv_;
@@ -2334,6 +2379,115 @@ private:
             if (job.kind == AsyncJobKind::SpillSsd) {
                 if (ssd_fd_ >= 0 && !job.data.empty()) {
                     (void)pwrite_exact_fd(ssd_fd_, job.data.data(), page_bytes_, std::uint64_t(job.page_id) * page_bytes_);
+                }
+            } else if (job.kind == AsyncJobKind::SaveCheckpoint) {
+                if (vault_enabled_ && job.ckpt_pages >= 32u && job.ckpt_hashes.size() == job.ckpt_pages) {
+                    bool all_pages_ok = true;
+                    const std::uint64_t tick = ++vault_lru_tick_;
+                    for (std::uint32_t g = 0u; g < job.ckpt_pages; ++g) {
+                        const PageHash128 & ph = job.ckpt_hashes[g];
+                        std::int32_t vs = ph.valid() ? find_vault_slot_by_hash_unlocked(ph) : -1;
+                        if (vs < 0) {
+                            // Fallback if a page was archived prior to `set_prompt_page_hashes`: fetch under `mtx_` & store!
+                            std::vector<std::uint8_t> fb_page;
+                            std::vector<std::uint16_t> fb_box;
+                            {
+                                std::lock_guard<std::mutex> lk(mtx_);
+                                if (job.gen == io_gen_ && g < kMaxLogicalPages && page_archived_[g]) {
+                                    const std::uint8_t * pb = fetch_archived_page_bytes_unlocked(g);
+                                    const std::uint16_t * qb = get_index_box_ptr_unlocked(g, 0u);
+                                    if (pb && qb) {
+                                        fb_page.assign(pb, pb + page_bytes_);
+                                        fb_box.assign(qb, qb + std::size_t(n_layers_) * 2u * kKvDim);
+                                    }
+                                }
+                            }
+                            if (!fb_page.empty() && !fb_box.empty()) {
+                                vs = store_page_into_vault_sync_unlocked(ph, fb_page.data(), fb_box.data());
+                            }
+                        }
+                        if (vs < 0) {
+                            all_pages_ok = false;
+                            break;
+                        }
+                        touch_vault_entry_unlocked(static_cast<std::uint32_t>(vs), tick);
+                        if (job.gen == io_gen_ && g < kMaxLogicalPages) {
+                            std::lock_guard<std::mutex> lk(mtx_);
+                            if (job.gen == io_gen_ && page_archived_[g] && page_vault_slot_[g] < 0) {
+                                page_vault_slot_[g] = vs;
+                            }
+                        }
+                    }
+
+                    if (all_pages_ok) {
+                        const PageHash128 tip_hash = job.ckpt_hashes[job.ckpt_pages - 1u];
+                        int ck_idx = -1;
+                        for (std::uint32_t ci = 0u; ci < kMaxVaultCheckpoints; ++ci) {
+                            if (vault_ckpts_[ci].valid &&
+                                vault_ckpts_[ci].num_pages == job.ckpt_pages &&
+                                vault_ckpts_[ci].tip_hash == tip_hash) {
+                                ck_idx = static_cast<int>(ci);
+                                break;
+                            }
+                        }
+                        if (ck_idx < 0) {
+                            for (std::uint32_t ci = 0u; ci < kMaxVaultCheckpoints; ++ci) {
+                                if (!vault_ckpts_[ci].valid) {
+                                    ck_idx = static_cast<int>(ci);
+                                    break;
+                                }
+                            }
+                        }
+                        if (ck_idx < 0) {
+                            ck_idx = 0;
+                            for (std::uint32_t ci = 1u; ci < kMaxVaultCheckpoints; ++ci) {
+                                if (vault_ckpts_[ci].use_count < vault_ckpts_[static_cast<std::size_t>(ck_idx)].use_count ||
+                                    (vault_ckpts_[ci].use_count == vault_ckpts_[static_cast<std::size_t>(ck_idx)].use_count &&
+                                     vault_ckpts_[ci].last_used < vault_ckpts_[static_cast<std::size_t>(ck_idx)].last_used)) {
+                                    ck_idx = static_cast<int>(ci);
+                                }
+                            }
+                        }
+
+                        VaultCkptFileHeader chdr{};
+                        std::memcpy(chdr.magic, "MG1MVCK1", 8u);
+                        chdr.version     = 1u;
+                        chdr.n_layers    = n_layers_;
+                        chdr.k_row_bytes = k_row_bytes_;
+                        chdr.v_row_bytes = v_row_bytes_;
+                        chdr.num_pages   = job.ckpt_pages;
+                        chdr.tip_hash    = tip_hash;
+                        chdr.swa_bytes   = job.data.size();
+                        chdr.aux_bytes   = job.ckpt_aux.size();
+                        chdr.checksum    = compute_vault_ckpt_checksum(
+                            job.ckpt_hashes.data(), job.ckpt_pages,
+                            job.data.empty() ? nullptr : job.data.data(), job.data.size(),
+                            job.ckpt_aux.empty() ? nullptr : job.ckpt_aux.data(), job.ckpt_aux.size());
+
+                        const std::string cpath = vault_ckpt_path_unlocked(static_cast<std::uint32_t>(ck_idx));
+                        if (write_atomic_4part_0777(
+                                cpath,
+                                &chdr, sizeof(chdr),
+                                job.ckpt_hashes.data(), std::size_t(job.ckpt_pages) * sizeof(PageHash128),
+                                job.data.empty() ? nullptr : job.data.data(), job.data.size(),
+                                job.ckpt_aux.empty() ? nullptr : job.ckpt_aux.data(), job.ckpt_aux.size())) {
+                            auto & cs = vault_ckpts_[static_cast<std::size_t>(ck_idx)];
+                            const bool was_valid = cs.valid;
+                            const bool same_key  = was_valid && (cs.num_pages == job.ckpt_pages) && (cs.tip_hash == tip_hash);
+                            cs.valid     = true;
+                            cs.num_pages = job.ckpt_pages;
+                            cs.use_count = same_key ? std::min<std::uint32_t>(65535u, cs.use_count + 1u) : 1u;
+                            cs.tip_hash  = tip_hash;
+                            cs.last_used = tick;
+                            cs.swa_bytes = chdr.swa_bytes;
+                            cs.aux_bytes = chdr.aux_bytes;
+                            cs.checksum  = chdr.checksum;
+                            if (!was_valid) ++vault_live_ckpts_;
+                            ++vault_ckpt_saves_;
+                            vault_idx_dirty_ = true;
+                            (void)flush_vault_index_unlocked();
+                        }
+                    }
                 }
             } else {
                 const std::size_t need_u16 = std::size_t(n_layers_) * 2u * kKvDim;

@@ -50,8 +50,12 @@ class Glimmer15Phase5FusionAndSpeculativeTest(unittest.TestCase):
             self.assertTrue(hdr.is_file())
             hdr_txt = hdr.read_text(encoding="utf-8")
             spv_files = sorted((out_dir / "ps5_gdn_shaders").glob("qwen_ps5_glim_*.spv"))
-            self.assertEqual(len(spv_files), 110)
+            self.assertEqual(len(spv_files), 114)
             for req_sym in (
+                "qwen_ps5_glim_pack_x_fp16_spv",
+                "qwen_ps5_glim_gemm_fp16_128x128_spv",
+                "qwen_ps5_glim_qkvg_gemm_fp16_128x128_spv",
+                "qwen_ps5_glim_fgu_gemm_fp16_128x128_spv",
                 "qwen_ps5_glim_qkvg_gemm_iq4_xs_spv",
                 "qwen_ps5_glim_qkvg_gemm_m_iq4_xs_spv",
                 "qwen_ps5_glim_fgu_gemm_iq4_xs_spv",
@@ -770,7 +774,7 @@ class Glimmer15Phase5FusionAndSpeculativeTest(unittest.TestCase):
         self.assertIn("qwen_glim_dflash2_export_kv_snapshot", df2_text)
         self.assertIn("qwen_glim_dflash2_import_kv_snapshot", df2_text)
         self.assertIn("use_gemm_d = (use_gemm && n_cols <= 16u)", hooks_text)
-        self.assertIn("use_gemm_m = (use_gemm && !use_gemm_d && n_cols <= 48u)", hooks_text)
+        self.assertIn("use_gemm_m = (use_gemm && !use_gemm_d && n_cols <= 32u)", hooks_text)
         self.assertIn("glim_mmv_iq3_xxs_c8", df2_text)
         self.assertIn("glim_fgu_iq4_xs_c4", df2_text)
         self.assertIn("#if !defined(GLIMMER15_NATIVE_TITLE)\n                if (raw_count > chunk)", optim_text)
@@ -2181,6 +2185,288 @@ class Glimmer15Phase5FusionAndSpeculativeTest(unittest.TestCase):
             )
             rc = subprocess.run(
                 [cxx, "-std=c++20", "-O2", "-mavx2", "-mf16c", "-pthread", f"-I{ROOT / 'native/app'}", str(src), "-o", str(exe)],
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(rc.returncode, 0, rc.stderr)
+            rr = subprocess.run([str(exe)], capture_output=True, text=True)
+            self.assertEqual(rr.returncode, 0, rr.stderr)
+
+    def test_prefill_items_1_to_3_fp16_128x128_gemm_parity_and_tail_rx_prefetch_contracts(self) -> None:
+        optim_text = (ROOT / "native/app/qwen_api_optim.h").read_text(encoding="utf-8")
+        tail_text = (ROOT / "native/app/qwen_api_tail.inc").read_text(encoding="utf-8")
+        hooks_text = (ROOT / "native/app/qwen_vk_fused_hooks.inc").read_text(encoding="utf-8")
+        glim_build_text = (ROOT / "tools/build_glimmer15_openai_server.py").read_text(encoding="utf-8")
+
+        # Item 1A + 1B: Non-blocking Vault checkpoint save + 64K periodic + double-buffered Tail 1GbE RX prefetcher
+        self.assertIn("/*async_write=*/true", optim_text)
+        self.assertIn("/*async_write=*/true", tail_text)
+        self.assertIn("struct TailPrefillRxPrefetcher", tail_text)
+        self.assertIn("tail_rx_prefetcher.start_prefetch", tail_text)
+        self.assertIn("is_periodic_64k", optim_text)
+
+        # Item 2: Single-Pass Asymmetric-Wave 128x128 FP16 GEMM + 20 MiB GL2 X_fp16 ring + fused WOG across N <= 512
+        self.assertIn("kQwenGlimFp16XBufBytes", hooks_text)
+        self.assertIn("glim_qkvg_gemm_fp16_128x128", hooks_text)
+        self.assertIn("glim_fgu_gemm_fp16_128x128", hooks_text)
+        self.assertIn("qwen_glim_fp16_prefill_ring_init", tail_text)
+        self.assertIn("cur->ne[1] <= 512", glim_build_text)
+
+        # Item 3: Balanced 2-Stage Short-Prompt Micro-Pipeline & < 512-tok mid-prefill slot skip
+        self.assertIn("if (dual_head_ != nullptr && snap_pos < 512u)", optim_text)
+        self.assertNotIn("else if (rem_all <= 2304u)", optim_text)
+
+        # Exact C++20 host parity check of SOA4 IQ4_XS -> unpack_fp16 (with row4_off) + pack_x_fp16 (gated WOG) + gemm_fp16_128x128
+        cxx = shutil.which("clang++") or shutil.which("g++")
+        _, ls = _load_paths()
+        if not cxx or ls is None:
+            return
+
+        hooks_s = hooks_text.index("struct QwenRawBlockIQ4XS")
+        hooks_e = hooks_text.index("static void qwen_transpose_iq2_xs_4rows")
+        iq4_struct_cpp = hooks_text[hooks_s:hooks_e]
+        tr_s = hooks_text.index("static void qwen_transpose_iq4_xs_4rows")
+        tr_e = hooks_text.index("} // namespace\n\nextern \"C\" __attribute__((visibility(\"default\"))) void qwen_vk_transpose_tensors_soa4")
+        iq4_tr_cpp = hooks_text[tr_s:tr_e]
+
+        with tempfile.TemporaryDirectory() as td:
+            src = Path(td) / "fp16_gemm_128_parity.cpp"
+            exe = Path(td) / "fp16_gemm_128_parity"
+            src.write_text(
+                f"""
+                #define GGML_COMMON_IMPL_C
+                #define GGML_COMMON_DECL_C
+                #include "ggml-common.h"
+                #include <immintrin.h>
+                #include <cassert>
+                #include <cmath>
+                #include <cstdint>
+                #include <cstring>
+                #include <random>
+                #include <vector>
+
+                {iq4_struct_cpp}
+                {iq4_tr_cpp}
+
+                static inline uint16_t f32_to_f16(float f) {{
+                    return static_cast<uint16_t>(_cvtss_sh(f, _MM_FROUND_TO_NEAREST_INT));
+                }}
+                static inline float f16_to_f32(uint16_t h) {{
+                    return _cvtsh_ss(h);
+                }}
+
+                // Exact host mirror of `ps5_glim_unpack_fp16.comp` (mode 0 with row4_off) + `ps5_glim_pack_x_fp16.comp` (mode 1 gated)
+                // + `ps5_glim_gemm_fp16_128x128.comp` (mode 0 with d_off = row_off)!
+                int main() {{
+                    constexpr uint32_t K = 512u;       // 2 IQ4_XS superblocks, n_k32 = 16
+                    constexpr uint32_t M = 384u;       // 3 x 128-row blocks, tested in 2 slices (256 + 128) via row4_off!
+                    constexpr uint32_t N = 160u;       // > 128 cols (2 x 128-col blocks with tail boundary at 160!)
+                    constexpr uint32_t n_pairs = K >> 9u;
+                    constexpr uint32_t n_k32   = K >> 5u;
+
+                    std::mt19937 rng(20261229u);
+                    std::uniform_int_distribution<int> qdist(0, 255);
+                    std::uniform_int_distribution<int> sdist(4, 58);
+                    std::normal_distribution<float> xdist(0.0f, 0.45f);
+
+                    std::vector<QwenRawBlockIQ4XS> raw_w(M * (K / 256u));
+                    std::vector<float> ref_w(M * K, 0.0f);
+                    for (uint32_t r = 0; r < M; ++r) {{
+                        for (uint32_t b = 0; b < K / 256u; ++b) {{
+                            auto & blk = raw_w[r * (K / 256u) + b];
+                            const float d = 0.00045f + 0.00003f * float((r + b) % 17);
+                            blk.d = f32_to_f16(d);
+                            const float df = f16_to_f32(blk.d);
+                            blk.scales_h = 0u;
+                            std::memset(blk.scales_l, 0, sizeof(blk.scales_l));
+                            for (uint32_t ib = 0; ib < 8u; ++ib) {{
+                                const uint32_t sc6 = static_cast<uint32_t>(sdist(rng)) & 63u;
+                                blk.scales_l[ib >> 1u] |= static_cast<uint8_t>((sc6 & 0xFu) << (4u * (ib & 1u)));
+                                blk.scales_h |= static_cast<uint16_t>(((sc6 >> 4u) & 3u) << (2u * ib));
+                                const float db = df * float(int(sc6) - 32);
+                                for (uint32_t j = 0; j < 16u; ++j) {{
+                                    const uint8_t qb = static_cast<uint8_t>(qdist(rng));
+                                    blk.qs[ib * 16u + j] = qb;
+                                    ref_w[r * K + b * 256u + ib * 32u + j]       = db * float(kvalues_iq4nl[qb & 0xFu]);
+                                    ref_w[r * K + b * 256u + ib * 32u + 16u + j] = db * float(kvalues_iq4nl[qb >> 4u]);
+                                }}
+                            }}
+                        }}
+                    }}
+
+                    std::vector<uint8_t> soa4(M * (K / 256u) * sizeof(QwenRawBlockIQ4XS));
+                    for (uint32_t r4 = 0; r4 < M / 4u; ++r4) {{
+                        qwen_transpose_iq4_xs_4rows(
+                            reinterpret_cast<const uint8_t *>(&raw_w[r4 * 4u * (K / 256u)]),
+                            soa4.data() + r4 * 4u * (K / 256u) * sizeof(QwenRawBlockIQ4XS),
+                            K / 256u);
+                    }}
+
+                    std::vector<float> X(N * K), Gate(N * K), X_gated(N * K);
+                    for (size_t i = 0; i < X.size(); ++i) {{
+                        X[i] = xdist(rng);
+                        Gate[i] = xdist(rng) * 1.5f;
+                        X_gated[i] = X[i] / (1.0f + std::exp(-Gate[i]));
+                    }}
+
+                    // Exact mirror of `ps5_glim_pack_x_fp16.comp` (mode 1 gated): `kp = 0..15` holds `(k = 2*kp, 2*kp + 1)` for 4 cols `c0 + 0..3`
+                    const uint32_t n_wg_y = (N + 127u) >> 7u;
+                    std::vector<uint16_t> x_tile(size_t(n_wg_y) * n_k32 * 512u * 8u, 0u);
+                    for (uint32_t wg_y = 0; wg_y < n_wg_y; ++wg_y) {{
+                        for (uint32_t k32 = 0; k32 < n_k32; ++k32) {{
+                            for (uint32_t c32 = 0; c32 < 32u; ++c32) {{
+                                const uint32_t c0 = wg_y * 128u + (c32 << 2u);
+                                for (uint32_t kp = 0; kp < 16u; ++kp) {{
+                                    uint16_t * dst8 = &x_tile[((wg_y * n_k32 + k32) * 512u + (c32 << 4u) + kp) * 8u];
+                                    const uint32_t k0 = (k32 << 5u) + (kp << 1u);
+                                    for (uint32_t r = 0; r < 4u; ++r) {{
+                                        if (c0 + r < N) {{
+                                            const float xv0 = X[(c0 + r) * K + k0 + 0u];
+                                            const float gv0 = Gate[(c0 + r) * K + k0 + 0u];
+                                            const float xv1 = X[(c0 + r) * K + k0 + 1u];
+                                            const float gv1 = Gate[(c0 + r) * K + k0 + 1u];
+                                            dst8[2u * r + 0u] = f32_to_f16(xv0 / (1.0f + std::exp(-gv0)));
+                                            dst8[2u * r + 1u] = f32_to_f16(xv1 / (1.0f + std::exp(-gv1)));
+                                        }}
+                                    }}
+                                }}
+                            }}
+                        }}
+                    }}
+
+                    // Exact mirror of `ps5_glim_unpack_fp16.comp` (2 slices via `r4_off`) + `ps5_glim_gemm_fp16_128x128.comp`!
+                    std::vector<float> out_gpu(N * M, 0.0f);
+                    const auto * w_u32 = reinterpret_cast<const uint32_t *>(soa4.data());
+                    const uint32_t slice_wgs[2] = {{ 2u, 1u }};
+                    uint32_t wg0 = 0u;
+                    for (int sl = 0; sl < 2; ++sl) {{
+                        const uint32_t take_wg = slice_wgs[sl];
+                        const uint32_t r4_off  = wg0 * 32u;
+                        const uint32_t row_off = wg0 * 128u;
+                        const uint32_t s_rows  = take_wg * 128u;
+                        std::vector<uint16_t> w_tile(size_t(take_wg) * n_k32 * 512u * 8u, 0u);
+
+                        for (uint32_t wg_x = 0; wg_x < take_wg; ++wg_x) {{
+                            for (uint32_t k32 = 0; k32 < n_k32; ++k32) {{
+                                for (uint32_t tid = 0; tid < 128u; ++tid) {{
+                                    const uint32_t lg32 = tid >> 2u;
+                                    const uint32_t l4   = tid & 3u;
+                                    const uint32_t r4g  = r4_off + wg_x * 32u + lg32;
+                                    const uint32_t pidx = k32 >> 4u;
+                                    const uint32_t sln  = ((k32 & 15u) << 2u) + l4;
+                                    const uint32_t ix2  = sln >> 5u;
+                                    const uint32_t ib32 = (sln & 31u) >> 2u;
+                                    const uint32_t tb4  = (r4g * n_pairs * 68u + pidx * 68u) * 4u;
+                                    uint16_t g0[4][4]{{}}, g1[4][4]{{}};
+                                    for (uint32_t r = 0; r < 4u; ++r) {{
+                                        const uint32_t w    = w_u32[tb4 + sln * 4u + r];
+                                        const uint32_t dsh  = w_u32[tb4 + (64u + ix2) * 4u + r];
+                                        const uint32_t sl32 = w_u32[tb4 + (66u + ix2) * 4u + r];
+                                        const float d_r = f16_to_f32(static_cast<uint16_t>(dsh & 0xFFFFu));
+                                        const uint32_t sh = (dsh >> (16u + 2u * ib32)) & 3u;
+                                        const uint32_t s4 = (sl32 >> (4u * ib32)) & 0xFu;
+                                        const float db = d_r * float(int(s4 | (sh << 4u)) - 32);
+                                        for (uint32_t b = 0; b < 4u; ++b) {{
+                                            const uint8_t qb = static_cast<uint8_t>((w >> (8u * b)) & 0xFFu);
+                                            g0[r][b] = f32_to_f16(db * float(kvalues_iq4nl[qb & 0xFu]));
+                                            g1[r][b] = f32_to_f16(db * float(kvalues_iq4nl[qb >> 4u]));
+                                        }}
+                                    }}
+                                    // Matches `ps5_glim_unpack_fp16.comp` lines 120-139:
+                                    // [(r0_k0, r1_k0), (r0_k1, r1_k1), (r2_k0, r3_k0), (r2_k1, r3_k1)]
+                                    const uint32_t kps[4] = {{ (l4 << 1u) + 0u, (l4 << 1u) + 1u, (l4 << 1u) + 8u, (l4 << 1u) + 9u }};
+                                    for (int p = 0; p < 4; ++p) {{
+                                        uint16_t * dst8 = &w_tile[((wg_x * n_k32 + k32) * 512u + (lg32 << 4u) + kps[p]) * 8u];
+                                        const auto & srcg = (p < 2) ? g0 : g1;
+                                        const uint32_t boff = (p & 1) ? 2u : 0u;
+                                        dst8[0] = srcg[0][boff + 0u]; dst8[1] = srcg[1][boff + 0u];
+                                        dst8[2] = srcg[0][boff + 1u]; dst8[3] = srcg[1][boff + 1u];
+                                        dst8[4] = srcg[2][boff + 0u]; dst8[5] = srcg[3][boff + 0u];
+                                        dst8[6] = srcg[2][boff + 1u]; dst8[7] = srcg[3][boff + 1u];
+                                    }}
+                                }}
+                            }}
+                        }}
+
+                        // Exact `v_pk_fma_f16` outer-product accumulation from `ps5_glim_gemm_fp16_128x128.comp` lines 120-193
+                        for (uint32_t wg_x = 0; wg_x < take_wg; ++wg_x) {{
+                            for (uint32_t wg_y = 0; wg_y < n_wg_y; ++wg_y) {{
+                                for (uint32_t g32 = 0; g32 < 32u; ++g32) {{
+                                    for (uint32_t c32 = 0; c32 < 32u; ++c32) {{
+                                        uint16_t sums[4][4]{{}}; // [cc=0..3][rr=0..3] in simulated FP16 FMA!
+                                        for (uint32_t cc = 0; cc < 4u; ++cc)
+                                            for (uint32_t rr = 0; rr < 4u; ++rr)
+                                                sums[cc][rr] = f32_to_f16(0.0f);
+                                        for (uint32_t k32 = 0; k32 < n_k32; ++k32) {{
+                                            for (uint32_t i = 0; i < 16u; ++i) {{
+                                                const uint16_t * a8 = &w_tile[((wg_x * n_k32 + k32) * 512u + (g32 << 4u) + i) * 8u];
+                                                const uint16_t * b8 = &x_tile[((wg_y * n_k32 + k32) * 512u + (c32 << 4u) + i) * 8u];
+                                                const float ax[4] = {{ f16_to_f32(a8[0]), f16_to_f32(a8[1]), f16_to_f32(a8[4]), f16_to_f32(a8[5]) }};
+                                                const float ay[4] = {{ f16_to_f32(a8[2]), f16_to_f32(a8[3]), f16_to_f32(a8[6]), f16_to_f32(a8[7]) }};
+                                                for (uint32_t cc = 0; cc < 4u; ++cc) {{
+                                                    const float bx = f16_to_f32(b8[2u * cc + 0u]);
+                                                    const float by = f16_to_f32(b8[2u * cc + 1u]);
+                                                    for (uint32_t rr = 0; rr < 4u; ++rr) {{
+                                                        const float t1 = f16_to_f32(f32_to_f16(ay[rr] * by + f16_to_f32(sums[cc][rr])));
+                                                        sums[cc][rr] = f32_to_f16(ax[rr] * bx + t1);
+                                                    }}
+                                                }}
+                                            }}
+                                        }}
+                                        for (uint32_t cc = 0; cc < 4u; ++cc) {{
+                                            const uint32_t gcol = wg_y * 128u + (c32 << 2u) + cc;
+                                            if (gcol < N) {{
+                                                for (uint32_t rr = 0; rr < 4u; ++rr) {{
+                                                    const uint32_t sr = wg_x * 128u + (g32 << 2u) + rr;
+                                                    if (sr < s_rows) {{
+                                                        out_gpu[gcol * M + row_off + sr] = f16_to_f32(sums[cc][rr]);
+                                                    }}
+                                                }}
+                                            }}
+                                        }}
+                                    }}
+                                }}
+                            }}
+                        }}
+                        wg0 += take_wg;
+                    }}
+
+                    double max_abs_err = 0.0;
+                    double dot_ab = 0.0, norm_a = 0.0, norm_b = 0.0;
+                    for (uint32_t col = 0; col < N; ++col) {{
+                        for (uint32_t row = 0; row < M; ++row) {{
+                            double ref_f64 = 0.0;
+                            uint16_t ref_pkf16 = f32_to_f16(0.0f);
+                            for (uint32_t k = 0; k < K; k += 2u) {{
+                                ref_f64 += double(ref_w[row * K + k + 0u]) * double(X_gated[col * K + k + 0u]) +
+                                           double(ref_w[row * K + k + 1u]) * double(X_gated[col * K + k + 1u]);
+                                const float w0 = f16_to_f32(f32_to_f16(ref_w[row * K + k + 0u]));
+                                const float w1 = f16_to_f32(f32_to_f16(ref_w[row * K + k + 1u]));
+                                const float x0 = f16_to_f32(f32_to_f16(X_gated[col * K + k + 0u]));
+                                const float x1 = f16_to_f32(f32_to_f16(X_gated[col * K + k + 1u]));
+                                const float t1 = f16_to_f32(f32_to_f16(w1 * x1 + f16_to_f32(ref_pkf16)));
+                                ref_pkf16 = f32_to_f16(w0 * x0 + t1);
+                            }}
+                            const float got = out_gpu[col * M + row];
+                            // 1. 100% bit-exact parity (`0` ULPs!) with `ps5_glim_gemm_soa.comp` packed-FP16 FMA order!
+                            assert(got == f16_to_f32(ref_pkf16));
+                            // 2. High-accuracy agreement with FP64 reference (> 0.99998 cosine similarity)!
+                            const double err = std::abs(double(got) - ref_f64);
+                            if (err > max_abs_err) max_abs_err = err;
+                            dot_ab += double(got) * ref_f64;
+                            norm_a += double(got) * double(got);
+                            norm_b += ref_f64 * ref_f64;
+                        }}
+                    }}
+                    const double cos_sim = dot_ab / (std::sqrt(norm_a) * std::sqrt(norm_b));
+                    assert(max_abs_err < 0.25 && cos_sim > 0.99998);
+                    return 0;
+                }}
+                """,
+                encoding="utf-8",
+            )
+            rc = subprocess.run(
+                [cxx, "-std=c++20", "-O2", "-mavx2", "-mf16c", f"-I{ls / 'ggml/src'}", f"-I{ls / 'ggml/include'}", str(src), "-o", str(exe)],
                 capture_output=True,
                 text=True,
             )
