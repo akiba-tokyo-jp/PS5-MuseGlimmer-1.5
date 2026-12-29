@@ -2423,6 +2423,7 @@ def build_ps5_gdn_fused_spv_header(
             ("qwen_ps5_glim_qkvg_gemm_m_iq4_xs_spv", "ps5_glim_gemm_soa.comp",   [vk_inc, app_inc_flag, "-DDATA_A_IQ4_XS=1",  "-DGLIM_GEMM_MED=1", "-DGLIM_GEMM_QKVG=1"]),
             ("qwen_ps5_glim_fgu_gemm_iq4_xs_spv",    "ps5_glim_gemm_soa.comp",   [vk_inc, app_inc_flag, "-DDATA_A_IQ4_XS=1",  "-DGLIM_GEMM_FGU=1"]),
             ("qwen_ps5_glim_pnp_eq6656_spv",       "ps5_glim_pnp.comp",    []),
+            ("qwen_ps5_glim_pnp_fp16_spv",         "ps5_glim_pnp_fp16.comp", []),
             ("qwen_ps5_glim_qknorm_rope_spv",      "ps5_glim_qknorm_rope.comp", []),
             ("qwen_ps5_glim_eagle_prep_spv",       "ps5_glim_eagle_prep.comp", []),
             ("qwen_ps5_glim_eagle_swa_spv",        "ps5_glim_eagle_swa.comp", []),

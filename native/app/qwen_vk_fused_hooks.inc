@@ -489,6 +489,7 @@ struct QwenGdnFusedPipelines {
     vk_pipeline glim_qkvg_gemm_m_iq4_xs;
     vk_pipeline glim_fgu_gemm_iq4_xs;
     vk_pipeline glim_pnp;
+    vk_pipeline glim_pnp_fp16;
     vk_pipeline glim_qknr;
     vk_pipeline glim_eagle_prep;
     vk_pipeline glim_eagle_swa;
@@ -533,13 +534,18 @@ static std::atomic<uint64_t> g_qwen_glim_plan1234_counts[4]{}; // [0]=fa_subchun
 static vk_buffer g_qwen_glim_iq_lut_buf;
 static vk_buffer g_qwen_glim_fa_split_buf;
 static vk_buffer g_qwen_glim_fp16_x_buf;
+static vk_buffer g_qwen_glim_quest_q_buf;
 static std::mutex g_qwen_glim_fp16_ring_mtx;
 static std::atomic<bool> g_qwen_glim_fp16_x_ready{false};
 static std::atomic<uint64_t> g_qwen_glim_fp16_gemm_dispatches{0};
-static constexpr size_t kQwenGlimFp16XBufBytes = 41943040ull; // 40.00 MiB GL2-cached activation/gated tile ring (supports up to N=1024, 1.0-1.6 MiB per 128-col strip)
+static std::atomic<uint64_t> g_qwen_glim_xfp16_elided_packs{0};
+static constexpr size_t kQwenGlimFp16X6656Off  = 40ull << 20; // 40.00 MiB offset for 6656-dim X_fp16 (up to N=1024 = 13.00 MiB, disjoint from 0..40 MiB 19968-dim FGU->ffn_down!)
+static constexpr size_t kQwenGlimFp16XBufBytes = 54ull << 20; // 54.00 MiB ping-pong GL2-cached activation/SwiGLU/gated tile ring (supports up to N=1024)
 static std::atomic<bool> g_qwen_glim_enable_gqa16_fa{true};
 static std::atomic<bool> g_qwen_glim_enable_gqa16_prefill_fa{true};
-static const ggml_tensor * g_qwen_lmh_top2_tensor = nullptr;
+static const ggml_tensor * g_qwen_lmh_top2_tensor      = nullptr;
+static constexpr uint32_t kQwenGlimPnpXf16Magic = 0x58463136u; // "XF16": pnpa/pnpf wrote Pre-RMSNorm X_fp16 at +40 MiB
+static constexpr uint32_t kQwenGlimFguXf16Magic = 0x46473136u; // "FG16": fgu wrote SwiGLU X_fp16 at +0 MiB
 
 static constexpr uint32_t kPs5Iq2xsPacked32[256] = {
     0x00020000u, 0x00080005u, 0x0011000au, 0x00160014u, 0x00200019u, 0x00250022u, 0x00410028u, 0x00460044u,
@@ -1397,6 +1403,9 @@ static void qwen_ensure_gdn_pipelines(ggml_backend_vk_context * ctx) {
         g_qwen_gdn_pipes.glim_pnp = qwen_create_raw_spv_pipeline(
             dev, "qwen_ps5_glim_pnp_eq6656", qwen_ps5_glim_pnp_eq6656_spv, qwen_ps5_glim_pnp_eq6656_spv_bytes,
             6, sizeof(QwenGlimPnpPushConstants), {1u, 1u, 1u}, true, sg);
+        g_qwen_gdn_pipes.glim_pnp_fp16 = qwen_create_raw_spv_pipeline(
+            dev, "qwen_ps5_glim_pnp_fp16", qwen_ps5_glim_pnp_fp16_spv, qwen_ps5_glim_pnp_fp16_spv_bytes,
+            6, sizeof(QwenGlimPnpPushConstants), {1u, 1u, 1u}, true, sg);
         g_qwen_gdn_pipes.glim_qknr = qwen_create_raw_spv_pipeline(
             dev, "qwen_ps5_glim_qknorm_rope", qwen_ps5_glim_qknorm_rope_spv, qwen_ps5_glim_qknorm_rope_spv_bytes,
             6, sizeof(QwenGlimQkNormRopePushConstants), {1u, 1u, 1u}, true, sg);
@@ -1934,6 +1943,8 @@ extern "C" void qwen_glim_begin_graph_pass(bool is_decode) noexcept {
 }
 
 #if defined(GLIMMER15_NATIVE_TITLE)
+static void qwen_glim_eager_alloc_quest_q_buf(ggml_backend_vk_context * ctx) noexcept;
+
 extern "C" __attribute__((visibility("default"))) bool qwen_glim_fp16_prefill_ring_init(
     ggml_backend_t vk_be, uint64_t available_direct_bytes) noexcept
 {
@@ -1943,8 +1954,8 @@ extern "C" __attribute__((visibility("default"))) bool qwen_glim_fp16_prefill_ri
     std::lock_guard<std::mutex> lk(g_qwen_glim_fp16_ring_mtx);
     qwen_ensure_gdn_pipelines(ctx);
 
-    // Allocate 20 MiB GL2-cached pre-packed FP16 activation/gated tile ring when >= 1,068 MiB Direct RAM is free
-    // (1.0-1.6 MiB per 128-col strip fits 100% inside PS5's 4 MiB GL2 cache while saving 254 MiB Direct RAM!).
+    // Allocate 54 MiB GL2-cached ping-pong FP16 activation/SwiGLU/gated tile ring + 8 MiB Quest Q capture BO eagerly at startup
+    // (1.0-1.6 MiB per 128-col strip fits 100% inside PS5's 4 MiB GL2 cache; eager BO init eliminates mid-graph BO creation).
     if (!g_qwen_glim_fp16_x_ready.load(std::memory_order_relaxed) &&
         available_direct_bytes >= kQwenGlimFp16XBufBytes + (1048ull << 20)) {
         try {
@@ -1959,6 +1970,7 @@ extern "C" __attribute__((visibility("default"))) bool qwen_glim_fp16_prefill_ri
         } catch (...) {
             g_qwen_glim_fp16_x_buf.reset();
         }
+        qwen_glim_eager_alloc_quest_q_buf(ctx);
     }
     return g_qwen_glim_fp16_x_ready.load(std::memory_order_relaxed);
 }
@@ -1974,6 +1986,10 @@ extern "C" __attribute__((visibility("default"))) void qwen_glim_fp16_gemm_stats
             ? static_cast<uint64_t>(g_qwen_glim_fp16_x_buf->size)
             : 0ull;
     }
+}
+
+extern "C" __attribute__((visibility("default"))) uint64_t qwen_glim_xfp16_elided_packs_count() noexcept {
+    return g_qwen_glim_xfp16_elided_packs.load(std::memory_order_relaxed);
 }
 
 static inline void qwen_glim_emit_compute_raw_barrier(vk_context & subctx) {
@@ -2189,6 +2205,8 @@ void __wrap__Z15ggml_vk_upscaleP23ggml_backend_vk_contextRNSt3__110shared_ptrI17
         const uint32_t d_mis = get_misalign_bytes(ctx, dst);
         GGML_ASSERT((x_mis & 15u) == 0u && (d_mis & 3u) == 0u &&
                     get_misalign_bytes(ctx, t_gate) == 0u && get_misalign_bytes(ctx, t_up) == 0u);
+        dst->op_params[4] = 0;
+        dst->op_params[5] = 0;
 
         if (n_cols > 16u && t_gate->type == GGML_TYPE_IQ4_XS) {
             const vk_subbuffer b_gate = _Z24ggml_vk_tensor_subbufferPK23ggml_backend_vk_contextPK11ggml_tensorb(ctx, t_gate, false);
@@ -2202,28 +2220,67 @@ void __wrap__Z15ggml_vk_upscaleP23ggml_backend_vk_contextRNSt3__110shared_ptrI17
                 g_qwen_gdn_pipes.glim_pack_x_fp16 &&
                 g_qwen_gdn_pipes.glim_fgu_gemm_fp16_128x128)
             {
-                const uint32_t n_k32   = 6656u >> 5u; // 208
-                const uint32_t n_wg_y  = (n_cols + 127u) >> 7u;
-                const size_t   need_xb = size_t(n_wg_y) * size_t(n_k32) * 8192ull;
-                if (need_xb <= g_qwen_glim_fp16_x_buf->size) {
+                const uint32_t n_k32      = 6656u >> 5u; // 208
+                const uint32_t n_out_k32  = 19968u >> 5u; // 624
+                const uint32_t n_wg_y     = (n_cols + 127u) >> 7u;
+                const size_t   need_xb    = size_t(n_wg_y) * size_t(n_k32) * 8192ull;
+                const size_t   need_xb_fd = size_t(n_wg_y) * size_t(n_out_k32) * 8192ull;
+                if (kQwenGlimFp16X6656Off + need_xb <= g_qwen_glim_fp16_x_buf->size) {
+                    ggml_tensor * pnp_src = t_x->view_src;
+                    const bool have_pnp_xf16 =
+                        (pnp_src != nullptr &&
+                         static_cast<uint32_t>(pnp_src->op_params[4]) == kQwenGlimPnpXf16Magic &&
+                         static_cast<uint32_t>(pnp_src->op_params[5]) == n_cols &&
+                         t_x->view_offs == size_t(n_cols) * 6656ull * sizeof(float));
+                    if (pnp_src != nullptr && static_cast<uint32_t>(pnp_src->op_params[4]) == kQwenGlimPnpXf16Magic) {
+                        pnp_src->op_params[4] = 0;
+                    }
+
+                    const ggml_tensor * t_fd = dst->src[3];
+                    const bool direct_xf16_out =
+                        (t_fd != nullptr &&
+                         t_fd->type == GGML_TYPE_IQ4_XS &&
+                         static_cast<uint32_t>(t_fd->op_params[15]) == kQwenGlimSoa4Magic &&
+                         t_fd->ne[0] == 19968 && t_fd->ne[1] == 6656 &&
+                         get_misalign_bytes(ctx, t_fd) == 0u &&
+                         need_xb_fd <= kQwenGlimFp16X6656Off &&
+                         g_qwen_gdn_pipes.glim_gemm_fp16_128x128 != nullptr);
+
                     if (!ctx->unsynced_nodes_written.empty()) {
                         ggml_vk_sync_buffers(ctx, subctx);
+                    } else if (have_pnp_xf16) {
+                        qwen_glim_emit_compute_raw_barrier(subctx);
                     }
                     auto & p_pkx = g_qwen_gdn_pipes.glim_pack_x_fp16;
                     auto & p_g16 = g_qwen_gdn_pipes.glim_fgu_gemm_fp16_128x128;
-                    _Z37ggml_pipeline_request_descriptor_setsP23ggml_backend_vk_contextRNSt3__110shared_ptrI18vk_pipeline_structEEj(ctx, p_pkx, 1u);
                     _Z37ggml_pipeline_request_descriptor_setsP23ggml_backend_vk_contextRNSt3__110shared_ptrI18vk_pipeline_structEEj(ctx, p_g16, 1u);
 
-                    const vk_subbuffer b_xf = { g_qwen_glim_fp16_x_buf, 0u, need_xb };
-                    ggml_vk_dispatch_pipeline(
-                        ctx, subctx, p_pkx, { b_x, b_x, b_xf },
-                        QwenGlimPackXFp16PushConstants{ 6656u, n_cols, x_mis / 16u, static_cast<uint32_t>(t_x->nb[1] / 16u), 0u, 0u, 0u },
-                        { n_k32, n_wg_y, 1u });
-                    qwen_glim_emit_compute_raw_barrier(subctx);
-                    ggml_vk_dispatch_pipeline(
-                        ctx, subctx, p_g16, { b_gate, b_up, b_xf, b_dst },
-                        QwenGlimFp16GemmPushConstants{ n_k32, 19968u, n_cols, d_mis / 4u, static_cast<uint32_t>(dst->nb[1] / sizeof(float)) },
-                        { 312u, n_wg_y, 1u });
+                    const vk_subbuffer b_xf = { g_qwen_glim_fp16_x_buf, kQwenGlimFp16X6656Off, need_xb };
+                    if (!have_pnp_xf16) {
+                        _Z37ggml_pipeline_request_descriptor_setsP23ggml_backend_vk_contextRNSt3__110shared_ptrI18vk_pipeline_structEEj(ctx, p_pkx, 1u);
+                        ggml_vk_dispatch_pipeline(
+                            ctx, subctx, p_pkx, { b_x, b_x, b_xf },
+                            QwenGlimPackXFp16PushConstants{ 6656u, n_cols, x_mis / 16u, static_cast<uint32_t>(t_x->nb[1] / 16u), 0u, 0u, 0u },
+                            { n_k32, n_wg_y, 1u });
+                        qwen_glim_emit_compute_raw_barrier(subctx);
+                    } else {
+                        g_qwen_glim_xfp16_elided_packs.fetch_add(1, std::memory_order_relaxed);
+                    }
+
+                    if (direct_xf16_out) {
+                        const vk_subbuffer b_xf_out = { g_qwen_glim_fp16_x_buf, 0u, need_xb_fd };
+                        ggml_vk_dispatch_pipeline(
+                            ctx, subctx, p_g16, { b_gate, b_up, b_xf, b_xf_out },
+                            QwenGlimFp16GemmPushConstants{ n_k32, 19968u, n_cols, 0u, 0u },
+                            { 312u, n_wg_y, 1u });
+                        dst->op_params[4] = static_cast<int32_t>(kQwenGlimFguXf16Magic);
+                        dst->op_params[5] = static_cast<int32_t>(n_cols);
+                    } else {
+                        ggml_vk_dispatch_pipeline(
+                            ctx, subctx, p_g16, { b_gate, b_up, b_xf, b_dst },
+                            QwenGlimFp16GemmPushConstants{ n_k32, 19968u, n_cols, d_mis / 4u, static_cast<uint32_t>(dst->nb[1] / sizeof(float)) },
+                            { 312u, n_wg_y, 1u });
+                    }
 
                     g_qwen_glim_stage_b_counts[4].fetch_add(1, std::memory_order_relaxed);
                     g_qwen_glim_fp16_gemm_dispatches.fetch_add(1, std::memory_order_relaxed);
@@ -2351,21 +2408,37 @@ void __wrap__Z15ggml_vk_upscaleP23ggml_backend_vk_contextRNSt3__110shared_ptrI17
                 const uint32_t n_k32   = 6656u >> 5u; // 208
                 const uint32_t n_wg_y  = (n_cols + 127u) >> 7u;
                 const size_t   need_xb = size_t(n_wg_y) * size_t(n_k32) * 8192ull;
-                if (need_xb <= g_qwen_glim_fp16_x_buf->size) {
+                if (kQwenGlimFp16X6656Off + need_xb <= g_qwen_glim_fp16_x_buf->size) {
+                    ggml_tensor * pnp_src = t_x->view_src;
+                    const bool have_pnp_xf16 =
+                        (pnp_src != nullptr &&
+                         static_cast<uint32_t>(pnp_src->op_params[4]) == kQwenGlimPnpXf16Magic &&
+                         static_cast<uint32_t>(pnp_src->op_params[5]) == n_cols &&
+                         t_x->view_offs == size_t(n_cols) * 6656ull * sizeof(float));
+                    if (pnp_src != nullptr && static_cast<uint32_t>(pnp_src->op_params[4]) == kQwenGlimPnpXf16Magic) {
+                        pnp_src->op_params[4] = 0;
+                    }
+
                     if (!ctx->unsynced_nodes_written.empty()) {
                         ggml_vk_sync_buffers(ctx, subctx);
+                    } else if (have_pnp_xf16) {
+                        qwen_glim_emit_compute_raw_barrier(subctx);
                     }
                     auto & p_pkx = g_qwen_gdn_pipes.glim_pack_x_fp16;
                     auto & p_g16 = g_qwen_gdn_pipes.glim_qkvg_gemm_fp16_128x128;
-                    _Z37ggml_pipeline_request_descriptor_setsP23ggml_backend_vk_contextRNSt3__110shared_ptrI18vk_pipeline_structEEj(ctx, p_pkx, 1u);
                     _Z37ggml_pipeline_request_descriptor_setsP23ggml_backend_vk_contextRNSt3__110shared_ptrI18vk_pipeline_structEEj(ctx, p_g16, 1u);
 
-                    const vk_subbuffer b_xf = { g_qwen_glim_fp16_x_buf, 0u, need_xb };
-                    ggml_vk_dispatch_pipeline(
-                        ctx, subctx, p_pkx, { b_x, b_x, b_xf },
-                        QwenGlimPackXFp16PushConstants{ 6656u, n_cols, x_mis / 16u, static_cast<uint32_t>(t_x->nb[1] / 16u), 0u, 0u, 0u },
-                        { n_k32, n_wg_y, 1u });
-                    qwen_glim_emit_compute_raw_barrier(subctx);
+                    const vk_subbuffer b_xf = { g_qwen_glim_fp16_x_buf, kQwenGlimFp16X6656Off, need_xb };
+                    if (!have_pnp_xf16) {
+                        _Z37ggml_pipeline_request_descriptor_setsP23ggml_backend_vk_contextRNSt3__110shared_ptrI18vk_pipeline_structEEj(ctx, p_pkx, 1u);
+                        ggml_vk_dispatch_pipeline(
+                            ctx, subctx, p_pkx, { b_x, b_x, b_xf },
+                            QwenGlimPackXFp16PushConstants{ 6656u, n_cols, x_mis / 16u, static_cast<uint32_t>(t_x->nb[1] / 16u), 0u, 0u, 0u },
+                            { n_k32, n_wg_y, 1u });
+                        qwen_glim_emit_compute_raw_barrier(subctx);
+                    } else {
+                        g_qwen_glim_xfp16_elided_packs.fetch_add(1, std::memory_order_relaxed);
+                    }
                     ggml_vk_dispatch_pipeline(
                         ctx, subctx, p_g16, { b_wq, b_wk, b_wv, b_wg, b_xf, b_dst },
                         QwenGlimFp16GemmPushConstants{ n_k32, 8704u, n_cols, d_mis / 4u, 8704u },
@@ -2657,7 +2730,31 @@ void __wrap__Z15ggml_vk_upscaleP23ggml_backend_vk_contextRNSt3__110shared_ptrI17
             tap_f32_off,
         };
 
-        ggml_vk_dispatch_pipeline(ctx, subctx, pipe, { b_x, b_w1, b_rin, b_w2, b_dst, b_tap }, pc, { n_cols, 1u, 1u });
+        const uint32_t n_wg_y_pnp  = (n_cols + 127u) >> 7u;
+        const size_t   need_xb_pnp = size_t(n_wg_y_pnp) * 208ull * 8192ull;
+        dst->op_params[4] = 0;
+        dst->op_params[5] = 0;
+        if (dst->op_params[3] == 1 &&
+            tap_enable == 0u &&
+            n_cols > 64u && n_cols <= 1024u &&
+            g_qwen_glim_fp16_x_ready.load(std::memory_order_acquire) &&
+            g_qwen_gdn_pipes.glim_pnp_fp16 &&
+            g_qwen_gdn_pipes.glim_pack_x_fp16 &&
+            g_qwen_gdn_pipes.glim_qkvg_gemm_fp16_128x128 &&
+            g_qwen_gdn_pipes.glim_fgu_gemm_fp16_128x128 &&
+            kQwenGlimFp16X6656Off + need_xb_pnp <= g_qwen_glim_fp16_x_buf->size)
+        {
+            auto & p_f16 = g_qwen_gdn_pipes.glim_pnp_fp16;
+            _Z37ggml_pipeline_request_descriptor_setsP23ggml_backend_vk_contextRNSt3__110shared_ptrI18vk_pipeline_structEEj(ctx, p_f16, 1u);
+            const vk_subbuffer b_xf_pnp = { g_qwen_glim_fp16_x_buf, kQwenGlimFp16X6656Off, need_xb_pnp };
+            ggml_vk_dispatch_pipeline(
+                ctx, subctx, p_f16, { b_x, b_w1, b_rin, b_w2, b_dst, b_xf_pnp }, pc,
+                { n_wg_y_pnp * 32u, 1u, 1u });
+            dst->op_params[4] = static_cast<int32_t>(kQwenGlimPnpXf16Magic);
+            dst->op_params[5] = static_cast<int32_t>(n_cols);
+        } else {
+            ggml_vk_dispatch_pipeline(ctx, subctx, pipe, { b_x, b_w1, b_rin, b_w2, b_dst, b_tap }, pc, { n_cols, 1u, 1u });
+        }
         qwen_glim_maybe_capture_eagle_tap(ctx, subctx, dst->name, b_dst, d_mis, n_cols);
         qwen_glim_finish_pnpf_direct_tap(subctx, b_dst, d_mis, n_cols, tap_flush_flags);
         g_qwen_glim_stage_a_counts[0].fetch_add(1, std::memory_order_relaxed);
@@ -3027,6 +3124,12 @@ void __wrap__Z15ggml_vk_mul_matP23ggml_backend_vk_contextRNSt3__110shared_ptrI17
                     g_qwen_glim_c3_dispatches.fetch_add(1, std::memory_order_relaxed);
                 }
             }
+            const bool have_fgu_xf16 =
+                (static_cast<uint32_t>(t_x->op_params[4]) == kQwenGlimFguXf16Magic &&
+                 static_cast<uint32_t>(t_x->op_params[5]) == n_cols);
+            if (static_cast<uint32_t>(t_x->op_params[4]) == kQwenGlimFguXf16Magic) {
+                const_cast<ggml_tensor *>(t_x)->op_params[4] = 0;
+            }
             if (use_gemm && t_a->type == GGML_TYPE_IQ4_XS && n_cols > 64u && n_cols <= 1024u &&
                 ((d_mis | dst->nb[1]) & 15u) == 0u &&
                 g_qwen_glim_fp16_x_ready.load(std::memory_order_acquire) &&
@@ -3039,13 +3142,14 @@ void __wrap__Z15ggml_vk_mul_matP23ggml_backend_vk_contextRNSt3__110shared_ptrI17
                 const uint32_t n_wg_y     = (n_cols + 127u) >> 7u;
                 const size_t   need_xb    = size_t(n_wg_y) * size_t(n_k32) * 8192ull;
                 if (n_wg_x <= ctx->device->properties.limits.maxComputeWorkGroupCount[0] &&
-                    need_xb <= g_qwen_glim_fp16_x_buf->size) {
+                    need_xb <= kQwenGlimFp16X6656Off) {
                     if (!ctx->unsynced_nodes_written.empty()) {
                         ggml_vk_sync_buffers(ctx, subctx);
+                    } else if (have_fgu_xf16) {
+                        qwen_glim_emit_compute_raw_barrier(subctx);
                     }
                     auto & p_pkx = g_qwen_gdn_pipes.glim_pack_x_fp16;
                     auto & p_g16 = g_qwen_gdn_pipes.glim_gemm_fp16_128x128;
-                    _Z37ggml_pipeline_request_descriptor_setsP23ggml_backend_vk_contextRNSt3__110shared_ptrI18vk_pipeline_structEEj(ctx, p_pkx, 1u);
                     _Z37ggml_pipeline_request_descriptor_setsP23ggml_backend_vk_contextRNSt3__110shared_ptrI18vk_pipeline_structEEj(ctx, p_g16, 1u);
 
                     const vk_subbuffer b_a   = _Z24ggml_vk_tensor_subbufferPK23ggml_backend_vk_contextPK11ggml_tensorb(ctx, t_a, false);
@@ -3053,13 +3157,18 @@ void __wrap__Z15ggml_vk_mul_matP23ggml_backend_vk_contextRNSt3__110shared_ptrI17
                     const vk_subbuffer b_dst = _Z24ggml_vk_tensor_subbufferPK23ggml_backend_vk_contextPK11ggml_tensorb(ctx, dst, true);
                     const vk_subbuffer b_xf  = { g_qwen_glim_fp16_x_buf, 0u, need_xb };
 
-                    ggml_vk_dispatch_pipeline(
-                        ctx, subctx, p_pkx, { b_x, b_x, b_xf },
-                        QwenGlimPackXFp16PushConstants{
-                            static_cast<uint32_t>(t_a->ne[0]), n_cols, x_mis / 16u,
-                            static_cast<uint32_t>(t_x->nb[1] / 16u), 0u, 0u, 0u },
-                        { n_k32, n_wg_y, 1u });
-                    qwen_glim_emit_compute_raw_barrier(subctx);
+                    if (!have_fgu_xf16) {
+                        _Z37ggml_pipeline_request_descriptor_setsP23ggml_backend_vk_contextRNSt3__110shared_ptrI18vk_pipeline_structEEj(ctx, p_pkx, 1u);
+                        ggml_vk_dispatch_pipeline(
+                            ctx, subctx, p_pkx, { b_x, b_x, b_xf },
+                            QwenGlimPackXFp16PushConstants{
+                                static_cast<uint32_t>(t_a->ne[0]), n_cols, x_mis / 16u,
+                                static_cast<uint32_t>(t_x->nb[1] / 16u), 0u, 0u, 0u },
+                            { n_k32, n_wg_y, 1u });
+                        qwen_glim_emit_compute_raw_barrier(subctx);
+                    } else {
+                        g_qwen_glim_xfp16_elided_packs.fetch_add(1, std::memory_order_relaxed);
+                    }
                     ggml_vk_dispatch_pipeline(
                         ctx, subctx, p_g16, { b_a, b_xf, b_dst },
                         QwenGlimFp16GemmPushConstants{
@@ -3472,12 +3581,30 @@ static std::atomic<bool>     g_qwen_glim_quest_q_armed{false};
 static std::atomic<uint32_t> g_qwen_glim_quest_q_max_toks{32u};
 static std::atomic<uint32_t> g_qwen_glim_quest_q_captured_toks{0u};
 static std::atomic<uint32_t> g_qwen_glim_quest_q_layer_mask{0u};
-static vk_buffer             g_qwen_glim_quest_q_buf;
 static constexpr uint32_t    kQwenGlimQuestMaxLayers = 8u;
 static constexpr uint32_t    kQwenGlimQuestMaxToks   = 64u;
 static constexpr size_t      kQwenGlimQuestTokBytes  = 32ull * 128ull * sizeof(float); // 16,384 B
 static constexpr size_t      kQwenGlimQuestLayerStride = size_t(kQwenGlimQuestMaxToks) * kQwenGlimQuestTokBytes; // 1 MiB
 } // namespace
+
+static void qwen_glim_eager_alloc_quest_q_buf(ggml_backend_vk_context * ctx) noexcept {
+    if (!ctx || !ctx->device) return;
+    constexpr size_t kTotalQuestBufBytes = size_t(kQwenGlimQuestMaxLayers) * kQwenGlimQuestLayerStride; // 8 MiB
+    if (!g_qwen_glim_quest_q_buf || g_qwen_glim_quest_q_buf->size < kTotalQuestBufBytes) {
+        try {
+            if (g_qwen_glim_quest_q_buf) {
+                ggml_vk_destroy_buffer(g_qwen_glim_quest_q_buf);
+            }
+            g_qwen_glim_quest_q_buf = ggml_vk_create_buffer_check(
+                ctx->device,
+                kTotalQuestBufBytes,
+                vk::MemoryPropertyFlagBits::eDeviceLocal | vk::MemoryPropertyFlagBits::eHostVisible | vk::MemoryPropertyFlagBits::eHostCoherent,
+                vk::MemoryPropertyFlagBits::eHostVisible | vk::MemoryPropertyFlagBits::eHostCoherent);
+        } catch (...) {
+            g_qwen_glim_quest_q_buf.reset();
+        }
+    }
+}
 
 static void qwen_glim_maybe_capture_quest_q(
     ggml_backend_vk_context * ctx,
@@ -3647,11 +3774,14 @@ void __wrap__Z18ggml_vk_flash_attnP23ggml_backend_vk_contextRNSt3__110shared_ptr
         k->nb[1] == k->nb[2] * static_cast<size_t>(k->ne[2]) &&
         v->nb[1] == v->nb[2] * static_cast<size_t>(v->ne[2]))
     {
+        const ggml_tensor * k_root_span = k->view_src ? k->view_src : k;
+        const bool is_swa_kv = (k_root_span != nullptr && std::strncmp(k_root_span->name, "cache_swa_", 10) == 0);
+        const uint32_t tagged_orig_kv = static_cast<uint32_t>(k->ne[1]) | (is_swa_kv ? 0x80000000u : 0u);
         uint32_t span_c0 = 0u;
         uint32_t span_kv = 0u;
         if (qwen_kv_get_kq_mask_span(
                 mask->data,
-                static_cast<uint32_t>(k->ne[1]),
+                tagged_orig_kv,
                 static_cast<uint32_t>(q->ne[1]),
                 &span_c0,
                 &span_kv))
@@ -3677,6 +3807,10 @@ void __wrap__Z18ggml_vk_flash_attnP23ggml_backend_vk_contextRNSt3__110shared_ptr
             m_span_view.nb[2]     = static_cast<size_t>(q->ne[1]) * m_span_view.nb[1];
             m_span_view.nb[3]     = m_span_view.nb[2];
 
+            if (qwen_glim_try_dispatch_gqa16_prefill_fa(
+                    ctx, subctx, q, &k_span_view, &v_span_view, &m_span_view, sinks, dst)) {
+                return;
+            }
             if ((get_misalign_bytes(ctx, &k_span_view) |
                  get_misalign_bytes(ctx, &v_span_view) |
                  get_misalign_bytes(ctx, &m_span_view)) == 0u) {
@@ -5068,3 +5202,4 @@ static bool qwen_try_run_continuous_decode_sched(
     *out_status = GGML_STATUS_SUCCESS;
     return true;
 }
+

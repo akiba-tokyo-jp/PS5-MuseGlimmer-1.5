@@ -3716,34 +3716,69 @@ static uint32_t qwen_glim_dflash2_draft_block_impl(
                 cur_r *= dp1;
                 exp_d += cur_r;
             }
-            if (out_cols < 3u) {
+            const uint32_t min_roll_cols = stoch_wide_tree ? 2u : 3u;
+            if (out_cols < min_roll_cols) {
+                return false;
+            }
+            if (out_cols == 2u && prior_reach < 0.34f) {
                 return false;
             }
             out_score = prior_reach * (1.0f + 0.45f * exp_d);
             return true;
         };
 
-        uint32_t best_acc   = 0u;
-        uint32_t best_cols  = 0u;
-        float    best_score = 0.0f;
-        float    best_reach = 0.0f;
+        uint32_t best_acc     = 0u;
+        uint32_t best_cols    = 0u;
+        bool     best_dual2x2 = false;
+        float    best_score   = 0.0f;
+        float    best_reach   = 0.0f;
         int32_t  best_toks[4]{};
 
-        // 1. Full Branch-A accept continuation (`target_acc = n_a`)
+        // 1. Full Branch-A accept continuation (`target_acc = n_a`) + Dual-Root 2x2 [b1, a_d0, b2, b2_d0]
         if ((n_a + 1u) < K) {
             int32_t b1 = -1, b2 = -1, b3 = -1;
             float bp1 = 0.0f, bp2 = 0.0f, bp3 = 0.0f;
-            if (eval_step_top3(n_a, a_buf[n_a - 1u], b1, bp1, b2, bp2, b3, bp3) && b1 >= 0 && bp1 >= 0.30f) {
-                const float full_reach = std::pow(std::max<float>(1e-4f, a_mass[n_a - 1u]), 0.72f) * bp1;
+            if (eval_step_top3(n_a, a_buf[n_a - 1u], b1, bp1, b2, bp2, b3, bp3) && b1 >= 0 && bp1 >= 0.24f) {
+                const float base_r = std::pow(std::max<float>(1e-4f, a_mass[n_a - 1u]), 0.72f);
+                const float full_reach = base_r * bp1;
                 int32_t c_toks[4]{};
                 uint32_t c_cols = 0u;
                 float c_score = 0.0f;
-                if (eval_pf_rollout(n_a, b1, full_reach, c_toks, c_cols, c_score)) {
-                    best_acc   = n_a;
-                    best_cols  = c_cols;
-                    best_score = c_score + 0.03f; // slight preference for zero-seq_cp seq 0 full-accept!
-                    best_reach = full_reach;
+                const float min_bp1 = stoch_wide_tree ? 0.28f : 0.30f;
+                if (bp1 >= min_bp1 && eval_pf_rollout(n_a, b1, full_reach, c_toks, c_cols, c_score)) {
+                    best_acc     = n_a;
+                    best_cols    = c_cols;
+                    best_dual2x2 = false;
+                    best_score   = c_score + 0.03f; // slight preference for zero-seq_cp seq 0 full-accept!
+                    best_reach   = full_reach;
                     for (uint32_t j = 0u; j < c_cols; ++j) best_toks[j] = c_toks[j];
+                }
+                if (stoch_wide_tree && b2 >= 0 && b2 != b1 && uint32_t(b2) < df.n_vocab && bp2 >= 0.14f) {
+                    int32_t a_d1 = -1, a_d2 = -1, a_d3 = -1;
+                    float a_dp1 = 0.0f, a_dp2 = 0.0f, a_dp3 = 0.0f;
+                    int32_t b2_d1 = -1, b2_d2 = -1, b2_d3 = -1;
+                    float b2_dp1 = 0.0f, b2_dp2 = 0.0f, b2_dp3 = 0.0f;
+                    if (eval_step_top3(n_a + 1u, b1, a_d1, a_dp1, a_d2, a_dp2, a_d3, a_dp3) &&
+                        a_d1 >= 0 && a_dp1 >= 0.22f &&
+                        eval_step_top3(n_a + 1u, b2, b2_d1, b2_dp1, b2_d2, b2_dp2, b2_d3, b2_dp3) &&
+                        b2_d1 >= 0 && b2_dp1 >= 0.24f) {
+                        const float comb_reach = base_r * (bp1 + bp2);
+                        const float dual_score = base_r * (
+                            bp1 * (1.0f + 0.45f * a_dp1) +
+                            bp2 * (1.0f + 0.45f * b2_dp1)) + 0.02f;
+                        if (comb_reach >= (stoch_wide_tree ? 0.30f : 0.27f) &&
+                            dual_score > best_score + 0.015f) {
+                            best_acc     = n_a;
+                            best_cols    = 4u;
+                            best_dual2x2 = true;
+                            best_score   = dual_score;
+                            best_reach   = comb_reach;
+                            best_toks[0] = b1;
+                            best_toks[1] = a_d1;
+                            best_toks[2] = b2;
+                            best_toks[3] = b2_d1;
+                        }
+                    }
                 }
             }
         }
@@ -3762,18 +3797,25 @@ static uint32_t qwen_glim_dflash2_draft_block_impl(
             uint32_t c_cols = 0u;
             float c_score = 0.0f;
             if (eval_pf_rollout(k, alt_t, div_reach, c_toks, c_cols, c_score) && c_score > best_score) {
-                best_acc   = k;
-                best_cols  = c_cols;
-                best_score = c_score;
-                best_reach = div_reach;
+                best_acc     = k;
+                best_cols    = c_cols;
+                best_dual2x2 = false;
+                best_score   = c_score;
+                best_reach   = div_reach;
                 for (uint32_t j = 0u; j < c_cols; ++j) best_toks[j] = c_toks[j];
             }
         }
 
-        const float min_pf_reach = stoch_wide_tree ? 0.24f : 0.22f;
-        if (best_cols >= 3u && best_cols <= 4u && best_reach >= min_pf_reach) {
+        const uint32_t min_emit_cols = stoch_wide_tree ? 2u : 3u;
+        const float min_pf_reach = (best_cols == 2u)
+            ? 0.34f
+            : (stoch_wide_tree ? 0.24f : 0.22f);
+        if (best_cols >= min_emit_cols && best_cols <= 4u && best_reach >= min_pf_reach) {
             out_draft_ids[18] = static_cast<int32_t>(
-                0x50460000u | ((best_acc & 0x0Fu) << 8u) | (best_cols & 0xFFu));
+                0x50460000u |
+                (best_dual2x2 ? 0x00001000u : 0u) |
+                ((best_acc & 0x0Fu) << 8u) |
+                (best_cols & 0xFFu));
             for (uint32_t j = 0u; j < best_cols; ++j) {
                 out_draft_ids[19u + j] = best_toks[j];
             }
@@ -5107,16 +5149,32 @@ extern "C" __attribute__((visibility("default"))) void qwen_glim_dflash2_run_idl
         }
     } else {
         const int32_t last_a = sent_draft_ids[unp_na - 1u];
-        const float min_b_p  = is_stoch ? 0.28f : 0.26f;
+        const float min_b_p  = is_stoch ? 0.26f : 0.26f;
         const uint32_t d_tot = qwen_df2_walk_saved_lattice_unlocked(
             pb, /*start_step=*/0u, last_a, /*max_tot_draft=*/4u,
-            /*root_p_min=*/min_b_p, /*allow_tree=*/false, tmp18, &root_p1);
+            /*root_p_min=*/min_b_p, /*allow_tree=*/is_stoch, tmp18, &root_p1);
         const uint32_t pf_cols = (tmp18[0] > 0) ? std::min<uint32_t>(4u, static_cast<uint32_t>(tmp18[0])) : 0u;
-        const float min_joint  = is_stoch ? 0.24f : 0.25f;
-        if (d_tot >= 3u && pf_cols >= 3u && (full_prior * root_p1) >= min_joint) {
-            out_pf6[0] = static_cast<int32_t>(0x50460000u | ((unp_na & 0x0Fu) << 8u) | (pf_cols & 0xFFu));
-            for (uint32_t j = 0u; j < pf_cols; ++j) {
-                out_pf6[1u + j] = tmp18[1u + j];
+        const uint32_t pf_sb   = (tmp18[8] >= 0) ? static_cast<uint32_t>(tmp18[8]) : 99u;
+        const uint32_t pf_nb   = (tmp18[9] > 0)  ? static_cast<uint32_t>(tmp18[9]) : 0u;
+        // Dual-Root 2x2 [id1, a_d0] + [id2, b_d0] for stochastic Q4SK steps (`is_stoch == true`, never chopping greedy >=3-col chains!)
+        if (is_stoch && pf_cols >= 2u && pf_sb == 0u && pf_nb >= 2u &&
+            tmp18[1] >= 0 && tmp18[2] >= 0 && tmp18[10] >= 0 && tmp18[11] >= 0 &&
+            tmp18[10] != tmp18[1] && (full_prior * root_p1) >= 0.19f) {
+            out_pf6[0] = static_cast<int32_t>(0x50461000u | ((unp_na & 0x0Fu) << 8u) | 4u);
+            out_pf6[1] = tmp18[1];
+            out_pf6[2] = tmp18[2];
+            out_pf6[3] = tmp18[10];
+            out_pf6[4] = tmp18[11];
+        } else {
+            const uint32_t min_idle_cols = is_stoch ? 2u : 3u;
+            const float min_joint = (pf_cols == 2u)
+                ? 0.34f
+                : (is_stoch ? 0.24f : 0.25f);
+            if (d_tot >= min_idle_cols && pf_cols >= min_idle_cols && (full_prior * root_p1) >= min_joint) {
+                out_pf6[0] = static_cast<int32_t>(0x50460000u | ((unp_na & 0x0Fu) << 8u) | (pf_cols & 0xFFu));
+                for (uint32_t j = 0u; j < pf_cols; ++j) {
+                    out_pf6[1u + j] = tmp18[1u + j];
+                }
             }
         }
     }

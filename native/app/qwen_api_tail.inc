@@ -268,8 +268,12 @@
                         ? qwen_p3_ssd_prefix_dir
                         : ((!qwen_active_runtime_dir.empty() ? qwen_active_runtime_dir : std::string("/app0/glimmer15-runtime")) + "/prefix-cache");
                 const std::string kv1m_dir = (role_tag == "tail") ? (kv1m_base_dir + "-tail") : kv1m_base_dir;
+                const std::uint32_t kv1m_hot_ram_pages =
+                    (role_tag == "head")
+                        ? glimmer15::Glimmer1mTieredKvPager::kHeadHotRamPages
+                        : glimmer15::Glimmer1mTieredKvPager::kDefaultHotRamPages;
                 glimmer15::glimmer15_tiered_kv_1m().configure(
-                    n_ctx_live, phys_cells, glob_layers, k_row_b, v_row_b, kv1m_dir, role_tag, kv1m_ops);
+                    n_ctx_live, phys_cells, glob_layers, k_row_b, v_row_b, kv1m_dir, role_tag, kv1m_ops, kv1m_hot_ram_pages);
             }
         }
 #endif
@@ -856,7 +860,8 @@
                     {"lut_decode_dispatches", p1234[2]},
                     {"lut_ready", p1234[3]},
                     {"fp16_gemm_128x128_dispatches", fp16_disp},
-                    {"fp16_x_ring_bytes", fp16_x_bytes}
+                    {"fp16_x_ring_bytes", fp16_x_bytes},
+                    {"xfp16_elided_packs", (qwen_glim_xfp16_elided_packs_count ? qwen_glim_xfp16_elided_packs_count() : 0ull)}
                 };
                 std::uint64_t eg_st[6]{};
                 if (qwen_glim_eagle1l_stats) {
@@ -981,6 +986,8 @@
                         dp["head_pf_hits"]             = glimmer15_dual_client.head_pf_hits.load(std::memory_order_relaxed);
                         dp["head_pf_chain_runs"]       = glimmer15_dual_client.head_pf_chain_runs.load(std::memory_order_relaxed);
                         dp["head_pf_chain_hits"]       = glimmer15_dual_client.head_pf_chain_hits.load(std::memory_order_relaxed);
+                        dp["head_pf_branch2_hits"]     = glimmer15_dual_client.head_pf_branch2_hits.load(std::memory_order_relaxed);
+                        dp["head_pf_suffix_runs"]      = glimmer15_dual_client.head_pf_suffix_runs.load(std::memory_order_relaxed);
                         dp["tail_status_cached"]       = have_remote_tail;
                         if (have_remote_tail) {
                             dp["tail_n_ctx"]                    = remote_tail.n_ctx;
@@ -1011,6 +1018,7 @@
                         {"global_layers", kv1m_st.global_layers},
                         {"page_tokens", kv1m_st.page_tokens},
                         {"hot_ram_ring_pages", kv1m_st.hot_ram_ring_pages},
+                        {"hot_ram_direct_bytes", kv1m_st.hot_ram_direct_bytes},
                         {"active_archived_pages", kv1m_st.active_archived_pages},
                         {"active_ssd_pages", kv1m_st.active_ssd_pages},
                         {"max_logical_pos_seen", kv1m_st.max_logical_pos_seen},
@@ -2957,7 +2965,7 @@
                             } else if (!need_full_logits) {
                                 if (!glimmer15_dual::encode_q4am_packet_from_logits(
                                         raw_lg, tail_n_vocab, tx_logits_buf.data(), &greedy_tok0)) {
-                                    throw std::runtime_error("Dual-PS5 Tail final prefill non-finite logits");
+                                    throw std::runtime_error("Dual-PS5 Tail final prefill non-finite Q4AM logits");
                                 }
                                 out_lg_ptr   = tx_logits_buf.data();
                                 out_lg_bytes = glimmer15_dual::kDualQ4amBytes;
@@ -3762,10 +3770,13 @@
                                     const std::uint8_t actual_branch = ack_rescued_b ? 1u : (ack_rescued_c ? 2u : 0u);
                                     const std::uint32_t in_pf_hdr_s  = static_cast<std::uint32_t>(meta.draft_ids[14]);
                                     const bool in_pf_act_s           = ((in_pf_hdr_s & glimmer15_dual::kDualPfMagicMask) == glimmer15_dual::kDualPfMagicTag);
+                                    const bool in_pf_2x2_s           = ((in_pf_hdr_s & glimmer15_dual::kDualPfDualRoot2x2Bit) != 0u);
                                     const std::uint32_t in_pf_acc_s  = in_pf_hdr_s & 0x0Fu;
                                     const bool head_pf_just_hit_s    =
                                         in_pf_act_s && (actual_branch == 0u) &&
-                                        (n_commit == 1u + in_pf_acc_s) && (ack.bonus_tok == meta.draft_ids[15]);
+                                        (n_commit == 1u + in_pf_acc_s) &&
+                                        ((ack.bonus_tok == meta.draft_ids[15]) ||
+                                         (in_pf_2x2_s && meta.draft_ids[13] >= 0 && ack.bonus_tok == meta.draft_ids[13]));
                                     const std::uint32_t hit_chain_flg_s = (!meta_disable_head_pf && head_pf_just_hit_s) ? (1u << 24u) : 0u;
                                     const std::uint32_t hit_chain_bt_s  = (!meta_disable_head_pf && head_pf_just_hit_s)
                                         ? std::max<std::uint32_t>(eff_bt_s, use_sl_s ? 8u : 6u)
@@ -4005,10 +4016,13 @@
                             const std::uint32_t dec_cap_a_flag  = meta_enable_idle_la ? (1u << 21u) : 0u;
                             const std::uint32_t in_pf_hdr       = static_cast<std::uint32_t>(meta.draft_ids[14]);
                             const bool in_pf_active             = ((in_pf_hdr & glimmer15_dual::kDualPfMagicMask) == glimmer15_dual::kDualPfMagicTag);
+                            const bool in_pf_2x2                = ((in_pf_hdr & glimmer15_dual::kDualPfDualRoot2x2Bit) != 0u);
                             const std::int32_t in_pf_acc        = static_cast<std::int32_t>(in_pf_hdr & 0x0Fu);
                             const bool head_pf_just_hit         =
                                 in_pf_active && !tail_rescued_b && !tail_rescued_c &&
-                                (tail_n_acc == in_pf_acc) && (bonus_tok == meta.draft_ids[15]);
+                                (tail_n_acc == in_pf_acc) &&
+                                ((bonus_tok == meta.draft_ids[15]) ||
+                                 (in_pf_2x2 && meta.draft_ids[13] >= 0 && bonus_tok == meta.draft_ids[13]));
                             // Keep synchronous DFlash-2 strictly at `eff_bt` (`B = 4`, `_c4` 2-WG/WGP, `6.40 ms` = ZERO critical-path overhead!)
                             // on all normal steps (using Tail's ~25.5 ms idle GPU window for 4-col unmasked Pass-B!),
                             // and ONLY expand to `B = 7` (`multi_c4`, `K = 6`) when `head_pf_just_hit == true` (Head just saved 25.5 ms
@@ -4066,8 +4080,19 @@
                                             ++vpc;
                                         }
                                         if (vpc >= 2u) {
+                                            const bool is_2x2_out =
+                                                ((pf_hdr & glimmer15_dual::kDualPfDualRoot2x2Bit) != 0u) &&
+                                                (vpc == 4u) &&
+                                                (dtail.draft_ids[11] != dtail.draft_ids[9]);
+                                            const std::uint32_t out_vpc =
+                                                (((pf_hdr & glimmer15_dual::kDualPfDualRoot2x2Bit) != 0u) && !is_2x2_out)
+                                                    ? std::min<std::uint32_t>(2u, vpc)
+                                                    : vpc;
                                             dtail.draft_ids[8] = static_cast<std::int32_t>(
-                                                glimmer15_dual::kDualPfMagicTag | ((pf_acc & 0x0Fu) << 8u) | (vpc & 0xFFu));
+                                                glimmer15_dual::kDualPfMagicTag |
+                                                (is_2x2_out ? glimmer15_dual::kDualPfDualRoot2x2Bit : 0u) |
+                                                ((pf_acc & 0x0Fu) << 8u) |
+                                                (out_vpc & 0xFFu));
                                         }
                                     }
                                 }

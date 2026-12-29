@@ -35,6 +35,13 @@
 #include <unistd.h>
 #endif
 
+#if (defined(__PROSPERO__) || defined(__ORBIS__) || __has_include(<ps5platform/kernel.h>)) && (defined(__unix__) || defined(__FreeBSD__))
+#define GLIMMER15_KV1M_HAS_PS5_DIRECT_MEM 1
+#include <ps5platform/kernel.h>
+#else
+#define GLIMMER15_KV1M_HAS_PS5_DIRECT_MEM 0
+#endif
+
 namespace glimmer15 {
 
 struct PageHash128 {
@@ -82,6 +89,7 @@ struct Glimmer1mTieredKvStats {
     std::uint32_t global_layers              = 0u;
     std::uint32_t page_tokens                = 64u;
     std::uint32_t hot_ram_ring_pages         = 0u;
+    std::uint64_t hot_ram_direct_bytes       = 0u;
     std::uint32_t active_archived_pages      = 0u;
     std::uint32_t active_ssd_pages           = 0u;
     std::int32_t  max_logical_pos_seen       = -1;
@@ -229,6 +237,7 @@ public:
     static constexpr std::uint32_t kTotalHeadSubGroups  = kKvHeads * kSubGroupsPerKvHead; // 4 x 128-dim subgroups
     static constexpr std::uint32_t kMaxSubQueries       = kMaxQuerySpans * kTotalHeadSubGroups; // 128 Z-scored sub-queries
     static constexpr std::uint32_t kDefaultHotRamPages  = 256u;     // 16,384 tokens in GDDR6 Hot RAM Ring (~45.5 MiB Head / 39 MiB Tail)
+    static constexpr std::uint32_t kHeadHotRamPages     = 4096u;    // 262,144 tokens in Head Write-Back GDDR6 Direct RAM (~728 MiB, +16K GPU = 278.5K pure RAM!)
     static constexpr std::uint32_t kMaxVaultPages       = 32768u;   // 2,097,152 tokens (2M) persistent content-addressed NVMe page pool
     static constexpr std::uint32_t kVaultHashBuckets    = 65536u;   // O(1) open-addressing PageHash128 -> vault_slot table
     static constexpr std::uint32_t kMaxVaultCheckpoints = 32u;      // 32 Aged-LFU SWA + DFlash-2 + PageChain checkpoints
@@ -345,8 +354,7 @@ public:
             vault_enabled_ = false;
         }
 
-        hot_ram_storage_.clear();
-        hot_ram_storage_.shrink_to_fit();
+        hot_ram_storage_.release();
         io_free_bufs_.clear();
         active_prompt_hashes_.clear();
         for (auto & sl : index_slabs_) sl.reset();
@@ -365,6 +373,9 @@ public:
             load_vault_index_unlocked();
         }
         if (enabled_) {
+            if (role_tag_ == "head" && hot_ram_cap_pages_ > kDefaultHotRamPages) {
+                (void)ensure_hot_ram_allocated_unlocked();
+            }
             io_stop_   = false;
             io_thread_ = std::thread([this]() { io_worker_loop(); });
         }
@@ -405,6 +416,7 @@ public:
         st.global_layers              = n_layers_;
         st.page_tokens                = kPageTokens;
         st.hot_ram_ring_pages         = enabled_ ? hot_ram_cap_pages_ : 0u;
+        st.hot_ram_direct_bytes       = enabled_ ? hot_ram_storage_.direct_bytes() : 0u;
         st.active_archived_pages      = active_archived_pages_;
         st.active_ssd_pages           = active_ssd_pages_;
         st.max_logical_pos_seen       = max_logical_pos_seen_;
@@ -1371,8 +1383,47 @@ private:
     std::array<std::uint32_t, kPhysicalFrames>  frame_quest_epoch_{};
     std::array<float, kPhysicalFrames>          frame_quest_score_{};
 
-    // Tier 1: Lazy Hot RAM Ring (`hot_ram_cap_pages_ * page_bytes_`)
-    std::vector<std::uint8_t>                   hot_ram_storage_;
+    // Tier 1: Lazy Hot RAM Ring (`hot_ram_cap_pages_ * page_bytes_`) backed by Write-Back GDDR6 Direct Memory on PS5
+    struct HotRamDirectArena {
+        std::uint8_t *            direct_ptr         = nullptr;
+        std::int64_t              direct_phys        = -1;
+        std::size_t               direct_alloc_bytes = 0u;
+        std::size_t               logical_bytes      = 0u;
+        std::vector<std::uint8_t> heap_fallback;
+
+        HotRamDirectArena() = default;
+        ~HotRamDirectArena() { release(); }
+        HotRamDirectArena(const HotRamDirectArena &) = delete;
+        HotRamDirectArena & operator=(const HotRamDirectArena &) = delete;
+
+        std::uint8_t * data() noexcept {
+            return direct_ptr ? direct_ptr : (heap_fallback.empty() ? nullptr : heap_fallback.data());
+        }
+        const std::uint8_t * data() const noexcept {
+            return direct_ptr ? direct_ptr : (heap_fallback.empty() ? nullptr : heap_fallback.data());
+        }
+        std::size_t size() const noexcept { return logical_bytes; }
+        std::uint64_t direct_bytes() const noexcept { return static_cast<std::uint64_t>(direct_alloc_bytes); }
+
+        void release() noexcept {
+#if GLIMMER15_KV1M_HAS_PS5_DIRECT_MEM
+            if (direct_ptr && direct_alloc_bytes > 0u) {
+                (void)sceKernelMunmap(direct_ptr, direct_alloc_bytes);
+            }
+            if (direct_phys >= 0 && direct_alloc_bytes > 0u) {
+                (void)sceKernelReleaseDirectMemory(direct_phys, direct_alloc_bytes);
+            }
+#endif
+            direct_ptr         = nullptr;
+            direct_phys        = -1;
+            direct_alloc_bytes = 0u;
+            logical_bytes      = 0u;
+            heap_fallback.clear();
+            heap_fallback.shrink_to_fit();
+        }
+    };
+
+    HotRamDirectArena                           hot_ram_storage_;
     std::vector<std::int32_t>                   ram_slot_to_page_;
     std::uint32_t                               ram_ring_hand_ = 0u;
     std::vector<std::uint8_t>                   scratch_page_;
@@ -2113,14 +2164,111 @@ private:
         if (page_bytes_ == 0u) return false;
         const std::size_t want_bytes = std::size_t(hot_ram_cap_pages_) * page_bytes_;
         if (hot_ram_storage_.size() != want_bytes) {
-            hot_ram_storage_.assign(want_bytes, 0u);
+            hot_ram_storage_.release();
+            bool mapped_direct = false;
+#if GLIMMER15_KV1M_HAS_PS5_DIRECT_MEM
+            // Restrict Write-Back GDDR6 Direct-Memory Hot RAM Ring expansion strictly to Head (`role_tag_ == "head"`),
+            // leaving Tail's Direct RAM pool and RADV BO VA window 100% untouched (`256` pages = `39 MiB` heap ring).
+            const auto pool = (role_tag_ == "head" && hot_ram_cap_pages_ > kDefaultHotRamPages)
+                ? sceKernelGetDirectMemorySize()
+                : static_cast<std::int64_t>(0);
+            if (pool > 0) {
+                struct Span { std::int64_t lo, hi; };
+                Span stk[64];
+                int sp = 0;
+                stk[sp++] = { 0, pool };
+                std::uint64_t total_avail   = 0ull;
+                std::size_t   largest_avail = 0u;
+                int iters = 0;
+                while (sp > 0 && iters++ < 128) {
+                    const Span cur = stk[--sp];
+                    if (cur.hi - cur.lo < std::int64_t(PS5_KERNEL_DIRECT_ALIGNMENT)) continue;
+                    std::int64_t st = -1;
+                    std::size_t  av = 0u;
+                    if (sceKernelAvailableDirectMemorySize(
+                            cur.lo, cur.hi, PS5_KERNEL_DIRECT_ALIGNMENT, &st, &av) != 0 ||
+                        av == 0u || st < cur.lo) {
+                        continue;
+                    }
+                    total_avail += av;
+                    if (av > largest_avail) largest_avail = av;
+                    const std::int64_t ed = st + static_cast<std::int64_t>(av);
+                    if (st > cur.lo && sp < 64) stk[sp++] = { cur.lo, st };
+                    if (ed < cur.hi && sp < 64) stk[sp++] = { ed, cur.hi };
+                }
+                // Hard Direct-RAM safety reserve floor on Head: >= 1,664 MiB at startup (~1,760-1,816 MiB steady-state free)
+                constexpr std::uint64_t reserve_floor = 1664ull << 20;
+                constexpr std::uint64_t kGran = 2ull << 20;
+                if (total_avail > reserve_floor + kGran && largest_avail >= kGran) {
+                    const std::uint64_t max_budget = std::min<std::uint64_t>(total_avail - reserve_floor, largest_avail) & ~(kGran - 1ull);
+                    std::uint32_t eff_pages = hot_ram_cap_pages_;
+                    std::uint64_t need_aligned = ((std::uint64_t(eff_pages) * page_bytes_ + kGran - 1ull) / kGran) * kGran;
+                    if (need_aligned > max_budget) {
+                        const std::uint32_t fit_pages = static_cast<std::uint32_t>(max_budget / page_bytes_);
+                        eff_pages    = std::max<std::uint32_t>(16u, std::min<std::uint32_t>(hot_ram_cap_pages_, fit_pages));
+                        need_aligned = ((std::uint64_t(eff_pages) * page_bytes_ + kGran - 1ull) / kGran) * kGran;
+                    }
+                    if (eff_pages >= 16u && need_aligned <= max_budget) {
+                        std::int64_t phys = -1;
+                        const auto alloc_b = static_cast<std::size_t>(need_aligned);
+                        std::size_t map_align = static_cast<std::size_t>(kGran);
+                        if (sceKernelAllocateDirectMemory(
+                                0, pool, alloc_b, map_align,
+                                PS5_KERNEL_DIRECT_TYPE_CPU, &phys) != 0 || phys < 0) {
+                            phys = -1;
+                            map_align = PS5_KERNEL_DIRECT_ALIGNMENT;
+                            (void)sceKernelAllocateDirectMemory(
+                                0, pool, alloc_b, map_align,
+                                PS5_KERNEL_DIRECT_TYPE_CPU, &phys);
+                        }
+                        if (phys >= 0) {
+                            // Map inside `PS5_AI_DATA_VA_BASE .. PS5_AI_DATA_VA_END` (`[0x7d00000000, 0x8000000000)`),
+                            // strictly disjoint from RADV's `[0x4000000000, 0x7d00000000)` BO granule hint region!
+                            constexpr std::uintptr_t kRadvBoVaLo = 0x4000000000ull;
+                            constexpr std::uintptr_t kDataVaBase = 0x7d00000000ull;
+                            constexpr std::uintptr_t kHotRamHint = 0x7f00000000ull;
+                            void * addr = reinterpret_cast<void *>(kHotRamHint);
+                            if (sceKernelMapDirectMemory(
+                                    &addr, alloc_b,
+                                    PS5_KERNEL_PROT_CPU_READ | PS5_KERNEL_PROT_CPU_WRITE,
+                                    0, phys, map_align) == 0 && addr != nullptr) {
+                                const auto va = reinterpret_cast<std::uintptr_t>(addr);
+                                const bool va_disjoint = (va >= kDataVaBase) || (va + alloc_b <= kRadvBoVaLo);
+                                if (va_disjoint) {
+                                    hot_ram_cap_pages_                  = eff_pages;
+                                    hot_ram_storage_.direct_ptr         = static_cast<std::uint8_t *>(addr);
+                                    hot_ram_storage_.direct_phys        = phys;
+                                    hot_ram_storage_.direct_alloc_bytes = alloc_b;
+                                    hot_ram_storage_.logical_bytes      = std::size_t(eff_pages) * page_bytes_;
+                                    mapped_direct                       = true;
+                                } else {
+                                    (void)sceKernelMunmap(addr, alloc_b);
+                                    (void)sceKernelReleaseDirectMemory(phys, alloc_b);
+                                }
+                            } else {
+                                (void)sceKernelReleaseDirectMemory(phys, alloc_b);
+                            }
+                        }
+                    }
+                }
+                if (!mapped_direct && hot_ram_cap_pages_ > kDefaultHotRamPages) {
+                    // Never allow > 256 pages (~45 MiB) to spill into PS5's 419 MiB Flexible Memory pool
+                    hot_ram_cap_pages_ = kDefaultHotRamPages;
+                }
+            }
+#endif
+            if (!mapped_direct) {
+                const std::size_t fb_bytes = std::size_t(hot_ram_cap_pages_) * page_bytes_;
+                hot_ram_storage_.heap_fallback.assign(fb_bytes, 0u);
+                hot_ram_storage_.logical_bytes = fb_bytes;
+            }
             ram_slot_to_page_.assign(hot_ram_cap_pages_, -1);
             ram_ring_hand_ = 0u;
         }
         if (scratch_page_.size() != page_bytes_) {
             scratch_page_.assign(page_bytes_, 0u);
         }
-        return true;
+        return hot_ram_storage_.data() != nullptr;
     }
 
     bool ensure_ssd_open_unlocked() {

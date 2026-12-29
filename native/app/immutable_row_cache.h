@@ -317,13 +317,21 @@ public:
                 PS5_KERNEL_DIRECT_TYPE_CPU, &phys) != 0 || phys < 0) {
             return false;
         }
-        void * addr = nullptr;
+        // Map inside `[PS5_AI_DATA_VA_BASE, 0x7d80000000)` (`[0x7d00000000, 0x7d80000000)`) so CPU Direct-RAM
+        // embedding mirrors never consume RADV's `< 4 GiB` 32-bit shader register-table window or `[0x4000000000, 0x7d00000000)` BO region!
+        void * addr = reinterpret_cast<void *>(std::uintptr_t(0x7d00000000ull));
         if (sceKernelMapDirectMemory(
                 &addr, alloc_b,
                 PS5_KERNEL_PROT_CPU_READ | PS5_KERNEL_PROT_CPU_WRITE,
                 0, phys, PS5_KERNEL_DIRECT_ALIGNMENT) != 0 || !addr) {
-            (void)sceKernelReleaseDirectMemory(phys, alloc_b);
-            return false;
+            addr = reinterpret_cast<void *>(std::uintptr_t(0x7d60000000ull));
+            if (sceKernelMapDirectMemory(
+                    &addr, alloc_b,
+                    PS5_KERNEL_PROT_CPU_READ | PS5_KERNEL_PROT_CPU_WRITE,
+                    0, phys, PS5_KERNEL_DIRECT_ALIGNMENT) != 0 || !addr) {
+                (void)sceKernelReleaseDirectMemory(phys, alloc_b);
+                return false;
+            }
         }
         auto * dst = static_cast<unsigned char *>(addr);
         constexpr std::size_t kChunk = 4ull << 20;

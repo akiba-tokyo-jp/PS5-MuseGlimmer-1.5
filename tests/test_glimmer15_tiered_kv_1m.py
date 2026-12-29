@@ -627,6 +627,51 @@ int main(int argc, char ** argv) {
                         sw_v);
         }
     }
+
+    // 7. Plan 3: Head 4,096-Page (262,144-Token) GDDR6 Hot RAM KV Ring (`kHeadHotRamPages = 4096u`):
+    //    Verify > 40K-token uncached ingestion + Quest Top-K retrieval hits 100% RAM (`0` NVMe SSD reads/writes)!
+    {
+        static_assert(glimmer15::Glimmer1mTieredKvPager::kHeadHotRamPages == 4096u, "Head Hot RAM Ring must be 4096 pages (256K tokens)");
+        MockGpuKvBase gpu_h256k(kLayers);
+        glimmer15::Glimmer1mTieredKvPager pager_h256k;
+        pager_h256k.configure(
+            1048576u, 16384u, kLayers, kKRowBytes, kVRowBytes,
+            ssd_dir, "head", ops, glimmer15::Glimmer1mTieredKvPager::kHeadHotRamPages);
+        assert(pager_h256k.is_enabled());
+        assert(pager_h256k.get_stats().hot_ram_ring_pages == 4096u);
+
+        for (uint32_t g_base = 0u; g_base < 640u; g_base += 8u) {
+            std::vector<uint8_t> chunk_inter;
+            chunk_inter.reserve(8u * size_t(kPageToks) * kLayers * (kKRowBytes + kVRowBytes));
+            for (uint32_t sub = 0u; sub < 8u; ++sub) {
+                const uint32_t g = g_base + sub;
+                const float * ndir = nullptr;
+                for (int n = 0; n < 4; ++n) if (needle_pages[n] == g) ndir = needle_dirs[n];
+                build_page_interleaved(g, ndir, inter_buf, canon_buf);
+                chunk_inter.insert(chunk_inter.end(), inter_buf.begin(), inter_buf.end());
+            }
+            const int32_t p0 = static_cast<int32_t>(g_base * kPageToks);
+            assert(pager_h256k.before_batch(&gpu_h256k, p0, 512u));
+            assert(gpu_h256k.insert_tokens(p0, 512u, chunk_inter.data()));
+        }
+        const uint32_t sw_h256k = pager_h256k.retrieve_and_swap_topk(&gpu_h256k, 640u * kPageToks, q_cap.data(), kLayers, kQToks);
+        assert(sw_h256k > 0u);
+        const auto st_h256k = pager_h256k.get_stats();
+        assert(st_h256k.hot_ram_ring_pages == 4096u);
+        assert(st_h256k.ram_tier_hits > 0u);
+        assert(st_h256k.ssd_tier_writes == 0u);
+        assert(st_h256k.ssd_tier_reads == 0u);
+        for (uint32_t pg : must_have) {
+            const int32_t rf = pager_h256k.get_page_resident_frame(pg);
+            assert(rf >= 4 && rf < 240);
+            assert(MockGpuKvBase::cb_read_frame(&gpu_h256k, static_cast<uint32_t>(rf), readback.data(), kPageBytes));
+            assert(readback == expected_frames[pg]);
+        }
+        std::printf("OK_HEAD_256K_RAM_RING ram_hits=%llu ssd_writes=%llu ssd_reads=%llu\n",
+                    static_cast<unsigned long long>(st_h256k.ram_tier_hits),
+                    static_cast<unsigned long long>(st_h256k.ssd_tier_writes),
+                    static_cast<unsigned long long>(st_h256k.ssd_tier_reads));
+    }
     return 0;
 }
 """
@@ -673,6 +718,7 @@ class TestGlimmer15TieredKv1m(unittest.TestCase):
             self.assertEqual(run.returncode, 0, f"Harness failed:\nSTDOUT:\n{run.stdout}\nSTDERR:\n{run.stderr}")
             self.assertIn("OK_1M_PAGER", run.stdout)
             self.assertIn("OK_1M_VAULT", run.stdout)
+            self.assertIn("OK_HEAD_256K_RAM_RING", run.stdout)
 
 
 if __name__ == "__main__":

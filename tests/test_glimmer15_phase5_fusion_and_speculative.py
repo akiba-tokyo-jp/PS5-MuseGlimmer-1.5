@@ -50,11 +50,12 @@ class Glimmer15Phase5FusionAndSpeculativeTest(unittest.TestCase):
             self.assertTrue(hdr.is_file())
             hdr_txt = hdr.read_text(encoding="utf-8")
             spv_files = sorted((out_dir / "ps5_gdn_shaders").glob("qwen_ps5_glim_*.spv"))
-            self.assertEqual(len(spv_files), 115)
+            self.assertEqual(len(spv_files), 116)
             for req_sym in (
                 "qwen_ps5_glim_gqa16_fa_spv",
                 "qwen_ps5_glim_gqa16_prefill_fa_spv",
                 "qwen_ps5_glim_pack_x_fp16_spv",
+                "qwen_ps5_glim_pnp_fp16_spv",
                 "qwen_ps5_glim_gemm_fp16_128x128_spv",
                 "qwen_ps5_glim_qkvg_gemm_fp16_128x128_spv",
                 "qwen_ps5_glim_fgu_gemm_fp16_128x128_spv",
@@ -179,8 +180,9 @@ class Glimmer15Phase5FusionAndSpeculativeTest(unittest.TestCase):
         self.assertIn("verify_toks[5]", optim_text)
         # Ensure arbitrary-length flash_attn sub-chunker (128-tok on GLIMMER15_NATIVE_TITLE, 32-tok fallback) handles unaligned N (no % 32 gate!)
         fa_idx = hooks_text.rindex("void __wrap__Z18ggml_vk_flash_attn")
-        fa_body = hooks_text[fa_idx : fa_idx + 4200]
+        fa_body = hooks_text[fa_idx : fa_idx + 5600]
         self.assertIn("constexpr int64_t kPrefillFaChunkQ = 128;", fa_body)
+        self.assertIn("tagged_orig_kv", fa_body)
         self.assertNotIn("(q->ne[1] % 32) == 0", fa_body)
         self.assertIn("std::min<int64_t>(kPrefillFaChunkQ, n_q - off)", fa_body)
 
@@ -370,6 +372,7 @@ class Glimmer15Phase5FusionAndSpeculativeTest(unittest.TestCase):
             self.assertEqual(rr.returncode, 0, rr.stderr)
 
 
+
     def test_stage_a_pnp_qknr_wog_numerical_parity_and_fence_coalescing(self) -> None:
         hooks_text = (ROOT / "native/app/qwen_vk_fused_hooks.inc").read_text(encoding="utf-8")
         base_build_text = (ROOT / "tools/build_openai_api_server.py").read_text(encoding="utf-8")
@@ -510,6 +513,7 @@ class Glimmer15Phase5FusionAndSpeculativeTest(unittest.TestCase):
             self.assertEqual(rc.returncode, 0, rc.stderr)
             rr = subprocess.run([str(exe)], capture_output=True, text=True)
             self.assertEqual(rr.returncode, 0, rr.stderr)
+
 
 
     def test_stage_b_soa4_transposer_and_v_pk_fma_f16_gemm_parity(self) -> None:
@@ -873,6 +877,7 @@ class Glimmer15Phase5FusionAndSpeculativeTest(unittest.TestCase):
             self.assertEqual(rr.returncode, 0, rr.stderr)
 
 
+
     def test_c3_wave64_dispatch_and_eagle1l_direct_ram_safety_contracts(self) -> None:
         import pack_glimmer15_eagle1l as pack_eg
 
@@ -1204,6 +1209,7 @@ class Glimmer15Phase5FusionAndSpeculativeTest(unittest.TestCase):
             self.assertEqual(rc.returncode, 0, rc.stderr)
             rr = subprocess.run([str(exe)], capture_output=True, text=True)
             self.assertEqual(rr.returncode, 0, rr.stderr)
+
 
 
     def test_loop_breaker_and_softcapped_sampling_controller_cpp20(self) -> None:
@@ -1777,6 +1783,7 @@ class Glimmer15Phase5FusionAndSpeculativeTest(unittest.TestCase):
             self.assertEqual(rc.returncode, 0, rc.stderr)
             rr = subprocess.run([str(exe)], capture_output=True, text=True)
             self.assertEqual(rr.returncode, 0, rr.stderr)
+
 
 
     def test_dual_bigapp_q16_q4_q4t2_wire_compression_and_early_logit_tree8_rpc(self) -> None:
@@ -2503,12 +2510,12 @@ class Glimmer15Phase5FusionAndSpeculativeTest(unittest.TestCase):
         self.assertIn("qwen_kv_set_kq_mask_span", glim_build_text)
         self.assertIn("pack_compact_kv", glim_build_text)
 
-        # Plan 3: Dual-PS5 1024-token prefill body + 40 MiB X_fp16 ring + lazy Head cached_stage + Single-PS5 512 preserved
+        # Plan 3: Dual-PS5 1024-token prefill body + 54 MiB disjoint X_fp16 ring + lazy Head cached_stage + Single-PS5 512 preserved
         self.assertIn("kDualMaxPrefill    = 1024u;", dual_text)
         self.assertIn("kHeadTapMaxCols  = 1024ull;", df2_text)
         self.assertIn("g_glim_head_tap.cached_stage.clear();", df2_text)
         self.assertIn("runtime_tail_max_cols   = (target_n_layer == 52u) ? 512u", df2_text)
-        self.assertIn("kQwenGlimFp16XBufBytes = 41943040ull;", hooks_text)
+        self.assertIn("kQwenGlimFp16XBufBytes = 54ull << 20;", hooks_text)
         self.assertIn("max_batch=1024,", glim_build_text)
         self.assertIn("if (pv >= 1 && pv <= 1024) configured_prefill_tokens = pv;", api_build_text)
         self.assertIn("async_tap_cols", tail_text)
@@ -2638,6 +2645,7 @@ class Glimmer15Phase5FusionAndSpeculativeTest(unittest.TestCase):
             self.assertEqual(rc.returncode, 0, rc.stderr)
             rr = subprocess.run([str(exe)], capture_output=True, text=True)
             self.assertEqual(rr.returncode, 0, rr.stderr)
+
 
     def test_gqa16_prefill_fa_direct_quant_numerical_parity(self) -> None:
         comp_txt = (ROOT / "native/app/ps5_glim_gqa16_prefill_fa.comp").read_text(encoding="utf-8")
@@ -2916,6 +2924,292 @@ class Glimmer15Phase5FusionAndSpeculativeTest(unittest.TestCase):
                     const double cos_sim = dot_ab / (std::sqrt(na) * std::sqrt(nb));
                     assert(max_abs_err < 1.5e-3f);
                     assert(cos_sim > 0.999999);
+                    return 0;
+                }
+                """,
+                encoding="utf-8",
+            )
+            rc = subprocess.run([cxx, "-std=c++20", "-O2", str(src), "-o", str(exe)], capture_output=True, text=True)
+            self.assertEqual(rc.returncode, 0, rc.stderr)
+            rr = subprocess.run([str(exe)], capture_output=True, text=True)
+            self.assertEqual(rr.returncode, 0, rr.stderr)
+
+    def test_plan12_dual_root_head_pf_and_pnp_fgu_direct_xfp16_tile_parity(self) -> None:
+        dual_text = (ROOT / "native/app/glimmer15_dual_pipeline.h").read_text(encoding="utf-8")
+        df2_text = (ROOT / "native/app/glimmer15_dflash2_vulkan.inc").read_text(encoding="utf-8")
+        tail_text = (ROOT / "native/app/qwen_api_tail.inc").read_text(encoding="utf-8")
+        optim_text = (ROOT / "native/app/qwen_api_optim.h").read_text(encoding="utf-8")
+        hooks_text = (ROOT / "native/app/qwen_vk_fused_hooks.inc").read_text(encoding="utf-8")
+        pnp_fp16_text = (ROOT / "native/app/ps5_glim_pnp_fp16.comp").read_text(encoding="utf-8")
+        gemm_fp16_text = (ROOT / "native/app/ps5_glim_gemm_fp16_128x128.comp").read_text(encoding="utf-8")
+        glim_build_text = (ROOT / "tools/build_glimmer15_openai_server.py").read_text(encoding="utf-8")
+
+        # Plan 1: Dual-Root 2x2 Head 28L idle-window prefetch + live-session >=12-gram Suffix continuation prefetch
+        self.assertIn("kDualPfDualRoot2x2Bit", dual_text)
+        self.assertIn("kDualPfDualRoot2x2Bit", tail_text)
+        self.assertIn("head_pf_branch2_hits", tail_text)
+        self.assertIn("head_pf_suffix_runs", tail_text)
+        self.assertIn("primary_is_recent", optim_text)
+        self.assertIn("stage_local_prefetch_hint", dual_text)
+        self.assertIn("0x50461000u", df2_text)
+
+        # Plan 2: Fused 4-Col PNP -> X_fp16 (ps5_glim_pnp_fp16.comp) + Fused FGU SwiGLU -> Direct X_fp16 + 54 MiB disjoint ring
+        self.assertIn("[[dont_unroll]] for (uint cc = 0u; cc < 4u; ++cc)", pnp_fp16_text)
+        self.assertIn("if (p.d_stride == 0u)", gemm_fp16_text)
+        self.assertIn("kQwenGlimFp16XBufBytes = 54ull << 20;", hooks_text)
+        self.assertIn("kQwenGlimFp16X6656Off  = 40ull << 20;", hooks_text)
+        self.assertIn("kQwenGlimPnpXf16Magic", hooks_text)
+        self.assertIn("kQwenGlimFguXf16Magic", hooks_text)
+        self.assertIn('"xfp16_elided_packs"', tail_text)
+        self.assertIn("if (pnpa_node) pnpa_node->op_params[3] = 1;", glim_build_text)
+        self.assertIn("pnpf->op_params[3] = next_qkvg_fp16 ? 1 : 0;", glim_build_text)
+        self.assertIn("gu->src[3] = model.layers[il].ffn_down;", glim_build_text)
+
+        cxx = shutil.which("clang++") or shutil.which("g++")
+        if not cxx:
+            self.skipTest("Host C++20 compiler not available")
+
+        with tempfile.TemporaryDirectory() as td:
+            src = Path(td) / "pnp_fgu_xfp16_parity.cpp"
+            exe = Path(td) / "pnp_fgu_xfp16_parity"
+            src.write_text(
+                r"""
+                #include <algorithm>
+                #include <array>
+                #include <cassert>
+                #include <cmath>
+                #include <cstdint>
+                #include <cstring>
+                #include <random>
+                #include <vector>
+
+                static inline uint16_t f32_to_f16(float f) {
+                    uint32_t x;
+                    std::memcpy(&x, &f, 4);
+                    uint32_t sign = (x >> 16) & 0x8000u;
+                    int32_t exp = int32_t((x >> 23) & 0xFFu) - 127 + 15;
+                    uint32_t mant = x & 0x7FFFFFu;
+                    if (exp <= 0) {
+                        if (exp < -10) return uint16_t(sign);
+                        mant = (mant | 0x800000u) >> (1 - exp);
+                        return uint16_t(sign | ((mant + 0x1000u) >> 13));
+                    } else if (exp >= 31) {
+                        return uint16_t(sign | 0x7C00u);
+                    }
+                    return uint16_t(sign | (uint32_t(exp) << 10) | ((mant + 0x1000u) >> 13));
+                }
+
+                static inline uint32_t pack_half2x16(float a, float b) {
+                    const float ca = std::clamp(a, -65504.0f, 65504.0f);
+                    const float cb = std::clamp(b, -65504.0f, 65504.0f);
+                    return uint32_t(f32_to_f16(ca)) | (uint32_t(f32_to_f16(cb)) << 16u);
+                }
+
+                struct Uvec4 {
+                    uint32_t x, y, z, w;
+                    bool operator==(const Uvec4 & o) const {
+                        return x == o.x && y == o.y && z == o.z && w == o.w;
+                    }
+                };
+
+                // Reference `ps5_glim_pack_x_fp16.comp` mode=0 (128x32 tile-swizzled FP16 uvec4 packer)
+                static void ref_pack_x_fp16(const float * src_f32, uint32_t ncols, uint32_t n_cols, std::vector<Uvec4> & dst) {
+                    const uint32_t n_k32  = ncols >> 5u;
+                    const uint32_t n_wg_y = (n_cols + 127u) >> 7u;
+                    dst.assign(size_t(n_wg_y) * n_k32 * 512u, Uvec4{0, 0, 0, 0});
+                    for (uint32_t wg_y = 0; wg_y < n_wg_y; ++wg_y) {
+                        for (uint32_t k32 = 0; k32 < n_k32; ++k32) {
+                            uint32_t s_xh[128 * 17]{};
+                            for (uint32_t lcol = 0; lcol < 128u; ++lcol) {
+                                const uint32_t gcol = wg_y * 128u + lcol;
+                                for (uint32_t b_k4 = 0; b_k4 < 8u; ++b_k4) {
+                                    float v0 = 0.f, v1 = 0.f, v2 = 0.f, v3 = 0.f;
+                                    if (gcol < n_cols) {
+                                        const size_t base = size_t(gcol) * ncols + ((k32 << 3u) + b_k4) * 4u;
+                                        v0 = src_f32[base + 0]; v1 = src_f32[base + 1];
+                                        v2 = src_f32[base + 2]; v3 = src_f32[base + 3];
+                                    }
+                                    s_xh[lcol * 17u + (b_k4 << 1u) + 0u] = pack_half2x16(v0, v1);
+                                    s_xh[lcol * 17u + (b_k4 << 1u) + 1u] = pack_half2x16(v2, v3);
+                                }
+                            }
+                            const size_t out_base = (size_t(wg_y) * n_k32 + k32) * 512u;
+                            for (uint32_t idx = 0; idx < 512u; ++idx) {
+                                const uint32_t c32 = idx >> 4u;
+                                const uint32_t kp  = idx & 15u;
+                                const uint32_t c0  = c32 << 2u;
+                                dst[out_base + idx] = Uvec4{
+                                    s_xh[(c0 + 0u) * 17u + kp],
+                                    s_xh[(c0 + 1u) * 17u + kp],
+                                    s_xh[(c0 + 2u) * 17u + kp],
+                                    s_xh[(c0 + 3u) * 17u + kp],
+                                };
+                            }
+                        }
+                    }
+                }
+
+                int main() {
+                    std::mt19937 rng(20261229u);
+                    std::normal_distribution<float> nd(0.0f, 0.85f);
+
+                    // 1. Verify `ps5_glim_pnp_fp16.comp` (6656-dim x 131 unaligned cols -> 256 padded cols = 64 WGs of 4 cols)
+                    {
+                        constexpr uint32_t K = 6656u;
+                        constexpr uint32_t N = 131u; // exercises partial 4-col WG (128..130 + zero-pad 131) AND zero-pad WGs (132..255)!
+                        constexpr float eps1 = 1e-6f, eps2 = 1e-6f;
+                        std::vector<float> x(size_t(K) * N), rin(size_t(K) * N), w1(K), w2(K);
+                        for (float & v : x)   v = nd(rng);
+                        for (float & v : rin) v = nd(rng);
+                        for (float & v : w1)  v = 0.8f + 0.2f * nd(rng);
+                        for (float & v : w2)  v = 0.9f + 0.2f * nd(rng);
+
+                        // Reference FP32 PNP + Reference `ps5_glim_pack_x_fp16.comp`
+                        std::vector<float> ref_res(size_t(K) * N, 0.0f), ref_pre(size_t(K) * N, 0.0f);
+                        for (uint32_t c = 0; c < N; ++c) {
+                            float ss1 = 0.0f;
+                            for (uint32_t i = 0; i < K; ++i) ss1 += x[size_t(c) * K + i] * x[size_t(c) * K + i];
+                            const float sc1 = 1.0f / std::sqrt(ss1 * (1.0f / 6656.0f) + eps1);
+                            float ss2 = 0.0f;
+                            for (uint32_t i = 0; i < K; ++i) {
+                                const float u = rin[size_t(c) * K + i] + (x[size_t(c) * K + i] * sc1) * w1[i];
+                                ref_res[size_t(c) * K + i] = u;
+                                ss2 += u * u;
+                            }
+                            const float sc2 = 1.0f / std::sqrt(ss2 * (1.0f / 6656.0f) + eps2);
+                            for (uint32_t i = 0; i < K; ++i) {
+                                ref_pre[size_t(c) * K + i] = (ref_res[size_t(c) * K + i] * sc2) * w2[i];
+                            }
+                        }
+                        std::vector<Uvec4> ref_tiles;
+                        ref_pack_x_fp16(ref_pre.data(), K, N, ref_tiles);
+
+                        // Exact simulation of `ps5_glim_pnp_fp16.comp` (`n_wgs = ((N + 127) & ~127) >> 2 = 64`)
+                        const uint32_t n_cols_pad = (N + 127u) & ~127u;
+                        const uint32_t n_wgs = n_cols_pad >> 2u;
+                        std::vector<float> sim_res(size_t(K) * N, 0.0f);
+                        std::vector<Uvec4> sim_tiles(ref_tiles.size(), Uvec4{0xDEADu, 0xDEADu, 0xDEADu, 0xDEADu});
+                        for (uint32_t global_c32 = 0; global_c32 < n_wgs; ++global_c32) {
+                            const uint32_t wg_y      = global_c32 >> 5u;
+                            const uint32_t local_c32 = global_c32 & 31u;
+                            const uint32_t c0        = global_c32 << 2u;
+                            if (c0 >= N) {
+                                for (uint32_t m = 0; m < 7u; ++m) {
+                                    for (uint32_t tid = 0; tid < 512u; ++tid) {
+                                        const uint32_t pidx = tid + 512u * m;
+                                        if (pidx < 3328u) {
+                                            sim_tiles[(wg_y * 208u + (pidx >> 4u)) * 512u + (local_c32 << 4u) + (pidx & 15u)] = Uvec4{0, 0, 0, 0};
+                                        }
+                                    }
+                                }
+                                continue;
+                            }
+                            std::array<std::vector<uint32_t>, 4> pk;
+                            for (int cc = 0; cc < 4; ++cc) pk[cc].assign(3328u, 0u);
+                            for (uint32_t cc = 0; cc < 4u; ++cc) {
+                                const uint32_t gcol = c0 + cc;
+                                if (gcol >= N) continue;
+                                float ss1 = 0.0f;
+                                for (uint32_t i = 0; i < K; ++i) ss1 += x[size_t(gcol) * K + i] * x[size_t(gcol) * K + i];
+                                const float sc1 = 1.0f / std::sqrt(ss1 * (1.0f / 6656.0f) + eps1);
+                                float ss2 = 0.0f;
+                                for (uint32_t i = 0; i < K; ++i) {
+                                    const float u = rin[size_t(gcol) * K + i] + (x[size_t(gcol) * K + i] * sc1) * w1[i];
+                                    sim_res[size_t(gcol) * K + i] = u;
+                                    ss2 += u * u;
+                                }
+                                const float sc2 = 1.0f / std::sqrt(ss2 * (1.0f / 6656.0f) + eps2);
+                                for (uint32_t pidx = 0; pidx < 3328u; ++pidx) {
+                                    const float p0 = (sim_res[size_t(gcol) * K + pidx * 2u + 0u] * sc2) * w2[pidx * 2u + 0u];
+                                    const float p1 = (sim_res[size_t(gcol) * K + pidx * 2u + 1u] * sc2) * w2[pidx * 2u + 1u];
+                                    pk[cc][pidx] = pack_half2x16(p0, p1);
+                                }
+                            }
+                            for (uint32_t m = 0; m < 7u; ++m) {
+                                for (uint32_t tid = 0; tid < 512u; ++tid) {
+                                    if (m < 6u || tid < 256u) {
+                                        const uint32_t pidx = tid + 512u * m;
+                                        sim_tiles[(wg_y * 208u + (pidx >> 4u)) * 512u + (local_c32 << 4u) + (pidx & 15u)] =
+                                            Uvec4{pk[0][pidx], pk[1][pidx], pk[2][pidx], pk[3][pidx]};
+                                    }
+                                }
+                            }
+                        }
+                        assert(sim_res == ref_res);
+                        assert(sim_tiles == ref_tiles); // 0-ULP bit-for-bit match across all 256 padded cols!
+                    }
+
+                    // 2. Verify `GLIM_FP16_FGU` (`d_stride == 0u` direct SwiGLU -> 128x32 X_fp16 tile output)
+                    {
+                        constexpr uint32_t M_OUT = 19968u; // Muse-Glimmer-1.5 30B FFN intermediate dim (divisible by 64 & 32)
+                        constexpr uint32_t N     = 131u;
+                        std::vector<float> gate(size_t(M_OUT) * N), up(size_t(M_OUT) * N), ref_swiglu(size_t(M_OUT) * N);
+                        for (float & v : gate) v = nd(rng);
+                        for (float & v : up)   v = nd(rng);
+                        for (size_t i = 0; i < ref_swiglu.size(); ++i) {
+                            const float g = std::clamp(gate[i], -65504.0f, 65504.0f);
+                            const float u = std::clamp(up[i],   -65504.0f, 65504.0f);
+                            ref_swiglu[i] = std::clamp((g / (1.0f + std::exp(-g))) * u, -65504.0f, 65504.0f);
+                        }
+                        std::vector<Uvec4> ref_fgu_tiles;
+                        ref_pack_x_fp16(ref_swiglu.data(), M_OUT, N, ref_fgu_tiles);
+
+                        const uint32_t n_wg_x    = M_OUT / 64u;
+                        const uint32_t n_wg_y    = (N + 127u) >> 7u;
+                        const uint32_t n_out_k32 = M_OUT >> 5u;
+                        std::vector<Uvec4> sim_fgu_tiles(ref_fgu_tiles.size(), Uvec4{0xBEEFu, 0xBEEFu, 0xBEEFu, 0xBEEFu});
+
+                        for (uint32_t wg_y = 0; wg_y < n_wg_y; ++wg_y) {
+                            const uint32_t wg_col0 = wg_y * 128u;
+                            for (uint32_t wg_x = 0; wg_x < n_wg_x; ++wg_x) {
+                                for (uint32_t tid = 0; tid < 256u; ++tid) {
+                                    const uint32_t warp_id = tid >> 6u;
+                                    const uint32_t lane    = tid & 63u;
+                                    const uint32_t warp_r  = warp_id >> 1u;
+                                    const uint32_t warp_c  = warp_id & 1u;
+                                    const uint32_t lr      = lane & 7u;
+                                    const uint32_t lc      = lane >> 3u;
+                                    const uint32_t g32_0   = (warp_r << 3u) + lr;
+                                    const uint32_t c32_0   = (warp_c << 4u) + lc;
+                                    const uint32_t c32_1   = c32_0 + 8u;
+
+                                    const uint32_t out_r0  = wg_x * 64u + (g32_0 << 2u);
+                                    const uint32_t out_k32 = (wg_x << 1u) + (g32_0 >> 3u);
+                                    const uint32_t kp_lo   = (g32_0 & 7u) << 1u;
+
+                                    for (uint32_t wsic = 0; wsic < 2u; ++wsic) {
+                                        const uint32_t c32     = (wsic == 0u) ? c32_0 : c32_1;
+                                        const uint32_t col_blk = c32 << 2u;
+                                        float sw[4][4]{};
+                                        for (uint32_t cc = 0; cc < 4u; ++cc) {
+                                            const uint32_t gcol = wg_col0 + col_blk + cc;
+                                            if (gcol < N) {
+                                                for (uint32_t r = 0; r < 4u; ++r) {
+                                                    const float g = std::clamp(gate[size_t(gcol) * M_OUT + out_r0 + r], -65504.0f, 65504.0f);
+                                                    const float u = std::clamp(up[size_t(gcol) * M_OUT + out_r0 + r],   -65504.0f, 65504.0f);
+                                                    sw[cc][r] = std::clamp((g / (1.0f + std::exp(-g))) * u, -65504.0f, 65504.0f);
+                                                }
+                                            }
+                                        }
+                                        const size_t tile_idx = (size_t(wg_y) * n_out_k32 + out_k32) * 512u + (c32 << 4u) + kp_lo;
+                                        sim_fgu_tiles[tile_idx + 0u] = Uvec4{
+                                            pack_half2x16(sw[0][0], sw[0][1]),
+                                            pack_half2x16(sw[1][0], sw[1][1]),
+                                            pack_half2x16(sw[2][0], sw[2][1]),
+                                            pack_half2x16(sw[3][0], sw[3][1]),
+                                        };
+                                        sim_fgu_tiles[tile_idx + 1u] = Uvec4{
+                                            pack_half2x16(sw[0][2], sw[0][3]),
+                                            pack_half2x16(sw[1][2], sw[1][3]),
+                                            pack_half2x16(sw[2][2], sw[2][3]),
+                                            pack_half2x16(sw[3][2], sw[3][3]),
+                                        };
+                                    }
+                                }
+                            }
+                        }
+                        assert(sim_fgu_tiles == ref_fgu_tiles); // 0-ULP bit-for-bit match across all 19,968 x 256 tile elements!
+                    }
                     return 0;
                 }
                 """,

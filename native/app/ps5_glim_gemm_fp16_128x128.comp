@@ -38,10 +38,11 @@ layout(binding = 3) readonly  buffer W3Buf4   { uvec4 w3_u4[];     };
 layout(binding = 4) readonly  buffer XTileBuf { uvec4 x_tile_u4[]; };
 layout(binding = 5) writeonly buffer DstBuf   { vec4  data_d4[];   };
 #elif defined(GLIM_FP16_FGU)
-layout(binding = 0) readonly  buffer W0Buf4   { uvec4 w0_u4[];     };
-layout(binding = 1) readonly  buffer W1Buf4   { uvec4 w1_u4[];     };
-layout(binding = 2) readonly  buffer XTileBuf { uvec4 x_tile_u4[]; };
-layout(binding = 3) writeonly buffer DstBuf   { vec4  data_d4[];   };
+layout(binding = 0) readonly  buffer W0Buf4      { uvec4 w0_u4[];     };
+layout(binding = 1) readonly  buffer W1Buf4      { uvec4 w1_u4[];     };
+layout(binding = 2) readonly  buffer XTileBuf    { uvec4 x_tile_u4[]; };
+layout(binding = 3) writeonly buffer DstBuf      { vec4  data_d4[];   };
+layout(binding = 3) writeonly buffer DstXTileBuf { uvec4 dst_x_u4[];  };
 #else
 layout(binding = 0) readonly  buffer W0Buf4   { uvec4 w0_u4[];     };
 layout(binding = 1) readonly  buffer XTileBuf { uvec4 x_tile_u4[]; };
@@ -350,17 +351,71 @@ void main() {
 #if defined(GLIM_FP16_FGU)
     const uint out_r4 = (wg_x * 64u + (g32_0 << 2u)) >> 2u;
     if ((out_r4 << 2u) < p.nrows) {
-        const uint d_off4 = p.d_off >> 2u;
-        const uint d_str4 = p.d_stride >> 2u;
-        [[unroll]] for (uint wsic = 0u; wsic < 2u; ++wsic) {
-            const uint col_blk = (wsic == 0u) ? (c32_0 << 2u) : (c32_1 << 2u);
-            [[unroll]] for (uint cc = 0u; cc < 4u; ++cc) {
-                const uint gcol = wg_col0 + col_blk + cc;
-                if (gcol < p.n_cols) {
-                    const uint base = ((wsic << 2u) + cc) << 2u;
-                    const vec4 g = clamp(vec4(vec2(sums[base + 0u]), vec2(sums[base + 1u])), vec4(-65504.0f), vec4(65504.0f));
-                    const vec4 u = clamp(vec4(vec2(sums[base + 2u]), vec2(sums[base + 3u])), vec4(-65504.0f), vec4(65504.0f));
-                    data_d4[d_off4 + gcol * d_str4 + out_r4] = (g / (vec4(1.0f) + exp(-g))) * u;
+        if (p.d_stride == 0u) {
+            // Plan 2A: Write SwiGLU directly into 128x32 Tile-Swizzled FP16 (`dst_x_u4` for next-node `ffn_down`),
+            // eliminating 40.9 MiB FP32 store + 40.9 MiB FP32 readback + `glim_pack_x_fp16` dispatch + full GPU barrier!
+            const uint n_out_k32 = p.nrows >> 5u;
+            const uint out_k32   = (wg_x << 1u) + (g32_0 >> 3u);
+            const uint kp_lo     = (g32_0 & 7u) << 1u;
+            [[unroll]] for (uint wsic = 0u; wsic < 2u; ++wsic) {
+                const uint c32     = (wsic == 0u) ? c32_0 : c32_1;
+                const uint col_blk = c32 << 2u;
+                vec4 sw0 = vec4(0.0f), sw1 = vec4(0.0f), sw2 = vec4(0.0f), sw3 = vec4(0.0f);
+                {
+                    const uint gcol = wg_col0 + col_blk + 0u;
+                    if (gcol < p.n_cols) {
+                        const uint base = ((wsic << 2u) + 0u) << 2u;
+                        const vec4 g = clamp(vec4(vec2(sums[base + 0u]), vec2(sums[base + 1u])), vec4(-65504.0f), vec4(65504.0f));
+                        const vec4 u = clamp(vec4(vec2(sums[base + 2u]), vec2(sums[base + 3u])), vec4(-65504.0f), vec4(65504.0f));
+                        sw0 = clamp((g / (vec4(1.0f) + exp(-g))) * u, vec4(-65504.0f), vec4(65504.0f));
+                    }
+                }
+                {
+                    const uint gcol = wg_col0 + col_blk + 1u;
+                    if (gcol < p.n_cols) {
+                        const uint base = ((wsic << 2u) + 1u) << 2u;
+                        const vec4 g = clamp(vec4(vec2(sums[base + 0u]), vec2(sums[base + 1u])), vec4(-65504.0f), vec4(65504.0f));
+                        const vec4 u = clamp(vec4(vec2(sums[base + 2u]), vec2(sums[base + 3u])), vec4(-65504.0f), vec4(65504.0f));
+                        sw1 = clamp((g / (vec4(1.0f) + exp(-g))) * u, vec4(-65504.0f), vec4(65504.0f));
+                    }
+                }
+                {
+                    const uint gcol = wg_col0 + col_blk + 2u;
+                    if (gcol < p.n_cols) {
+                        const uint base = ((wsic << 2u) + 2u) << 2u;
+                        const vec4 g = clamp(vec4(vec2(sums[base + 0u]), vec2(sums[base + 1u])), vec4(-65504.0f), vec4(65504.0f));
+                        const vec4 u = clamp(vec4(vec2(sums[base + 2u]), vec2(sums[base + 3u])), vec4(-65504.0f), vec4(65504.0f));
+                        sw2 = clamp((g / (vec4(1.0f) + exp(-g))) * u, vec4(-65504.0f), vec4(65504.0f));
+                    }
+                }
+                {
+                    const uint gcol = wg_col0 + col_blk + 3u;
+                    if (gcol < p.n_cols) {
+                        const uint base = ((wsic << 2u) + 3u) << 2u;
+                        const vec4 g = clamp(vec4(vec2(sums[base + 0u]), vec2(sums[base + 1u])), vec4(-65504.0f), vec4(65504.0f));
+                        const vec4 u = clamp(vec4(vec2(sums[base + 2u]), vec2(sums[base + 3u])), vec4(-65504.0f), vec4(65504.0f));
+                        sw3 = clamp((g / (vec4(1.0f) + exp(-g))) * u, vec4(-65504.0f), vec4(65504.0f));
+                    }
+                }
+                const uint tile_idx = (wg_y * n_out_k32 + out_k32) * 512u + (c32 << 4u) + kp_lo;
+                dst_x_u4[tile_idx + 0u] = uvec4(
+                    packHalf2x16(sw0.xy), packHalf2x16(sw1.xy), packHalf2x16(sw2.xy), packHalf2x16(sw3.xy));
+                dst_x_u4[tile_idx + 1u] = uvec4(
+                    packHalf2x16(sw0.zw), packHalf2x16(sw1.zw), packHalf2x16(sw2.zw), packHalf2x16(sw3.zw));
+            }
+        } else {
+            const uint d_off4 = p.d_off >> 2u;
+            const uint d_str4 = p.d_stride >> 2u;
+            [[unroll]] for (uint wsic = 0u; wsic < 2u; ++wsic) {
+                const uint col_blk = (wsic == 0u) ? (c32_0 << 2u) : (c32_1 << 2u);
+                [[unroll]] for (uint cc = 0u; cc < 4u; ++cc) {
+                    const uint gcol = wg_col0 + col_blk + cc;
+                    if (gcol < p.n_cols) {
+                        const uint base = ((wsic << 2u) + cc) << 2u;
+                        const vec4 g = clamp(vec4(vec2(sums[base + 0u]), vec2(sums[base + 1u])), vec4(-65504.0f), vec4(65504.0f));
+                        const vec4 u = clamp(vec4(vec2(sums[base + 2u]), vec2(sums[base + 3u])), vec4(-65504.0f), vec4(65504.0f));
+                        data_d4[d_off4 + gcol * d_str4 + out_r4] = (g / (vec4(1.0f) + exp(-g))) * u;
+                    }
                 }
             }
         }

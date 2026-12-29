@@ -89,6 +89,7 @@ extern "C" void qwen_app_moe_begin_prefill_topic() noexcept __attribute__((weak)
 extern "C" std::uint32_t qwen_app_moe_handoff_prefill_topic() noexcept __attribute__((weak));
 extern "C" void qwen_context_set_full_logits_mode(llama_context *, bool) noexcept __attribute__((weak));
 extern "C" void qwen_glim_plan1234_stats(std::uint64_t *) noexcept __attribute__((weak));
+extern "C" std::uint64_t qwen_glim_xfp16_elided_packs_count() noexcept __attribute__((weak));
 extern "C" std::size_t qwen_context_swa_seq_get_size(llama_context *, llama_seq_id) noexcept __attribute__((weak));
 extern "C" std::size_t qwen_context_swa_seq_get_data(llama_context *, std::uint8_t *, std::size_t, llama_seq_id) noexcept __attribute__((weak));
 extern "C" bool qwen_context_swa_seq_restore_and_trim(llama_context *, const std::uint8_t *, std::size_t, llama_seq_id, llama_pos) noexcept __attribute__((weak));
@@ -549,6 +550,38 @@ public:
         if (target > std::numeric_limits<std::size_t>::max() - gran) return false;
         const std::size_t aligned = ((target + gran - 1) / gran) * gran;
 #if QWEN_API_HAS_PS5_DIRECT_MEMORY
+        // Map CPU DirectBuffer slots inside `[0x7d80000000, 0x7ee0000000)` (`PS5_AI_DATA_VA_BASE .. PS5_AI_DATA_VA_END`),
+        // strictly outside RADV's `< 4 GiB` 32-bit shader register-table window (`PS5VK_DIRECT_TABLES`), RADV's
+        // `[0x4000000000, 0x7d00000000)` BO region, `ImmutableRowCache` (`0x7d00000000`), and `HotRamDirectArena` (`0x7f00000000`)!
+        auto map_direct_in_data_va = [](std::size_t map_b, std::int64_t phys_off) noexcept -> void * {
+            constexpr std::uintptr_t kLo = 0x7d80000000ull;
+            constexpr std::uintptr_t kHi = 0x7ee0000000ull;
+            static std::atomic<std::uintptr_t> s_va_cur{ kLo };
+            const std::uintptr_t step = (map_b + ((2ull << 20) - 1ull)) & ~((2ull << 20) - 1ull);
+            for (int attempt = 0; attempt < 96; ++attempt) {
+                const std::uintptr_t adv = (attempt == 0) ? step : std::max<std::uintptr_t>(step, 64ull << 20);
+                std::uintptr_t cur = s_va_cur.load(std::memory_order_relaxed);
+                const bool fits = (cur >= kLo && step <= (kHi - cur));
+                const std::uintptr_t hint = fits ? cur : kLo;
+                const std::uintptr_t nxt  = (hint + adv <= kHi) ? (hint + adv) : kLo;
+                (void)s_va_cur.compare_exchange_weak(cur, nxt, std::memory_order_relaxed);
+                void * cand = reinterpret_cast<void *>(hint);
+                if (sceKernelMapDirectMemory(
+                        &cand, map_b,
+                        PS5_KERNEL_PROT_CPU_READ | PS5_KERNEL_PROT_CPU_WRITE,
+                        0, phys_off, PS5_KERNEL_DIRECT_ALIGNMENT) == 0 && cand != nullptr) {
+                    return cand;
+                }
+            }
+            void * fb = reinterpret_cast<void *>(kLo);
+            if (sceKernelMapDirectMemory(
+                    &fb, map_b,
+                    PS5_KERNEL_PROT_CPU_READ | PS5_KERNEL_PROT_CPU_WRITE,
+                    0, phys_off, PS5_KERNEL_DIRECT_ALIGNMENT) == 0 && fb != nullptr) {
+                return fb;
+            }
+            return nullptr;
+        };
 #if defined(GLIMMER15_NATIVE_TITLE)
         if (ptr_ && needed <= capacity_) return true;
         const std::int64_t pool = sceKernelGetDirectMemorySize();
@@ -561,10 +594,8 @@ public:
             std::int64_t phys = -1;
             if (sceKernelAllocateDirectMemory(0, pool, aligned, PS5_KERNEL_DIRECT_ALIGNMENT,
                                               PS5_KERNEL_DIRECT_TYPE_CPU, &phys) == 0 && phys >= 0) {
-                void * addr = nullptr;
-                if (sceKernelMapDirectMemory(&addr, aligned,
-                                             PS5_KERNEL_PROT_CPU_READ | PS5_KERNEL_PROT_CPU_WRITE,
-                                             0, phys, PS5_KERNEL_DIRECT_ALIGNMENT) == 0 && addr) {
+                void * addr = map_direct_in_data_va(aligned, phys);
+                if (addr) {
                     ptr_ = static_cast<std::uint8_t *>(addr);
                     phys_ = phys;
                     capacity_ = aligned;
@@ -608,10 +639,8 @@ public:
                                           PS5_KERNEL_DIRECT_TYPE_CPU, &phys) != 0 || phys < 0) {
             return false;
         }
-        void * addr = nullptr;
-        if (sceKernelMapDirectMemory(&addr, aligned,
-                                     PS5_KERNEL_PROT_CPU_READ | PS5_KERNEL_PROT_CPU_WRITE,
-                                     0, phys, PS5_KERNEL_DIRECT_ALIGNMENT) != 0 || !addr) {
+        void * addr = map_direct_in_data_va(aligned, phys);
+        if (!addr) {
             (void)sceKernelReleaseDirectMemory(phys, aligned);
             return false;
         }
@@ -1059,8 +1088,11 @@ struct GlimmerTreeDraft {
     llama_token   c[2]{};
     llama_token   bonus_hint = -1;
     llama_token   alt0_hint  = -1;
+    std::uint32_t n_pf_cont  = 0u;
+    llama_token   pf_cont[5]{ -1, -1, -1, -1, -1 };
     std::uint32_t primary_match_len = 0u;
     std::uint32_t primary_disagree  = 0u;
+    bool          primary_is_recent = false;
 };
 
 // Phase 3-B + Plan C + Plan 4: Zero-VRAM Multi-Order (4-gram Identifier Priority + 3-gram + 2-gram)
@@ -1647,6 +1679,7 @@ public:
                 }
                 out.primary_match_len = best_len;
                 out.primary_disagree  = disagree;
+                out.primary_is_recent = best_recent;
             }
 
             std::size_t k = 0u;
@@ -1662,9 +1695,19 @@ public:
             }
             if (out.n_a > 0u && static_cast<std::size_t>(best_pos + 1) + k < corpus_.size()) {
                 const llama_token bh = corpus_[static_cast<std::size_t>(best_pos + 1) + k];
-                if (bh >= 0) out.bonus_hint = bh;
+                if (bh >= 0) {
+                    out.bonus_hint = bh;
+                    out.n_pf_cont  = 0u;
+                    while (out.n_pf_cont < 5u &&
+                           static_cast<std::size_t>(best_pos + 1) + k + out.n_pf_cont < corpus_.size()) {
+                        const llama_token ct = corpus_[static_cast<std::size_t>(best_pos + 1) + k + out.n_pf_cont];
+                        if (ct < 0) break;
+                        out.pf_cont[out.n_pf_cont++] = ct;
+                    }
+                }
             } else {
                 out.bonus_hint = -1;
+                out.n_pf_cont  = 0u;
             }
             if (seg == 0 && alt_pos >= 0 && static_cast<std::size_t>(alt_pos + 1) < corpus_.size()) {
                 const llama_token ah = corpus_[static_cast<std::size_t>(alt_pos + 1)];
@@ -6538,8 +6581,8 @@ struct PrefixCacheHelper {
                             ((sampling.temperature < 0.25f)
                                 ? ((prev_df_acc >= 2u && dual_df_acc_ema >= 0.70f) ||
                                    (dual_df_acc_ema >= 0.76f && dual_df_yield_ema >= 2.45f))
-                                : ((prev_df_acc >= 2u && dual_df_acc_ema >= 0.64f) ||
-                                   (dual_df_acc_ema >= 0.72f)));
+                                : ((prev_df_acc >= 2u && dual_df_acc_ema >= 0.58f) ||
+                                   (dual_df_acc_ema >= 0.68f)));
                         const std::uint32_t step_wire_flg =
                             dual_wire_flg | ((streak_pf_eligible || pf_ready_next) ? 0u : glimmer15_dual::kDualWireMetaDisableHeadPf);
                         const std::uint32_t ov_bt_cap_d = ((cur_bt_d & 0x1Fu) | step_wire_flg) | (cur_mv_d << 8u);
@@ -7080,13 +7123,20 @@ struct PrefixCacheHelper {
                         bool          pf_cur_ran        = false;
                         bool          pf_cur_chained    = false;
                         bool          pf_cur_has_taps   = false;
+                        bool          pf_cur_dual2x2    = false;
+                        bool          pf_cur_from_suf   = false;
                         llama_seq_id  pf_cur_seq        = 0;
                         std::uint32_t pf_cur_target_acc = 0u;
                         std::uint32_t pf_cur_cols       = 0u;
                         std::int32_t  pf_cur_toks[4]{};
+                        const bool    suffix_pf_avail   =
+                            (!used_head_prefetch && !drafted_by_dflash2 && !drafted_by_eagle1l &&
+                             !forced_batch_step && m_a >= 3u &&
+                             td_fast.primary_is_recent && td_fast.primary_match_len >= 12u &&
+                             td_fast.primary_disagree == 0u && td_fast.n_pf_cont >= 4u);
                         const bool enable_head_spec_pf =
                             !disable_head_spec_pf &&
-                            (used_head_prefetch || streak_pf_eligible) &&
+                            (used_head_prefetch || streak_pf_eligible || suffix_pf_avail) &&
                             (spec_mode >= 2u) &&
                             dual_head->dflash2_enabled() &&
                             !cur_full_logits_mode &&
@@ -7098,8 +7148,6 @@ struct PrefixCacheHelper {
                             if (head_eagle_active) {
                                 on_tail_inflight_eagle();
                             }
-                            // Only overlap un-chained Head 28-layer prefetch when Step t verifies `n_cols >= 3` (`~30-32 ms` Tail window >= `~24.5 ms` Head pass,
-                            // 0.0 ms overrun on short 2-col prose steps!), while ALWAYS allowing back-to-back `used_head_prefetch` chains (`70%+` hit rate)!
                             if (!enable_head_spec_pf || (n_cols < 3u && !used_head_prefetch && !prev_df_full)) {
                                 if (!used_head_prefetch) {
                                     std::uint32_t drop_a = 0u, drop_c = 0u;
@@ -7108,10 +7156,12 @@ struct PrefixCacheHelper {
                                 }
                                 return;
                             }
-                            std::uint32_t cand_acc  = 0u;
-                            std::uint32_t cand_cols = 0u;
+                            std::uint32_t cand_acc     = 0u;
+                            std::uint32_t cand_cols    = 0u;
+                            bool          cand_dual2x2 = false;
+                            bool          is_chain     = false;
+                            bool          is_suf_pf    = false;
                             std::int32_t  cand_toks[4]{};
-                            bool          is_chain  = false;
                             if (used_head_prefetch) {
                                 if (!dual_head->consume_drained_dtail_for_chain_unlocked(
                                         static_cast<std::int32_t>(pending_tok),
@@ -7120,22 +7170,124 @@ struct PrefixCacheHelper {
                                         draft_buf,
                                         &cand_acc,
                                         &cand_cols,
-                                        cand_toks)) {
+                                        cand_toks,
+                                        &cand_dual2x2)) {
                                     return;
                                 }
                                 is_chain = true;
-                            } else if (drafted_by_dflash2) {
-                                if (!dual_head->consume_last_prefetch_hint(&cand_acc, &cand_cols, cand_toks)) {
+                            } else if (drafted_by_dflash2 || suffix_pf_avail) {
+                                if (!dual_head->consume_last_prefetch_hint(&cand_acc, &cand_cols, cand_toks, &cand_dual2x2)) {
                                     return;
                                 }
+                                is_suf_pf = (!drafted_by_dflash2 && suffix_pf_avail);
                             } else {
                                 return;
                             }
-                            if (cand_acc > m_a || cand_cols < 3u || cand_cols > 4u ||
+                            if (cand_acc > m_a || cand_cols < 2u || cand_cols > 4u ||
                                 cand_toks[0] < 0 || cand_toks[0] >= n_vocab ||
-                                llama_vocab_is_eog(engine.vocabulary_, static_cast<llama_token>(cand_toks[0]))) {
+                                llama_vocab_is_eog(engine.vocabulary_, static_cast<llama_token>(cand_toks[0])) ||
+                                (gram_guard.chain && cand_toks[0] == kGlimmerEomTokenId)) {
                                 return;
                             }
+                            const llama_pos pf_pos_base = cur_pos + static_cast<llama_pos>(1u + cand_acc);
+                            if (generated + 1u + cand_acc >= max_out) {
+                                return;
+                            }
+
+                            // Plan 1A: Dual-Root 2x2 Multi-Branch Prefetch (`[b1, a_d0]` + `[b2, b2_d0]` in ONE `_c4` pass,
+                            // supporting BOTH linear steps [seq 1 + seq 2] AND 2-seq tree steps [seq 0 + seq 2 when m_c == 0]!)
+                            if (cand_dual2x2 && cand_cols == 4u && use_stoch_spec) {
+                                auto tok_ok = [&](std::int32_t t) noexcept -> bool {
+                                    return t >= 0 && t < n_vocab &&
+                                           !llama_vocab_is_eog(engine.vocabulary_, static_cast<llama_token>(t)) &&
+                                           (!gram_guard.chain || t != kGlimmerEomTokenId);
+                                };
+                                const bool br1_ok = tok_ok(cand_toks[0]) && tok_ok(cand_toks[1]);
+                                const bool br2_ok = tok_ok(cand_toks[2]) && tok_ok(cand_toks[3]) && (cand_toks[2] != cand_toks[0]);
+                                const bool can_2x2_seqs =
+                                    allow_tree_now &&
+                                    (!use_tree_step || (m_c == 0u && cand_acc == m_a && (split_b + m_b <= m_a)));
+                                if (br1_ok && br2_ok && can_2x2_seqs &&
+                                    (std::uint64_t(pf_pos_base) + 2u <= n_ctx_live)) {
+                                    const llama_seq_id br1_seq = (!use_tree_step) ? 1 : 0;
+                                    if (br1_seq == 1) {
+                                        (void)llama_memory_seq_rm(kv_mem_dual, 1, -1, -1);
+                                        dt_seq_guard.active1 = true;
+                                    } else {
+                                        pf_seq0_untrimmed = true;
+                                    }
+                                    (void)llama_memory_seq_rm(kv_mem_dual, 2, -1, -1);
+                                    dt_seq_guard.active2 = true;
+
+                                    DualTreePrefGuard pf_pref_guard(true, pf_pos_base);
+                                    arm_head_decode(true, true);
+                                    reset_flops_cap();
+                                    llama_batch_ext_clear(engine.batch_);
+                                    bool batch_ok = true;
+                                    for (std::uint32_t br = 0u; br < 2u && batch_ok; ++br) {
+                                        const llama_seq_id bseq = (br == 0u) ? br1_seq : 2;
+                                        for (std::uint32_t j = 0u; j < 2u; ++j) {
+                                            const std::uint32_t ci = br * 2u + j;
+                                            const int32_t bidx = llama_batch_ext_add_token(
+                                                engine.batch_, bseq, static_cast<llama_token>(cand_toks[ci]));
+                                            const llama_pos bpos = pf_pos_base + static_cast<llama_pos>(j);
+                                            if (bidx < 0 ||
+                                                !llama_batch_ext_set_pos(engine.batch_, bidx, &bpos) ||
+                                                !llama_batch_ext_set_output_logits(engine.batch_, bidx, ci == 0u)) {
+                                                batch_ok = false;
+                                                break;
+                                            }
+                                        }
+                                    }
+                                    int pf_rc = -1;
+                                    if (batch_ok) {
+                                        pf_rc = llama_process(engine.context_, LLAMA_PROCESS_TYPE_DECODE, engine.batch_);
+                                    }
+                                    pf_pref_guard.release();
+                                    if (pf_rc == 0) {
+                                        llama_synchronize(engine.context_);
+                                        qwen_app_protection_commit();
+                                        arm_head_decode(false, false);
+                                        if (qwen_glim_head_tap_copy_wire_packets(
+                                                4u, true, pf_wire_x27_q16.data(), pf_wire_taps_q4.data())) {
+                                            pf_cur_ran        = true;
+                                            pf_cur_chained    = is_chain;
+                                            pf_cur_has_taps   = true;
+                                            pf_cur_dual2x2    = true;
+                                            pf_cur_from_suf   = false;
+                                            pf_cur_seq        = br1_seq;
+                                            pf_cur_target_acc = cand_acc;
+                                            pf_cur_cols       = 4u;
+                                            for (std::uint32_t j = 0u; j < 4u; ++j) {
+                                                pf_cur_toks[j] = cand_toks[j];
+                                            }
+                                            dual_head->head_pf_runs.fetch_add(1u, std::memory_order_relaxed);
+                                            if (is_chain) {
+                                                dual_head->head_pf_chain_runs.fetch_add(1u, std::memory_order_relaxed);
+                                            }
+                                            return;
+                                        }
+                                    } else {
+                                        arm_head_decode(false, false);
+                                    }
+                                    if (br1_seq == 1) {
+                                        (void)llama_memory_seq_rm(kv_mem_dual, 1, -1, -1);
+                                        dt_seq_guard.active1 = false;
+                                    } else {
+                                        (void)llama_memory_seq_rm(kv_mem_dual, 0, pf_pos_base, -1);
+                                        pf_seq0_untrimmed = false;
+                                    }
+                                    (void)llama_memory_seq_rm(kv_mem_dual, 2, -1, -1);
+                                    dt_seq_guard.active2 = false;
+                                    return;
+                                }
+                                cand_dual2x2 = false;
+                                cand_cols    = 2u;
+                            } else if (cand_dual2x2) {
+                                cand_dual2x2 = false;
+                                cand_cols    = 2u;
+                            }
+
                             std::uint32_t valid_cols = 1u;
                             while (valid_cols < cand_cols &&
                                    cand_toks[valid_cols] >= 0 &&
@@ -7144,12 +7296,11 @@ struct PrefixCacheHelper {
                                    (!gram_guard.chain || cand_toks[valid_cols] != kGlimmerEomTokenId)) {
                                 ++valid_cols;
                             }
-                            if (valid_cols < 3u) {
+                            const std::uint32_t min_valid_pf_cols = (sampling.temperature < 0.25f) ? 3u : 2u;
+                            if (valid_cols < min_valid_pf_cols || (valid_cols == 2u && n_cols < 3u && !used_head_prefetch)) {
                                 return;
                             }
-                            const llama_pos pf_pos_base = cur_pos + static_cast<llama_pos>(1u + cand_acc);
-                            if ((generated + 1u + cand_acc >= max_out) ||
-                                (std::uint64_t(pf_pos_base) + valid_cols > n_ctx_live)) {
+                            if (std::uint64_t(pf_pos_base) + valid_cols > n_ctx_live) {
                                 return;
                             }
                             llama_seq_id pf_seq = -1;
@@ -7203,6 +7354,8 @@ struct PrefixCacheHelper {
                                     pf_cur_ran        = true;
                                     pf_cur_chained    = is_chain;
                                     pf_cur_has_taps   = true;
+                                    pf_cur_dual2x2    = false;
+                                    pf_cur_from_suf   = is_suf_pf;
                                     pf_cur_seq        = pf_seq;
                                     pf_cur_target_acc = cand_acc;
                                     pf_cur_cols       = valid_cols;
@@ -7212,6 +7365,9 @@ struct PrefixCacheHelper {
                                     dual_head->head_pf_runs.fetch_add(1u, std::memory_order_relaxed);
                                     if (is_chain) {
                                         dual_head->head_pf_chain_runs.fetch_add(1u, std::memory_order_relaxed);
+                                    }
+                                    if (is_suf_pf) {
+                                        dual_head->head_pf_suffix_runs.fetch_add(1u, std::memory_order_relaxed);
                                     }
                                     return;
                                 }
@@ -7230,6 +7386,20 @@ struct PrefixCacheHelper {
                             }
                         };
 
+                        if (suffix_pf_avail && enable_head_spec_pf) {
+                            const std::uint32_t cont_off = (m_a > td_fast_valid_a) ? 1u : 0u;
+                            if (cont_off + 2u <= td_fast.n_pf_cont) {
+                                const std::uint32_t s_cols = std::min<std::uint32_t>(4u, td_fast.n_pf_cont - cont_off);
+                                std::int32_t s_toks[4]{};
+                                for (std::uint32_t j = 0u; j < s_cols; ++j) {
+                                    s_toks[j] = static_cast<std::int32_t>(td_fast.pf_cont[cont_off + j]);
+                                }
+                                dual_head->stage_local_prefetch_hint(m_a, s_cols, s_toks);
+                            }
+                        }
+                        const std::uint32_t eff_ov_bt_cap_d = enable_head_spec_pf
+                            ? (ov_bt_cap_d & ~glimmer15_dual::kDualWireMetaDisableHeadPf)
+                            : ov_bt_cap_d;
                         std::uint32_t rx_stride = 0u;
                         const float * rx_logits = dual_head->decode_verify_step(
                             static_cast<std::int32_t>(cur_pos),
@@ -7248,7 +7418,7 @@ struct PrefixCacheHelper {
                             split_b,
                             use_tree_step ? m_b : 0u,
                             b_tok[0],
-                            ov_bt_cap_d,
+                            eff_ov_bt_cap_d,
                             cur_pm_d,
                             allow_tree_now && (cur_bt_d <= 4u),
                             b_tok[1],
@@ -7265,7 +7435,7 @@ struct PrefixCacheHelper {
                                 ? std::function<void()>(on_tail_inflight_all)
                                 : std::function<void()>(),
                             /*preserve_pending_dtail=*/used_head_prefetch,
-                            /*preserve_pf_hint=*/(!used_head_prefetch && enable_head_spec_pf && drafted_by_dflash2 && (n_cols >= 3u || prev_df_full)),
+                            /*preserve_pf_hint=*/(!used_head_prefetch && enable_head_spec_pf && (drafted_by_dflash2 || suffix_pf_avail) && (n_cols >= 3u || prev_df_full)),
                             static_cast<std::int32_t>(pending_tok));
                         if (!rx_logits || rx_stride == 0u) {
                             throw std::runtime_error("Dual-PS5 Tail decode_verify returned null logits");
@@ -7680,6 +7850,11 @@ struct PrefixCacheHelper {
                         }
 
                         const llama_pos next_cur_pos_cand = cur_pos + static_cast<llama_pos>(n_committed_kv);
+                        const bool pf_hit_br1 =
+                            (static_cast<std::int32_t>(next_pending) == pf_cur_toks[0]);
+                        const bool pf_hit_br2 =
+                            pf_cur_dual2x2 && (pf_cur_cols == 4u) &&
+                            (static_cast<std::int32_t>(next_pending) == pf_cur_toks[2]);
                         const bool pf_hit_ok =
                             pf_cur_ran &&
                             !rescued_b &&
@@ -7689,33 +7864,80 @@ struct PrefixCacheHelper {
                             (next_pending != LLAMA_TOKEN_NULL) &&
                             (n_acc == pf_cur_target_acc) &&
                             (n_committed_kv == 1u + pf_cur_target_acc) &&
-                            (static_cast<std::int32_t>(next_pending) == pf_cur_toks[0]) &&
+                            (pf_hit_br1 || pf_hit_br2) &&
                             (generated < max_out) &&
                             (std::uint64_t(next_cur_pos_cand) + 1u <= n_ctx_live);
 
                         if (pf_hit_ok) {
-                            if (pf_cur_seq != 0) {
+                            if (pf_cur_dual2x2) {
+                                const llama_seq_id win_seq = pf_hit_br2 ? 2 : pf_cur_seq;
                                 const llama_pos fork_pf_pos = next_cur_pos_cand;
-                                (void)llama_memory_seq_rm(kv_mem_dual, 0, fork_pf_pos, -1);
-                                llama_memory_seq_cp(
-                                    kv_mem_dual, pf_cur_seq, 0,
-                                    fork_pf_pos, fork_pf_pos + static_cast<llama_pos>(pf_cur_cols));
-                                (void)llama_memory_seq_rm(kv_mem_dual, pf_cur_seq, -1, -1);
-                                if (pf_cur_seq == 1) dt_seq_guard.active1 = false;
-                                if (pf_cur_seq == 2) dt_seq_guard.active2 = false;
-                            }
-                            pf_seq0_untrimmed   = false;
-                            pf_ready_next       = true;
-                            pf_ready_from_chain = pf_cur_chained;
-                            pf_ready_has_taps   = pf_cur_has_taps;
-                            pf_ready_pos        = next_cur_pos_cand;
-                            pf_ready_cols       = pf_cur_cols;
-                            for (std::uint32_t j = 0u; j < pf_cur_cols; ++j) {
-                                pf_ready_toks[j] = pf_cur_toks[j];
+                                if (win_seq != 0) {
+                                    (void)llama_memory_seq_rm(kv_mem_dual, 0, fork_pf_pos, -1);
+                                    llama_memory_seq_cp(
+                                        kv_mem_dual, win_seq, 0,
+                                        fork_pf_pos, fork_pf_pos + 2);
+                                }
+                                if (pf_cur_seq == 1) {
+                                    (void)llama_memory_seq_rm(kv_mem_dual, 1, -1, -1);
+                                    dt_seq_guard.active1 = false;
+                                }
+                                (void)llama_memory_seq_rm(kv_mem_dual, 2, -1, -1);
+                                dt_seq_guard.active2 = false;
+                                if (pf_hit_br2) {
+                                    std::memmove(
+                                        pf_wire_x27_q16.data(),
+                                        pf_wire_x27_q16.data() + 2u * glimmer15_dual::kDualX27Q16Bytes,
+                                        2u * glimmer15_dual::kDualX27Q16Bytes);
+                                    std::memmove(
+                                        pf_wire_taps_q4.data(),
+                                        pf_wire_taps_q4.data() + 2u * glimmer15_dual::kDualTapQ4Bytes,
+                                        2u * glimmer15_dual::kDualTapQ4Bytes);
+                                    dual_head->head_pf_branch2_hits.fetch_add(1u, std::memory_order_relaxed);
+                                }
+                                pf_seq0_untrimmed   = false;
+                                pf_ready_next       = true;
+                                pf_ready_from_chain = pf_cur_chained;
+                                pf_ready_has_taps   = pf_cur_has_taps;
+                                pf_ready_pos        = next_cur_pos_cand;
+                                pf_ready_cols       = 2u;
+                                pf_ready_toks[0]    = pf_hit_br2 ? pf_cur_toks[2] : pf_cur_toks[0];
+                                pf_ready_toks[1]    = pf_hit_br2 ? pf_cur_toks[3] : pf_cur_toks[1];
+                            } else {
+                                if (pf_cur_seq != 0) {
+                                    const llama_pos fork_pf_pos = next_cur_pos_cand;
+                                    (void)llama_memory_seq_rm(kv_mem_dual, 0, fork_pf_pos, -1);
+                                    llama_memory_seq_cp(
+                                        kv_mem_dual, pf_cur_seq, 0,
+                                        fork_pf_pos, fork_pf_pos + static_cast<llama_pos>(pf_cur_cols));
+                                    (void)llama_memory_seq_rm(kv_mem_dual, pf_cur_seq, -1, -1);
+                                    if (pf_cur_seq == 1) dt_seq_guard.active1 = false;
+                                    if (pf_cur_seq == 2) dt_seq_guard.active2 = false;
+                                }
+                                pf_seq0_untrimmed   = false;
+                                pf_ready_next       = true;
+                                pf_ready_from_chain = pf_cur_chained;
+                                pf_ready_has_taps   = pf_cur_has_taps;
+                                pf_ready_pos        = next_cur_pos_cand;
+                                pf_ready_cols       = pf_cur_cols;
+                                for (std::uint32_t j = 0u; j < pf_cur_cols; ++j) {
+                                    pf_ready_toks[j] = pf_cur_toks[j];
+                                }
                             }
                         } else {
                             if (pf_cur_ran) {
-                                if (pf_cur_seq == 0) {
+                                if (pf_cur_dual2x2) {
+                                    if (pf_cur_seq == 0) {
+                                        (void)llama_memory_seq_rm(
+                                            kv_mem_dual, 0, cur_pos + static_cast<llama_pos>(1u + m_a), -1);
+                                        pf_seq0_untrimmed = false;
+                                    } else if (pf_cur_seq == 1) {
+                                        (void)llama_memory_seq_rm(kv_mem_dual, 1, -1, -1);
+                                        dt_seq_guard.active1 = false;
+                                    }
+                                    (void)llama_memory_seq_rm(kv_mem_dual, 2, -1, -1);
+                                    dt_seq_guard.active2 = false;
+                                } else if (pf_cur_seq == 0) {
                                     (void)llama_memory_seq_rm(
                                         kv_mem_dual, 0, cur_pos + static_cast<llama_pos>(1u + m_a), -1);
                                     pf_seq0_untrimmed = false;

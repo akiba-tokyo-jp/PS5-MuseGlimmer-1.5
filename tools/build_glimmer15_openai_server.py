@@ -489,6 +489,7 @@ def _patch_muse_glimmer_final_layer_crop(muse_src_text: str) -> str:
     )
     new_ffn_block = (
         "        ggml_tensor * ffn_inp = nullptr;\n"
+        "        ggml_tensor * pnpa_node = nullptr;\n"
         "        if (cur->type == GGML_TYPE_F32 && inpSA->type == GGML_TYPE_F32 &&\n"
         "            model.layers[il].attn_post_norm && model.layers[il].ffn_norm &&\n"
         "            model.layers[il].attn_post_norm->type == GGML_TYPE_F32 &&\n"
@@ -508,6 +509,8 @@ def _patch_muse_glimmer_final_layer_crop(muse_src_text: str) -> str:
         "            pnpa->src[2] = inpSA;\n"
         "            pnpa->src[3] = model.layers[il].ffn_norm;\n"
         '            ggml_format_name(pnpa, "qwen_glim_pnpa_%d", il);\n'
+        "            pnpa->op_params[3] = 0;\n"
+        "            pnpa_node = pnpa;\n"
         "            ffn_inp = ggml_view_2d(ctx0, pnpa, 6656, n_tok_pnpa, 6656 * sizeof(float), 0);\n"
         "            cur     = ggml_view_2d(ctx0, pnpa, 6656, n_tok_pnpa, 6656 * sizeof(float), static_cast<size_t>(n_tok_pnpa) * 6656 * sizeof(float));\n"
         '            cb(ffn_inp, "ffn_inp", il);\n'
@@ -538,6 +541,14 @@ def _patch_muse_glimmer_final_layer_crop(muse_src_text: str) -> str:
         "            gu->src[0] = cur;\n"
         "            gu->src[1] = model.layers[il].ffn_gate;\n"
         "            gu->src[2] = model.layers[il].ffn_up;\n"
+        "            if (cur->ne[1] > 64 && cur->ne[1] <= 1024 && model.layers[il].ffn_gate->type == GGML_TYPE_IQ4_XS) {\n"
+        "                if (pnpa_node) pnpa_node->op_params[3] = 1;\n"
+        "                if (model.layers[il].ffn_down && model.layers[il].ffn_down->type == GGML_TYPE_IQ4_XS &&\n"
+        "                    ggml_is_contiguous(model.layers[il].ffn_down) &&\n"
+        "                    model.layers[il].ffn_down->ne[0] == 19968 && model.layers[il].ffn_down->ne[1] == 6656) {\n"
+        "                    gu->src[3] = model.layers[il].ffn_down;\n"
+        "                }\n"
+        "            }\n"
         '            ggml_format_name(gu, "qwen_glim_fgu_%d", il);\n'
         "            cur = build_lora_mm(model.layers[il].ffn_down, gu);\n"
         "        } else {\n"
@@ -572,6 +583,24 @@ def _patch_muse_glimmer_final_layer_crop(muse_src_text: str) -> str:
         "            pnpf->src[2] = ffn_inp;\n"
         "            pnpf->src[3] = next_norm_w;\n"
         '            ggml_format_name(pnpf, "qwen_glim_pnpf_%d", il);\n'
+        "            const bool next_qkvg_fp16 =\n"
+        "                loras->empty() &&\n"
+        "                (il + 1 < n_layer) &&\n"
+        "                (il + 1 < n_layer - 1 || !model.output || !inp_out_ids || n_tok_pnpf == n_outputs) &&\n"
+        "                (n_tok_pnpf > 64 && n_tok_pnpf <= 1024) &&\n"
+        "                !model.layers[il + 1].wqkv &&\n"
+        "                model.layers[il + 1].wq && model.layers[il + 1].wk && model.layers[il + 1].wv && model.layers[il + 1].wqkv_gate &&\n"
+        "                !model.layers[il + 1].wq_b && !model.layers[il + 1].wk_b && !model.layers[il + 1].wv_b &&\n"
+        "                !model.layers[il + 1].wq_s && !model.layers[il + 1].wk_s && !model.layers[il + 1].wv_s &&\n"
+        "                model.layers[il + 1].wq->type == GGML_TYPE_IQ4_XS &&\n"
+        "                model.layers[il + 1].wk->type == GGML_TYPE_IQ4_XS &&\n"
+        "                model.layers[il + 1].wv->type == GGML_TYPE_IQ4_XS &&\n"
+        "                model.layers[il + 1].wqkv_gate->type == GGML_TYPE_IQ4_XS &&\n"
+        "                model.layers[il + 1].wq->ne[0] == 6656 && model.layers[il + 1].wq->ne[1] == 4096 &&\n"
+        "                model.layers[il + 1].wk->ne[0] == 6656 && model.layers[il + 1].wk->ne[1] == 256 &&\n"
+        "                model.layers[il + 1].wv->ne[0] == 6656 && model.layers[il + 1].wv->ne[1] == 256 &&\n"
+        "                model.layers[il + 1].wqkv_gate->ne[0] == 6656 && model.layers[il + 1].wqkv_gate->ne[1] == 4096;\n"
+        "            pnpf->op_params[3] = next_qkvg_fp16 ? 1 : 0;\n"
         "            cur           = ggml_view_2d(ctx0, pnpf, 6656, n_tok_pnpf, 6656 * sizeof(float), 0);\n"
         "            prenormed_cur = ggml_view_2d(ctx0, pnpf, 6656, n_tok_pnpf, 6656 * sizeof(float), static_cast<size_t>(n_tok_pnpf) * 6656 * sizeof(float));\n"
         '            cb(cur, "l_out", il);\n'
@@ -1065,19 +1094,27 @@ def build_glimmer15_selfs(
         "};\n"
         "static std::mutex g_qwen_kq_span_mtx;\n"
         "static GlimmerActiveKqMaskSpan g_qwen_kq_spans[8]{};\n"
+        "static GlimmerActiveKqMaskSpan g_qwen_kq_kind_spans[2]{};\n"
         "} // namespace\n"
         'extern "C" __attribute__((visibility("default"))) void qwen_kv_set_kq_mask_span(\n'
         "    const void * mask_data, uint32_t orig_kv, uint32_t n_q, uint32_t c0, uint32_t slice_kv) noexcept\n"
         "{\n"
         "    if (!mask_data) return;\n"
+        "    const uint32_t kind_slot     = (orig_kv >> 31u) & 1u;\n"
+        "    const uint32_t clean_orig_kv = orig_kv & 0x7FFFFFFFu;\n"
         "    std::lock_guard<std::mutex> lk(g_qwen_kq_span_mtx);\n"
+        "    if (slice_kv == 0u) {\n"
+        "        g_qwen_kq_kind_spans[kind_slot] = {};\n"
+        "    } else {\n"
+        "        g_qwen_kq_kind_spans[kind_slot] = { mask_data, clean_orig_kv, n_q, c0, slice_kv };\n"
+        "    }\n"
         "    int free_slot = 0;\n"
         "    for (int i = 0; i < 8; ++i) {\n"
         "        if (g_qwen_kq_spans[i].data == mask_data) {\n"
         "            if (slice_kv == 0u) {\n"
         "                g_qwen_kq_spans[i] = {};\n"
         "            } else {\n"
-        "                g_qwen_kq_spans[i] = { mask_data, orig_kv, n_q, c0, slice_kv };\n"
+        "                g_qwen_kq_spans[i] = { mask_data, clean_orig_kv, n_q, c0, slice_kv };\n"
         "            }\n"
         "            return;\n"
         "        }\n"
@@ -1086,26 +1123,34 @@ def build_glimmer15_selfs(
         "        }\n"
         "    }\n"
         "    if (slice_kv > 0u) {\n"
-        "        g_qwen_kq_spans[free_slot] = { mask_data, orig_kv, n_q, c0, slice_kv };\n"
+        "        g_qwen_kq_spans[free_slot] = { mask_data, clean_orig_kv, n_q, c0, slice_kv };\n"
         "    }\n"
         "}\n"
         'extern "C" __attribute__((visibility("default"))) bool qwen_kv_get_kq_mask_span(\n'
         "    const void * mask_data, uint32_t orig_kv, uint32_t n_q, uint32_t * out_c0, uint32_t * out_slice_kv) noexcept\n"
         "{\n"
         "    if (!mask_data || !out_c0 || !out_slice_kv) return false;\n"
+        "    const uint32_t kind_slot     = (orig_kv >> 31u) & 1u;\n"
+        "    const uint32_t clean_orig_kv = orig_kv & 0x7FFFFFFFu;\n"
+        "    auto validate_span = [&](const GlimmerActiveKqMaskSpan & e) -> bool {\n"
+        "        if (e.orig_kv == clean_orig_kv && e.n_q == n_q && e.slice_kv >= 64u &&\n"
+        "            e.slice_kv < clean_orig_kv && (e.c0 % 64u) == 0u && (e.slice_kv % 64u) == 0u &&\n"
+        "            e.c0 + e.slice_kv <= clean_orig_kv) {\n"
+        "            *out_c0       = e.c0;\n"
+        "            *out_slice_kv = e.slice_kv;\n"
+        "            return true;\n"
+        "        }\n"
+        "        return false;\n"
+        "    };\n"
         "    std::lock_guard<std::mutex> lk(g_qwen_kq_span_mtx);\n"
         "    for (int i = 0; i < 8; ++i) {\n"
         "        const auto & e = g_qwen_kq_spans[i];\n"
         "        if (e.data == mask_data) {\n"
-        "            if (e.orig_kv == orig_kv && e.n_q == n_q && e.slice_kv >= 64u &&\n"
-        "                e.slice_kv < orig_kv && (e.c0 % 64u) == 0u && (e.slice_kv % 64u) == 0u &&\n"
-        "                e.c0 + e.slice_kv <= orig_kv) {\n"
-        "                *out_c0       = e.c0;\n"
-        "                *out_slice_kv = e.slice_kv;\n"
-        "                return true;\n"
-        "            }\n"
-        "            return false;\n"
+        "            return validate_span(e);\n"
         "        }\n"
+        "    }\n"
+        "    if (g_qwen_kq_kind_spans[kind_slot].data != nullptr) {\n"
+        "        return validate_span(g_qwen_kq_kind_spans[kind_slot]);\n"
         "    }\n"
         "    return false;\n"
         "}\n",
@@ -1378,7 +1423,8 @@ skip:
         }
     }"""
     kv_new_block = """    static thread_local std::vector<uint8_t> tl_kq_row_cache_bytes;
-    qwen_kv_set_kq_mask_span(data, 0u, 0u, 0u, 0u);
+    const uint32_t kq_kind_tag = swa ? 0x80000000u : 0u;
+    qwen_kv_set_kq_mask_span(data, kq_kind_tag, 0u, 0u, 0u);
     const llama_pos tree_pref_end = g_qwen_tree_prefix_end_pos.load(std::memory_order_relaxed);
 
     uint32_t active_c0       = 0u;
@@ -1570,7 +1616,12 @@ skip:
         }
     }
     if (pack_compact_kv) {
-        qwen_kv_set_kq_mask_span(data, static_cast<uint32_t>(n_kv), static_cast<uint32_t>(n_tps), active_c0, active_slice_kv);
+        const uint64_t compact_elems = uint64_t(n_tps) * uint64_t(active_slice_kv);
+        const uint64_t full_elems    = uint64_t(n_tps) * uint64_t(n_kv);
+        if (compact_elems < full_elems) {
+            std::fill(data + compact_elems, data + full_elems, mask_drop);
+        }
+        qwen_kv_set_kq_mask_span(data, static_cast<uint32_t>(n_kv) | kq_kind_tag, static_cast<uint32_t>(n_tps), active_c0, active_slice_kv);
     }"""
     kv_src_patched = base._require_replace(
         kv_src_raw, kv_old_block, kv_new_block, "glimmer15_kv_cache_kq_mask_cached_row_staging"

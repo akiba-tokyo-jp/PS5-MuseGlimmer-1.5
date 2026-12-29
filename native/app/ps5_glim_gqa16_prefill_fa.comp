@@ -153,7 +153,7 @@ void main() {
             const uint  kv_pos = pos0 + ms;
             const bool  in_b   = (mt < tile_toks) && (kv_pos < p.kv_len);
             const float m_raw  = in_b ? float(data_m[p.m_off_f16 + (tok_base + mt) * p.nbm1_f16 + kv_pos]) : -1.0e34f;
-            const bool  m_ok   = in_b && (m_raw > -1.0e30f);
+            const bool  m_ok   = in_b && (m_raw > -1.0e30f) && (m_raw < 1.0e30f);
             sh_mask[mt][ms]    = m_ok ? (m_raw * LOG2_E) : -1.0e34f;
 
             const uvec4 vb         = subgroupBallot(m_ok);

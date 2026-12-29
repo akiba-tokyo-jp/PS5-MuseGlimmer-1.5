@@ -1,0 +1,229 @@
+// SPDX-License-Identifier: MIT
+// PS5 gfx1013 8-Wave64 (512-thread) 4-Column Fused Post-RMSNorm + Residual Add + Pre-RMSNorm -> Direct X_fp16 128x32 Tile Packer:
+// - Processes 4 consecutive columns `c0 + 0..3` per workgroup (`w1` and `w2` loaded ONCE per 4 columns = -75% norm weight reads!)
+// - Writes FP32 residual (`ffn_inp` / `l_out`) to `data_dst[d0_base + ...]` while packing Pre-RMSNorm output DIRECTLY into
+//   `128x32` Tile-Swizzled FP16 (`dst_x_u4` at 48 MiB offset of `g_qwen_glim_fp16_x_buf`), eliminating the 13.6 MiB FP32 `d1_base`
+//   write, the subsequent `glim_pack_x_fp16` dispatch + 13.6 MiB GDDR6 readback, and an extra full-GPU pipeline barrier!
+// - Zero local GLSL arrays (`FuncVars = 0`, 100% pure SSA VGPRs, zero scratch spills, < 18 KiB SPIR-V in 32 KiB SQC I-cache).
+#version 450
+#extension GL_EXT_control_flow_attributes : enable
+#extension GL_KHR_shader_subgroup_basic : enable
+#extension GL_KHR_shader_subgroup_arithmetic : enable
+
+layout(local_size_x = 512, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant) uniform Parameters {
+    uint  n_cols;
+    uint  x_off;
+    uint  x_stride;
+    uint  w1_off;
+    uint  rin_off;
+    uint  rin_stride;
+    uint  w2_off;
+    uint  d_off;
+    float eps1;
+    float eps2;
+    uint  tap_enable;
+    uint  tap_off;
+} p;
+
+layout(binding = 0) readonly  buffer XBuf     { float data_x[];     };
+layout(binding = 1) readonly  buffer W1Buf    { float data_w1[];    };
+layout(binding = 2) readonly  buffer RinBuf   { float data_rin[];   };
+layout(binding = 3) readonly  buffer W2Buf    { float data_w2[];    };
+layout(binding = 4) writeonly buffer DstBuf   { float data_dst[];   };
+layout(binding = 5) writeonly buffer XTileBuf { uvec4 dst_x_u4[];   };
+
+shared float sumsh1[4][8];
+shared float sumsh2[4][8];
+
+float reduce512_pass1(const uint cc, const float val) {
+    const float ws = subgroupAdd(val);
+    if (gl_SubgroupInvocationID == 0u) {
+        sumsh1[cc][gl_SubgroupID] = ws;
+    }
+    barrier();
+    if (gl_SubgroupID == 0u) {
+        const float s = (gl_SubgroupInvocationID < 8u) ? sumsh1[cc][gl_SubgroupInvocationID] : 0.0f;
+        const float total = subgroupAdd(s);
+        if (gl_SubgroupInvocationID == 0u) {
+            sumsh1[cc][0] = total;
+        }
+    }
+    barrier();
+    return sumsh1[cc][0];
+}
+
+float reduce512_pass2(const uint cc, const float val) {
+    const float ws = subgroupAdd(val);
+    if (gl_SubgroupInvocationID == 0u) {
+        sumsh2[cc][gl_SubgroupID] = ws;
+    }
+    barrier();
+    if (gl_SubgroupID == 0u) {
+        const float s = (gl_SubgroupInvocationID < 8u) ? sumsh2[cc][gl_SubgroupInvocationID] : 0.0f;
+        const float total = subgroupAdd(s);
+        if (gl_SubgroupInvocationID == 0u) {
+            sumsh2[cc][0] = total;
+        }
+    }
+    barrier();
+    return sumsh2[cc][0];
+}
+
+#define STORE_ZERO_PAIR(M) \
+    do { \
+        const uint pidx = tid + 512u * (M); \
+        if (pidx < 3328u) { \
+            dst_x_u4[(wg_y * 208u + (pidx >> 4u)) * 512u + (local_c32 << 4u) + (pidx & 15u)] = uvec4(0u); \
+        } \
+    } while (false)
+
+#define LOAD_PAIR(ARR, BASE, M, OUTV) \
+    do { \
+        const uint f0 = ((tid + 512u * (M)) << 1u); \
+        if (((M) < 6u) || (tid < 256u)) { \
+            OUTV = vec2(ARR[(BASE) + f0], ARR[(BASE) + f0 + 1u]); \
+        } else { \
+            OUTV = vec2(0.0f); \
+        } \
+    } while (false)
+
+#define STORE_DST_PAIR(BASE, M, VAL) \
+    do { \
+        const uint f0 = ((tid + 512u * (M)) << 1u); \
+        if (((M) < 6u) || (tid < 256u)) { \
+            data_dst[(BASE) + f0]      = (VAL).x; \
+            data_dst[(BASE) + f0 + 1u] = (VAL).y; \
+        } \
+    } while (false)
+
+#define PACK_PRE_PAIR(UVAL, SC2, W2V) \
+    packHalf2x16(clamp(((UVAL) * (SC2)) * (W2V), vec2(-65504.0f), vec2(65504.0f)))
+
+#define STORE_TILE_PAIR(M, A0, A1, A2, A3) \
+    do { \
+        const uint pidx = tid + 512u * (M); \
+        if (((M) < 6u) || (tid < 256u)) { \
+            dst_x_u4[(wg_y * 208u + (pidx >> 4u)) * 512u + (local_c32 << 4u) + (pidx & 15u)] = uvec4((A0), (A1), (A2), (A3)); \
+        } \
+    } while (false)
+
+void main() {
+    const uint global_c32 = gl_WorkGroupID.x;
+    const uint wg_y       = global_c32 >> 5u;
+    const uint local_c32  = global_c32 & 31u;
+    const uint c0         = global_c32 << 2u;
+    const uint tid        = gl_LocalInvocationID.x;
+
+    if (c0 >= p.n_cols) {
+        STORE_ZERO_PAIR(0u);
+        STORE_ZERO_PAIR(1u);
+        STORE_ZERO_PAIR(2u);
+        STORE_ZERO_PAIR(3u);
+        STORE_ZERO_PAIR(4u);
+        STORE_ZERO_PAIR(5u);
+        STORE_ZERO_PAIR(6u);
+        return;
+    }
+
+    vec2 w1_0, w1_1, w1_2, w1_3, w1_4, w1_5, w1_6;
+    vec2 w2_0, w2_1, w2_2, w2_3, w2_4, w2_5, w2_6;
+    LOAD_PAIR(data_w1, p.w1_off, 0u, w1_0);
+    LOAD_PAIR(data_w1, p.w1_off, 1u, w1_1);
+    LOAD_PAIR(data_w1, p.w1_off, 2u, w1_2);
+    LOAD_PAIR(data_w1, p.w1_off, 3u, w1_3);
+    LOAD_PAIR(data_w1, p.w1_off, 4u, w1_4);
+    LOAD_PAIR(data_w1, p.w1_off, 5u, w1_5);
+    LOAD_PAIR(data_w1, p.w1_off, 6u, w1_6);
+    LOAD_PAIR(data_w2, p.w2_off, 0u, w2_0);
+    LOAD_PAIR(data_w2, p.w2_off, 1u, w2_1);
+    LOAD_PAIR(data_w2, p.w2_off, 2u, w2_2);
+    LOAD_PAIR(data_w2, p.w2_off, 3u, w2_3);
+    LOAD_PAIR(data_w2, p.w2_off, 4u, w2_4);
+    LOAD_PAIR(data_w2, p.w2_off, 5u, w2_5);
+    LOAD_PAIR(data_w2, p.w2_off, 6u, w2_6);
+
+    uint pk0_0 = 0u, pk0_1 = 0u, pk0_2 = 0u, pk0_3 = 0u, pk0_4 = 0u, pk0_5 = 0u, pk0_6 = 0u;
+    uint pk1_0 = 0u, pk1_1 = 0u, pk1_2 = 0u, pk1_3 = 0u, pk1_4 = 0u, pk1_5 = 0u, pk1_6 = 0u;
+    uint pk2_0 = 0u, pk2_1 = 0u, pk2_2 = 0u, pk2_3 = 0u, pk2_4 = 0u, pk2_5 = 0u, pk2_6 = 0u;
+    uint pk3_0 = 0u, pk3_1 = 0u, pk3_2 = 0u, pk3_3 = 0u, pk3_4 = 0u, pk3_5 = 0u, pk3_6 = 0u;
+
+    [[dont_unroll]] for (uint cc = 0u; cc < 4u; ++cc) {
+        const uint gcol = c0 + cc;
+        const bool col_ok = (gcol < p.n_cols);
+        vec2 x0 = vec2(0.0f), x1 = vec2(0.0f), x2 = vec2(0.0f), x3 = vec2(0.0f);
+        vec2 x4 = vec2(0.0f), x5 = vec2(0.0f), x6 = vec2(0.0f);
+        if (col_ok) {
+            const uint xb = p.x_off + gcol * p.x_stride;
+            LOAD_PAIR(data_x, xb, 0u, x0);
+            LOAD_PAIR(data_x, xb, 1u, x1);
+            LOAD_PAIR(data_x, xb, 2u, x2);
+            LOAD_PAIR(data_x, xb, 3u, x3);
+            LOAD_PAIR(data_x, xb, 4u, x4);
+            LOAD_PAIR(data_x, xb, 5u, x5);
+            LOAD_PAIR(data_x, xb, 6u, x6);
+        }
+        const float s1 = dot(x0, x0) + dot(x1, x1) + dot(x2, x2) + dot(x3, x3) + dot(x4, x4) + dot(x5, x5) + dot(x6, x6);
+        const float sc1 = inversesqrt(reduce512_pass1(cc, s1) * (1.0f / 6656.0f) + p.eps1);
+
+        vec2 u0 = vec2(0.0f), u1 = vec2(0.0f), u2 = vec2(0.0f), u3 = vec2(0.0f);
+        vec2 u4 = vec2(0.0f), u5 = vec2(0.0f), u6 = vec2(0.0f);
+        if (col_ok) {
+            const uint rb = p.rin_off + gcol * p.rin_stride;
+            const uint db = p.d_off + gcol * 6656u;
+            vec2 r0, r1, r2, r3, r4, r5, r6;
+            LOAD_PAIR(data_rin, rb, 0u, r0);
+            LOAD_PAIR(data_rin, rb, 1u, r1);
+            LOAD_PAIR(data_rin, rb, 2u, r2);
+            LOAD_PAIR(data_rin, rb, 3u, r3);
+            LOAD_PAIR(data_rin, rb, 4u, r4);
+            LOAD_PAIR(data_rin, rb, 5u, r5);
+            LOAD_PAIR(data_rin, rb, 6u, r6);
+            u0 = fma(x0 * sc1, w1_0, r0);
+            u1 = fma(x1 * sc1, w1_1, r1);
+            u2 = fma(x2 * sc1, w1_2, r2);
+            u3 = fma(x3 * sc1, w1_3, r3);
+            u4 = fma(x4 * sc1, w1_4, r4);
+            u5 = fma(x5 * sc1, w1_5, r5);
+            u6 = (tid < 256u) ? fma(x6 * sc1, w1_6, r6) : vec2(0.0f);
+            STORE_DST_PAIR(db, 0u, u0);
+            STORE_DST_PAIR(db, 1u, u1);
+            STORE_DST_PAIR(db, 2u, u2);
+            STORE_DST_PAIR(db, 3u, u3);
+            STORE_DST_PAIR(db, 4u, u4);
+            STORE_DST_PAIR(db, 5u, u5);
+            STORE_DST_PAIR(db, 6u, u6);
+        }
+        const float s2 = dot(u0, u0) + dot(u1, u1) + dot(u2, u2) + dot(u3, u3) + dot(u4, u4) + dot(u5, u5) + dot(u6, u6);
+        const float sc2 = inversesqrt(reduce512_pass2(cc, s2) * (1.0f / 6656.0f) + p.eps2);
+
+        uint t0 = 0u, t1 = 0u, t2 = 0u, t3 = 0u, t4 = 0u, t5 = 0u, t6 = 0u;
+        if (col_ok) {
+            t0 = PACK_PRE_PAIR(u0, sc2, w2_0);
+            t1 = PACK_PRE_PAIR(u1, sc2, w2_1);
+            t2 = PACK_PRE_PAIR(u2, sc2, w2_2);
+            t3 = PACK_PRE_PAIR(u3, sc2, w2_3);
+            t4 = PACK_PRE_PAIR(u4, sc2, w2_4);
+            t5 = PACK_PRE_PAIR(u5, sc2, w2_5);
+            t6 = (tid < 256u) ? PACK_PRE_PAIR(u6, sc2, w2_6) : 0u;
+        }
+        if (cc == 0u) {
+            pk0_0 = t0; pk0_1 = t1; pk0_2 = t2; pk0_3 = t3; pk0_4 = t4; pk0_5 = t5; pk0_6 = t6;
+        } else if (cc == 1u) {
+            pk1_0 = t0; pk1_1 = t1; pk1_2 = t2; pk1_3 = t3; pk1_4 = t4; pk1_5 = t5; pk1_6 = t6;
+        } else if (cc == 2u) {
+            pk2_0 = t0; pk2_1 = t1; pk2_2 = t2; pk2_3 = t3; pk2_4 = t4; pk2_5 = t5; pk2_6 = t6;
+        } else {
+            pk3_0 = t0; pk3_1 = t1; pk3_2 = t2; pk3_3 = t3; pk3_4 = t4; pk3_5 = t5; pk3_6 = t6;
+        }
+    }
+
+    STORE_TILE_PAIR(0u, pk0_0, pk1_0, pk2_0, pk3_0);
+    STORE_TILE_PAIR(1u, pk0_1, pk1_1, pk2_1, pk3_1);
+    STORE_TILE_PAIR(2u, pk0_2, pk1_2, pk2_2, pk3_2);
+    STORE_TILE_PAIR(3u, pk0_3, pk1_3, pk2_3, pk3_3);
+    STORE_TILE_PAIR(4u, pk0_4, pk1_4, pk2_4, pk3_4);
+    STORE_TILE_PAIR(5u, pk0_5, pk1_5, pk2_5, pk3_5);
+    STORE_TILE_PAIR(6u, pk0_6, pk1_6, pk2_6, pk3_6);
+}
