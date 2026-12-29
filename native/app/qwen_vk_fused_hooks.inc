@@ -74,6 +74,8 @@ void __wrap__Z22ggml_vk_wait_for_fenceP23ggml_backend_vk_context(ggml_backend_vk
 
 extern "C" __attribute__((weak)) void qwen_shadow_register_layer_router(
     unsigned il, const float * w_gate_uma, const float * cur_uma, unsigned n_rows) noexcept;
+extern "C" __attribute__((weak)) bool qwen_kv_get_kq_mask_span(
+    const void * mask_data, uint32_t orig_kv, uint32_t n_q, uint32_t * out_c0, uint32_t * out_slice_kv) noexcept;
 extern "C" bool qwen_app_route_is_decode();
 
 static_assert(offsetof(vk_device_struct, max_nodes_per_submit) == 0x3f4, "vk_device_struct max_nodes_per_submit offset mismatch");
@@ -512,7 +514,7 @@ static vk_buffer g_qwen_glim_fp16_x_buf;
 static std::mutex g_qwen_glim_fp16_ring_mtx;
 static std::atomic<bool> g_qwen_glim_fp16_x_ready{false};
 static std::atomic<uint64_t> g_qwen_glim_fp16_gemm_dispatches{0};
-static constexpr size_t kQwenGlimFp16XBufBytes = 20971520ull; // 20.00 MiB GL2-cached activation/gated tile ring (1.0-1.6 MiB per 128-col strip)
+static constexpr size_t kQwenGlimFp16XBufBytes = 41943040ull; // 40.00 MiB GL2-cached activation/gated tile ring (supports up to N=1024, 1.0-1.6 MiB per 128-col strip)
 static std::atomic<bool> g_qwen_glim_enable_gqa16_fa{true};
 static const ggml_tensor * g_qwen_lmh_top2_tensor = nullptr;
 
@@ -2153,7 +2155,7 @@ void __wrap__Z15ggml_vk_upscaleP23ggml_backend_vk_contextRNSt3__110shared_ptrI17
         const ggml_tensor * t_gate = dst->src[1];
         const ggml_tensor * t_up   = dst->src[2];
         const uint32_t n_cols = static_cast<uint32_t>(dst->ne[1]);
-        GGML_ASSERT(t_x && t_gate && t_up && n_cols >= 1u && n_cols <= 512u &&
+        GGML_ASSERT(t_x && t_gate && t_up && n_cols >= 1u && n_cols <= 1024u &&
                     static_cast<uint32_t>(t_gate->op_params[15]) == kQwenGlimSoa4Magic &&
                     static_cast<uint32_t>(t_up->op_params[15])   == kQwenGlimSoa4Magic);
         const uint32_t x_mis = get_misalign_bytes(ctx, t_x);
@@ -2168,6 +2170,7 @@ void __wrap__Z15ggml_vk_upscaleP23ggml_backend_vk_contextRNSt3__110shared_ptrI17
             const vk_subbuffer b_dst  = _Z24ggml_vk_tensor_subbufferPK23ggml_backend_vk_contextPK11ggml_tensorb(ctx, dst,    true);
 
             if (n_cols > 64u && t_gate->ne[0] == 6656 && t_gate->ne[1] == 19968 &&
+                ((d_mis | dst->nb[1]) & 15u) == 0u &&
                 g_qwen_glim_fp16_x_ready.load(std::memory_order_acquire) &&
                 g_qwen_gdn_pipes.glim_pack_x_fp16 &&
                 g_qwen_gdn_pipes.glim_fgu_gemm_fp16_128x128)
@@ -2294,7 +2297,7 @@ void __wrap__Z15ggml_vk_upscaleP23ggml_backend_vk_contextRNSt3__110shared_ptrI17
         const ggml_tensor * t_wv = dst->src[3];
         const ggml_tensor * t_wg = dst->src[4];
         const uint32_t n_cols = static_cast<uint32_t>(dst->ne[1]);
-        GGML_ASSERT(t_x && t_wq && t_wk && t_wv && t_wg && n_cols >= 1u && n_cols <= 512u && dst->ne[0] == 8704 &&
+        GGML_ASSERT(t_x && t_wq && t_wk && t_wv && t_wg && n_cols >= 1u && n_cols <= 1024u && dst->ne[0] == 8704 &&
                     static_cast<uint32_t>(t_wq->op_params[15]) == kQwenGlimSoa4Magic &&
                     static_cast<uint32_t>(t_wk->op_params[15]) == kQwenGlimSoa4Magic &&
                     static_cast<uint32_t>(t_wv->op_params[15]) == kQwenGlimSoa4Magic &&
@@ -2313,7 +2316,7 @@ void __wrap__Z15ggml_vk_upscaleP23ggml_backend_vk_contextRNSt3__110shared_ptrI17
             const vk_subbuffer b_x   = _Z24ggml_vk_tensor_subbufferPK23ggml_backend_vk_contextPK11ggml_tensorb(ctx, t_x,  true);
             const vk_subbuffer b_dst = _Z24ggml_vk_tensor_subbufferPK23ggml_backend_vk_contextPK11ggml_tensorb(ctx, dst,  true);
 
-            if (n_cols > 64u && t_wq->ne[0] == 6656 &&
+            if (n_cols > 64u && t_wq->ne[0] == 6656 && (d_mis & 15u) == 0u &&
                 g_qwen_glim_fp16_x_ready.load(std::memory_order_acquire) &&
                 g_qwen_gdn_pipes.glim_pack_x_fp16 &&
                 g_qwen_gdn_pipes.glim_qkvg_gemm_fp16_128x128)
@@ -2427,7 +2430,7 @@ void __wrap__Z15ggml_vk_upscaleP23ggml_backend_vk_contextRNSt3__110shared_ptrI17
         const ggml_tensor * t_gate = dst->src[2];
         const uint32_t n_cols = static_cast<uint32_t>(dst->ne[1]);
         GGML_ASSERT(t_a && t_x && t_gate && n_cols >= 1u &&
-                    (n_cols <= 16u || (t_a->type == GGML_TYPE_IQ4_XS && n_cols <= 512u)) &&
+                    (n_cols <= 16u || (t_a->type == GGML_TYPE_IQ4_XS && n_cols <= 1024u)) &&
                     static_cast<uint32_t>(t_a->op_params[15]) == kQwenGlimSoa4Magic);
         const uint32_t x_mis = get_misalign_bytes(ctx, t_x);
         const uint32_t g_mis = get_misalign_bytes(ctx, t_gate);
@@ -2444,7 +2447,7 @@ void __wrap__Z15ggml_vk_upscaleP23ggml_backend_vk_contextRNSt3__110shared_ptrI17
             const vk_subbuffer b_dst  = _Z24ggml_vk_tensor_subbufferPK23ggml_backend_vk_contextPK11ggml_tensorb(ctx, dst,    true);
             const vk_subbuffer b_gate = _Z24ggml_vk_tensor_subbufferPK23ggml_backend_vk_contextPK11ggml_tensorb(ctx, t_gate, true);
 
-            if (n_cols > 64u &&
+            if (n_cols > 64u && ((d_mis | dst->nb[1]) & 15u) == 0u &&
                 g_qwen_gdn_pipes.glim_gemm_fp16_128x128)
             {
                 const uint32_t n_k32   = 4096u >> 5u; // 128
@@ -2997,7 +3000,8 @@ void __wrap__Z15ggml_vk_mul_matP23ggml_backend_vk_contextRNSt3__110shared_ptrI17
                     g_qwen_glim_c3_dispatches.fetch_add(1, std::memory_order_relaxed);
                 }
             }
-            if (use_gemm && t_a->type == GGML_TYPE_IQ4_XS && n_cols > 64u && n_cols <= 512u &&
+            if (use_gemm && t_a->type == GGML_TYPE_IQ4_XS && n_cols > 64u && n_cols <= 1024u &&
+                ((d_mis | dst->nb[1]) & 15u) == 0u &&
                 g_qwen_glim_fp16_x_ready.load(std::memory_order_acquire) &&
                 g_qwen_gdn_pipes.glim_pack_x_fp16 &&
                 g_qwen_gdn_pipes.glim_gemm_fp16_128x128)
@@ -3493,6 +3497,57 @@ void __wrap__Z18ggml_vk_flash_attnP23ggml_backend_vk_contextRNSt3__110shared_ptr
 #if defined(GLIMMER15_NATIVE_TITLE)
     qwen_glim_maybe_capture_quest_q(ctx, subctx, q, k);
     constexpr int64_t kPrefillFaChunkQ = 128;
+    ggml_tensor k_span_view{};
+    ggml_tensor v_span_view{};
+    ggml_tensor m_span_view{};
+    if (ctx && q && k && v && mask && dst && qwen_kv_get_kq_mask_span &&
+        q->ne[1] >= 64 && q->ne[3] == 1 &&
+        k->ne[1] >= 128 && k->ne[1] == v->ne[1] && k->ne[3] == 1 && v->ne[3] == 1 &&
+        k->view_offs == 0 && v->view_offs == 0 && mask->view_offs == 0 &&
+        mask->type == GGML_TYPE_F16 && mask->nb[0] == sizeof(uint16_t) &&
+        mask->ne[0] == k->ne[1] && mask->ne[1] == q->ne[1] && mask->ne[2] == 1 && mask->ne[3] == 1 &&
+        k->nb[1] == k->nb[2] * static_cast<size_t>(k->ne[2]) &&
+        v->nb[1] == v->nb[2] * static_cast<size_t>(v->ne[2]))
+    {
+        uint32_t span_c0 = 0u;
+        uint32_t span_kv = 0u;
+        if (qwen_kv_get_kq_mask_span(
+                mask->data,
+                static_cast<uint32_t>(k->ne[1]),
+                static_cast<uint32_t>(q->ne[1]),
+                &span_c0,
+                &span_kv))
+        {
+            k_span_view           = *k;
+            k_span_view.view_src  = k->view_src ? k->view_src : const_cast<ggml_tensor *>(k);
+            k_span_view.ne[1]     = static_cast<int64_t>(span_kv);
+            k_span_view.nb[3]     = static_cast<size_t>(span_kv) * k->nb[1];
+            k_span_view.view_offs = static_cast<size_t>(span_c0) * k->nb[1];
+            k_span_view.data      = static_cast<uint8_t *>(k->data) + k_span_view.view_offs;
+
+            v_span_view           = *v;
+            v_span_view.view_src  = v->view_src ? v->view_src : const_cast<ggml_tensor *>(v);
+            v_span_view.ne[1]     = static_cast<int64_t>(span_kv);
+            v_span_view.nb[3]     = static_cast<size_t>(span_kv) * v->nb[1];
+            v_span_view.view_offs = static_cast<size_t>(span_c0) * v->nb[1];
+            v_span_view.data      = static_cast<uint8_t *>(v->data) + v_span_view.view_offs;
+
+            m_span_view           = *mask;
+            m_span_view.view_src  = mask->view_src ? mask->view_src : const_cast<ggml_tensor *>(mask);
+            m_span_view.ne[0]     = static_cast<int64_t>(span_kv);
+            m_span_view.nb[1]     = static_cast<size_t>(span_kv) * sizeof(uint16_t);
+            m_span_view.nb[2]     = static_cast<size_t>(q->ne[1]) * m_span_view.nb[1];
+            m_span_view.nb[3]     = m_span_view.nb[2];
+
+            if ((get_misalign_bytes(ctx, &k_span_view) |
+                 get_misalign_bytes(ctx, &v_span_view) |
+                 get_misalign_bytes(ctx, &m_span_view)) == 0u) {
+                k    = &k_span_view;
+                v    = &v_span_view;
+                mask = &m_span_view;
+            }
+        }
+    }
 #else
     constexpr int64_t kPrefillFaChunkQ = 32;
 #endif

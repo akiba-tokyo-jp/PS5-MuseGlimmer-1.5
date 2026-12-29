@@ -128,7 +128,7 @@ struct DualPipelineConfig {
 
 static constexpr std::uint32_t kDualReqMagic      = 0x3244474Du; // "MGD2"
 static constexpr std::uint32_t kDualRespMagic     = 0x32444752u; // "RGD2"
-static constexpr std::uint32_t kDualMaxPrefill    = 512u;
+static constexpr std::uint32_t kDualMaxPrefill    = 1024u;
 static constexpr std::uint32_t kDualMaxVerifyCols = 16u;
 static constexpr std::uint32_t kDualEmbdDim       = 6656u;
 static constexpr std::uint32_t kDualVocabSize     = 202048u;

@@ -454,23 +454,23 @@ int main(int argc, char ** argv) {
         for (uint32_t d = 0u; d < 256u; ++d) k_row[d] = 8.0f * needle_dirs[0][d];
         encode_k_q8_row(k_row, needle_1m_page.data() + size_t(33u) * (kKRowBytes + kVRowBytes));
 
-        // Stream all 16,384 pages (1,048,576 tokens!) in 512-token (8-page) batches!
-        std::vector<uint8_t> batch8(8u * base_page.size());
-        for (uint32_t b = 0u; b < 8u; ++b) {
-            std::memcpy(batch8.data() + b * base_page.size(), base_page.data(), base_page.size());
+        // Stream all 16,384 pages (1,048,576 tokens!) in 1024-token (16-page) batches — verifying Plan 3 full 16-frame Frontier!
+        std::vector<uint8_t> batch16(16u * base_page.size());
+        for (uint32_t b = 0u; b < 16u; ++b) {
+            std::memcpy(batch16.data() + b * base_page.size(), base_page.data(), base_page.size());
         }
-        for (uint32_t g_base = 0u; g_base < 16384u; g_base += 8u) {
+        for (uint32_t g_base = 0u; g_base < 16384u; g_base += 16u) {
             const int32_t p0 = static_cast<int32_t>(g_base * 64u);
-            assert(pager_1m.before_batch(&gpu_1m, p0, 512u));
-            if (g_base <= 15900u && 15900u < g_base + 8u) {
-                std::vector<uint8_t> special = batch8;
+            assert(pager_1m.before_batch(&gpu_1m, p0, 1024u));
+            if (g_base <= 15900u && 15900u < g_base + 16u) {
+                std::vector<uint8_t> special = batch16;
                 std::memcpy(
                     special.data() + size_t(15900u - g_base) * base_page.size(),
                     needle_1m_page.data(),
                     needle_1m_page.size());
-                assert(gpu_1m.insert_tokens(p0, 512u, special.data()));
+                assert(gpu_1m.insert_tokens(p0, 1024u, special.data()));
             } else {
-                assert(gpu_1m.insert_tokens(p0, 512u, batch8.data()));
+                assert(gpu_1m.insert_tokens(p0, 1024u, batch16.data()));
             }
         }
         assert(pager_1m.before_batch(&gpu_1m, 16383 * 64, 64u));

@@ -354,7 +354,7 @@ def _patch_muse_glimmer_final_layer_crop(muse_src_text: str) -> str:
         "                loras->empty() &&\n"
         "                (il < n_layer - 1 || !model.output || !inp_out_ids || cur->ne[1] == n_outputs) &&\n"
         "                cur->type == GGML_TYPE_F32 && ggml_is_contiguous(cur) &&\n"
-        "                cur->ne[0] == 6656 && cur->ne[1] >= 1 && (cur->ne[1] <= 16 || (model.layers[il].wq && model.layers[il].wq->type == GGML_TYPE_IQ4_XS && cur->ne[1] <= 512)) && cur->ne[2] == 1 && cur->ne[3] == 1 &&\n"
+        "                cur->ne[0] == 6656 && cur->ne[1] >= 1 && (cur->ne[1] <= 16 || (model.layers[il].wq && model.layers[il].wq->type == GGML_TYPE_IQ4_XS && cur->ne[1] <= 1024)) && cur->ne[2] == 1 && cur->ne[3] == 1 &&\n"
         "                !model.layers[il].wqkv &&\n"
         "                model.layers[il].wq && model.layers[il].wk && model.layers[il].wv && model.layers[il].wqkv_gate &&\n"
         "                !model.layers[il].wq_b && !model.layers[il].wk_b && !model.layers[il].wv_b &&\n"
@@ -428,7 +428,7 @@ def _patch_muse_glimmer_final_layer_crop(muse_src_text: str) -> str:
         "                model.layers[il].wo->ne[0] == 4096 && model.layers[il].wo->ne[1] == 6656 &&\n"
         "                cur->type == GGML_TYPE_F32 && gate->type == GGML_TYPE_F32 &&\n"
         "                ggml_is_contiguous(cur) && ggml_is_contiguous(gate) &&\n"
-        "                cur->ne[0] == 4096 && cur->ne[1] >= 1 && (cur->ne[1] <= 16 || (model.layers[il].wo->type == GGML_TYPE_IQ4_XS && cur->ne[1] <= 512)) && cur->ne[2] == 1 && cur->ne[3] == 1 &&\n"
+        "                cur->ne[0] == 4096 && cur->ne[1] >= 1 && (cur->ne[1] <= 16 || (model.layers[il].wo->type == GGML_TYPE_IQ4_XS && cur->ne[1] <= 1024)) && cur->ne[2] == 1 && cur->ne[3] == 1 &&\n"
         "                gate->ne[0] == 4096 && gate->ne[1] == cur->ne[1] && gate->ne[2] == 1 && gate->ne[3] == 1;\n"
         "            if (can_fuse_wog) {\n"
         "                ggml_tensor * wog = ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, 6656, cur->ne[1]);\n"
@@ -524,7 +524,7 @@ def _patch_muse_glimmer_final_layer_crop(muse_src_text: str) -> str:
         "        // SwiGLU dense FFN (PS5 4-Wave64 SOA4 fused ffn_gate + ffn_up + SwiGLU for N=1..16; 64x32/128x128 2D GEMM for N>=17)\n"
         "        if (loras->empty() &&\n"
         "            cur->type == GGML_TYPE_F32 && ggml_is_contiguous(cur) &&\n"
-        "            cur->ne[0] == 6656 && cur->ne[1] >= 1 && (cur->ne[1] <= 16 || (model.layers[il].ffn_gate && model.layers[il].ffn_gate->type == GGML_TYPE_IQ4_XS && cur->ne[1] >= 17 && cur->ne[1] <= 512)) && cur->ne[2] == 1 && cur->ne[3] == 1 &&\n"
+        "            cur->ne[0] == 6656 && cur->ne[1] >= 1 && (cur->ne[1] <= 16 || (model.layers[il].ffn_gate && model.layers[il].ffn_gate->type == GGML_TYPE_IQ4_XS && cur->ne[1] >= 17 && cur->ne[1] <= 1024)) && cur->ne[2] == 1 && cur->ne[3] == 1 &&\n"
         "            model.layers[il].ffn_gate && model.layers[il].ffn_up && model.layers[il].ffn_down &&\n"
         "            (model.layers[il].ffn_gate->type == GGML_TYPE_IQ2_XS ||\n"
         "             model.layers[il].ffn_gate->type == GGML_TYPE_IQ2_S  ||\n"
@@ -1050,10 +1050,64 @@ def build_glimmer15_selfs(
     kv_src_raw = base._require_replace(
         kv_src_raw,
         "#include <algorithm>\n",
-        "#include <algorithm>\n#include <atomic>\n"
+        "#include <algorithm>\n#include <atomic>\n#include <mutex>\n"
         "static std::atomic<llama_pos> g_qwen_tree_prefix_end_pos{-1};\n"
         'extern "C" __attribute__((visibility("default"))) void qwen_kv_set_tree_prefix_end_pos(llama_pos pos) noexcept {\n'
         "    g_qwen_tree_prefix_end_pos.store(pos, std::memory_order_relaxed);\n"
+        "}\n"
+        "namespace {\n"
+        "struct GlimmerActiveKqMaskSpan {\n"
+        "    const void * data = nullptr;\n"
+        "    uint32_t orig_kv  = 0u;\n"
+        "    uint32_t n_q      = 0u;\n"
+        "    uint32_t c0       = 0u;\n"
+        "    uint32_t slice_kv = 0u;\n"
+        "};\n"
+        "static std::mutex g_qwen_kq_span_mtx;\n"
+        "static GlimmerActiveKqMaskSpan g_qwen_kq_spans[8]{};\n"
+        "} // namespace\n"
+        'extern "C" __attribute__((visibility("default"))) void qwen_kv_set_kq_mask_span(\n'
+        "    const void * mask_data, uint32_t orig_kv, uint32_t n_q, uint32_t c0, uint32_t slice_kv) noexcept\n"
+        "{\n"
+        "    if (!mask_data) return;\n"
+        "    std::lock_guard<std::mutex> lk(g_qwen_kq_span_mtx);\n"
+        "    int free_slot = 0;\n"
+        "    for (int i = 0; i < 8; ++i) {\n"
+        "        if (g_qwen_kq_spans[i].data == mask_data) {\n"
+        "            if (slice_kv == 0u) {\n"
+        "                g_qwen_kq_spans[i] = {};\n"
+        "            } else {\n"
+        "                g_qwen_kq_spans[i] = { mask_data, orig_kv, n_q, c0, slice_kv };\n"
+        "            }\n"
+        "            return;\n"
+        "        }\n"
+        "        if (g_qwen_kq_spans[i].data == nullptr) {\n"
+        "            free_slot = i;\n"
+        "        }\n"
+        "    }\n"
+        "    if (slice_kv > 0u) {\n"
+        "        g_qwen_kq_spans[free_slot] = { mask_data, orig_kv, n_q, c0, slice_kv };\n"
+        "    }\n"
+        "}\n"
+        'extern "C" __attribute__((visibility("default"))) bool qwen_kv_get_kq_mask_span(\n'
+        "    const void * mask_data, uint32_t orig_kv, uint32_t n_q, uint32_t * out_c0, uint32_t * out_slice_kv) noexcept\n"
+        "{\n"
+        "    if (!mask_data || !out_c0 || !out_slice_kv) return false;\n"
+        "    std::lock_guard<std::mutex> lk(g_qwen_kq_span_mtx);\n"
+        "    for (int i = 0; i < 8; ++i) {\n"
+        "        const auto & e = g_qwen_kq_spans[i];\n"
+        "        if (e.data == mask_data) {\n"
+        "            if (e.orig_kv == orig_kv && e.n_q == n_q && e.slice_kv >= 64u &&\n"
+        "                e.slice_kv < orig_kv && (e.c0 % 64u) == 0u && (e.slice_kv % 64u) == 0u &&\n"
+        "                e.c0 + e.slice_kv <= orig_kv) {\n"
+        "                *out_c0       = e.c0;\n"
+        "                *out_slice_kv = e.slice_kv;\n"
+        "                return true;\n"
+        "            }\n"
+        "            return false;\n"
+        "        }\n"
+        "    }\n"
+        "    return false;\n"
         "}\n",
         "glimmer15_kv_cache_tree_prefix_global",
     )
@@ -1324,6 +1378,34 @@ skip:
         }
     }"""
     kv_new_block = """    static thread_local std::vector<uint8_t> tl_kq_row_cache_bytes;
+    qwen_kv_set_kq_mask_span(data, 0u, 0u, 0u, 0u);
+    const llama_pos tree_pref_end = g_qwen_tree_prefix_end_pos.load(std::memory_order_relaxed);
+
+    uint32_t active_c0       = 0u;
+    uint32_t active_c1       = static_cast<uint32_t>(n_kv);
+    uint32_t active_slice_kv = static_cast<uint32_t>(n_kv);
+    bool     pack_compact_kv = false;
+    bool     can_track_span  = false;
+    llama_pos span_p1_min    = 0;
+    llama_pos span_p1_max    = INT32_MIN;
+    if (!alibi && !is_2d && causal && sizeof(T) == 2u && n_stream == 1 && n_tps >= 64 && n_kv > 64 && (n_kv % 64) == 0) {
+        uint64_t b_seq_mask = 0ull;
+        bool     b_seq_ok   = true;
+        for (uint32_t ii = 0u; ii < static_cast<uint32_t>(n_tps); ++ii) {
+            if (ubatch->pos[ii] > span_p1_max) span_p1_max = ubatch->pos[ii];
+            const llama_seq_id sid = ubatch->seq_id[ii][0];
+            if (sid >= 0 && sid < 64) {
+                b_seq_mask |= (1ull << uint32_t(sid));
+            } else {
+                b_seq_ok = false;
+            }
+        }
+        if (b_seq_ok && b_seq_mask != 0ull && (b_seq_mask & (b_seq_mask - 1ull)) == 0ull) {
+            const llama_seq_id only_sid = static_cast<llama_seq_id>(__builtin_ctzll(b_seq_mask));
+            span_p1_min    = seq_pos_min[only_sid];
+            can_track_span = true;
+        }
+    }
 
     for (uint32_t s = 0; s < n_stream; ++s) {
         std::unordered_map<llama_seq_id, uint32_t>              seq_slot_map;
@@ -1364,10 +1446,9 @@ skip:
             const llama_pos p1_x = is_2d ? ubatch->pos[i + ubatch->n_tokens*2] : 0;
             const llama_pos p1_y = is_2d ? ubatch->pos[i + ubatch->n_tokens]   : 0;
 
-            const uint64_t idst = n_kv*i;
             bool prev = false;
             auto & idxs = seq_idxs[seq_id];
-            T * row_dst = data + idst;
+            T * row_dst = data + uint64_t(n_kv) * uint64_t(i);
 
             if (!alibi && n_kv > 0) {
                 auto it = seq_slot_map.find(seq_id);
@@ -1379,12 +1460,16 @@ skip:
                     slot_idx = next_seq_slot++;
                     seq_slot_map[seq_id] = slot_idx;
                     idxs.clear();
-                    idxs.reserve(ubatch->n_tokens + n_swa + 32);
+                    idxs.reserve(ubatch->n_tokens + (swa ? n_swa : 0u) + 32);
                 }
                 row_dst = reinterpret_cast<T *>(tl_kq_row_cache_bytes.data()) + uint64_t(slot_idx) * uint64_t(n_kv);
             }
 
-            for (uint32_t jj = 0; jj < n_kv; ++jj) {
+            const bool track_now = (can_track_span && ii == 0u && !prev);
+            uint32_t   min_j     = UINT32_MAX;
+            uint32_t   max_j     = 0u;
+
+            for (uint32_t jj = 0u; jj < static_cast<uint32_t>(n_kv); ++jj) {
                 uint32_t j = jj;
 
                 if (!alibi) {
@@ -1401,7 +1486,6 @@ skip:
                 }
 
                 {
-                    const llama_pos tree_pref_end = g_qwen_tree_prefix_end_pos.load(std::memory_order_relaxed);
                     const bool seq_vis = cells.seq_has(j, seq_id) ||
                         (tree_pref_end >= 0 && (seq_id == 1 || seq_id == 2) &&
                          cells.seq_has(j, 0) && cells.pos_get(j) < tree_pref_end);
@@ -1412,9 +1496,15 @@ skip:
 
                 p0 = cells.pos_get(j);
 
+                if (track_now && p0 <= span_p1_max &&
+                    (!swa || p0 >= span_p1_min || !llama_hparams::is_masked_swa(n_swa, swa_type, p0, span_p1_min))) {
+                    if (min_j == UINT32_MAX) min_j = j;
+                    max_j = j;
+                }
+
                 if (!alibi) {
                     if (!prev) {
-                        if (!swa || p0 + (int32_t) (n_swa + 32) >= seq_pos_min[seq_id]) {
+                        if (p0 + (int32_t) ((swa ? n_swa : 0u) + 32u) >= seq_pos_min[seq_id]) {
                             idxs.push_back(j);
                         }
                     }
@@ -1452,10 +1542,35 @@ skip:
                 row_dst[j] = mask_drop;
             }
 
+            if (track_now) {
+                const uint32_t c0 = (min_j == UINT32_MAX) ? 0u : (min_j & ~63u);
+                uint32_t       c1 = (min_j == UINT32_MAX)
+                    ? 64u
+                    : std::min<uint32_t>(static_cast<uint32_t>(n_kv), (max_j + 64u) & ~63u);
+                if (c1 <= c0) {
+                    c1 = std::min<uint32_t>(static_cast<uint32_t>(n_kv), c0 + 64u);
+                }
+                const uint32_t sl = c1 - c0;
+                if (sl >= 64u && sl < static_cast<uint32_t>(n_kv) && (c0 % 64u) == 0u && (sl % 64u) == 0u) {
+                    active_c0       = c0;
+                    active_c1       = c1;
+                    active_slice_kv = sl;
+                    pack_compact_kv = true;
+                }
+            }
+
             if (!alibi && n_kv > 0) {
-                std::memcpy(data + idst, row_dst, size_t(n_kv) * sizeof(T));
+                const uint64_t idst = (pack_compact_kv ? uint64_t(active_slice_kv) : uint64_t(n_kv)) * uint64_t(i);
+                if (pack_compact_kv) {
+                    std::memcpy(data + idst, row_dst + active_c0, size_t(active_slice_kv) * sizeof(T));
+                } else {
+                    std::memcpy(data + idst, row_dst, size_t(n_kv) * sizeof(T));
+                }
             }
         }
+    }
+    if (pack_compact_kv) {
+        qwen_kv_set_kq_mask_span(data, static_cast<uint32_t>(n_kv), static_cast<uint32_t>(n_tps), active_c0, active_slice_kv);
     }"""
     kv_src_patched = base._require_replace(
         kv_src_raw, kv_old_block, kv_new_block, "glimmer15_kv_cache_kq_mask_cached_row_staging"
@@ -2665,7 +2780,7 @@ extern "C" __attribute__((visibility("default"))) bool glimmer15_read_tok_embd_r
                 base.transform_cache_all_hit_fastpath((cache_prov / "cache.private.cpp").read_text(encoding="utf-8"))
             )
         ),
-        max_batch=512,
+        max_batch=1024,
     )
     orig_cache_path = Path(
         next(v for k, v in remap.items() if "9ff5e9628df23bea-cache.o" in v or "9ff5e9628df23bea-cache.o" in k)

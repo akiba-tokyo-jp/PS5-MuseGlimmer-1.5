@@ -105,14 +105,14 @@ static constexpr size_t   kDf2WorkBufBytes       = 6243840ull * sizeof(float); /
 //   [13107200 .. 13109760): slot_tag [2560] u32 = (req_gen << 20) | (pos & 0xFFFFF)
 static constexpr size_t kDf2KvBufBytes = 13109760ull * sizeof(uint32_t); // 52,439,040 B (50.01 MiB)
 
-// Dual-PS5 Head Capture Buffer (4 slots: pnpf_1, pnpf_13, pnpf_25, pnpf_27 x 512 cols x 6656 F32):
-static constexpr size_t kHeadTapMaxCols  = 512ull;
+// Dual-PS5 Head Capture Buffer (4 slots: pnpf_1, pnpf_13, pnpf_25, pnpf_27 x 1024 cols x 6656 F32):
+static constexpr size_t kHeadTapMaxCols  = 1024ull;
 static constexpr size_t kHeadTapColBytes = 6656ull * sizeof(float);
-static constexpr size_t kHeadTapSlotBytes = kHeadTapMaxCols * kHeadTapColBytes; // 13,631,488 B (13.00 MiB)
-static constexpr size_t kHeadTapBufBytes  = 4ull * kHeadTapSlotBytes;           // 54,525,952 B (52.00 MiB)
+static constexpr size_t kHeadTapSlotBytes = kHeadTapMaxCols * kHeadTapColBytes; // 27,262,976 B (26.00 MiB)
+static constexpr size_t kHeadTapBufBytes  = 4ull * kHeadTapSlotBytes;           // 109,051,904 B (104.00 MiB)
 
-// Dual-PS5 Tail Tap Capture Buffer (2 slots for 24L Tail: pnpf_9 (global 37), pnpf_21 (global 49); or 5 slots for 52L + 16-col decode h51):
-static constexpr size_t kTailTapSlotBytes  = kHeadTapMaxCols * kHeadTapColBytes;
+// Dual-PS5 Tail Tap Capture Buffer (26 MiB/slot for <=48L Dual Tail; 13 MiB/slot for 52L Standalone + 16-col decode h51):
+static constexpr size_t kTailTapSlotBytes  = 512ull * kHeadTapColBytes;
 static constexpr size_t kTailH51DecodeCols = 16ull;
 
 struct GlimmerHeadTapState {
@@ -178,6 +178,8 @@ struct GlimmerDFlash2VkState {
 
     std::atomic<bool> want_tail_taps{false};
     std::atomic<bool> want_tail_h51{true};
+    uint32_t tail_max_tap_cols   = 512u;
+    size_t   tail_tap_slot_bytes = kTailTapSlotBytes;
     std::array<uint32_t, 6> tail_captured_cols{0u, 0u, 0u, 0u, 0u, 0u};
     uint32_t tail_captured_mask = 0u;
 
@@ -349,9 +351,9 @@ static inline void qwen_glim_prepare_pnpf_direct_tap(
                  g_glim_dflash2.want_tail_h51.load(std::memory_order_relaxed)) {
             tslot = 5;
         }
-        if (tslot >= 0) {
+        if (tslot >= 0 && (tslot == 5 || n_cols <= g_glim_dflash2.tail_max_tap_cols)) {
             const size_t copy_sz = size_t(n_cols) * kHeadTapColBytes;
-            const size_t dst_off = size_t(tslot) * kTailTapSlotBytes;
+            const size_t dst_off = size_t(tslot) * g_glim_dflash2.tail_tap_slot_bytes;
             if (dst_off + copy_sz <= g_glim_dflash2.tail_tap_buf->size) {
                 *out_tap_sb      = { g_glim_dflash2.tail_tap_buf, 0u, g_glim_dflash2.tail_tap_buf->size };
                 *out_tap_enable  = 1u;
@@ -677,7 +679,7 @@ extern "C" __attribute__((visibility("default"))) bool qwen_glim_head_tap_init(
             return false;
         }
         std::memset(cbuf->ptr, 0, kHeadTapBufBytes);
-        g_glim_head_tap.cached_stage.assign(kHeadTapBufBytes / sizeof(float), 0.0f);
+        g_glim_head_tap.cached_stage.clear();
         g_glim_head_tap.vk_ctx = ctx;
         g_glim_head_tap.capture_buf = std::move(cbuf);
         g_glim_head_tap.head_n_layer = (head_n_layer >= 4u && head_n_layer <= 48u) ? head_n_layer : 28u;
@@ -779,9 +781,15 @@ extern "C" __attribute__((visibility("default"))) const float * qwen_glim_head_t
     uint32_t slot, uint32_t expected_cols) noexcept
 {
     if (!g_glim_head_tap.initialized || slot >= 4u || expected_cols > kHeadTapMaxCols ||
-        !g_glim_head_tap.capture_buf || !g_glim_head_tap.capture_buf->ptr ||
-        g_glim_head_tap.cached_stage.size() < (kHeadTapBufBytes / sizeof(float))) {
+        !g_glim_head_tap.capture_buf || !g_glim_head_tap.capture_buf->ptr) {
         return nullptr;
+    }
+    if (g_glim_head_tap.cached_stage.size() < (kHeadTapBufBytes / sizeof(float))) {
+        try {
+            g_glim_head_tap.cached_stage.assign(kHeadTapBufBytes / sizeof(float), 0.0f);
+        } catch (...) {
+            return nullptr;
+        }
     }
     const size_t slot_float_off = size_t(slot) * (kHeadTapSlotBytes / sizeof(float));
     if ((g_glim_head_tap.captured_mask & (1u << slot)) == 0u ||
@@ -925,7 +933,9 @@ extern "C" __attribute__((visibility("default"))) bool qwen_glim_dflash2_init(
         total_wbuf_bytes += wbuf_bytes[b];
     }
 
-    const size_t tail_tap_bytes = 5ull * kTailTapSlotBytes + kTailH51DecodeCols * kHeadTapColBytes;
+    const uint32_t runtime_tail_max_cols   = (target_n_layer == 52u) ? 512u : static_cast<uint32_t>(kHeadTapMaxCols);
+    const size_t   runtime_tail_slot_bytes = size_t(runtime_tail_max_cols) * kHeadTapColBytes;
+    const size_t   tail_tap_bytes          = 5ull * runtime_tail_slot_bytes + kTailH51DecodeCols * kHeadTapColBytes;
     const uint64_t total_direct_needed =
         total_wbuf_bytes + kDf2KvBufBytes + kDf2WorkBufBytes + tail_tap_bytes;
     if (available_direct_bytes < total_direct_needed + (48ull << 20)) {
@@ -1202,6 +1212,8 @@ extern "C" __attribute__((visibility("default"))) bool qwen_glim_dflash2_init(
         g_glim_dflash2.target_output = target_output;
         g_glim_dflash2.target_tok_embd = target_tok_embd;
         g_glim_dflash2.target_n_layer = target_n_layer;
+        g_glim_dflash2.tail_max_tap_cols = runtime_tail_max_cols;
+        g_glim_dflash2.tail_tap_slot_bytes = runtime_tail_slot_bytes;
         g_glim_dflash2.n_vocab = static_cast<uint32_t>(target_output->ne[1]);
         for (uint32_t b = 0u; b < kDf2NumWeightBufs; ++b) {
             g_glim_dflash2.weight_bufs[b] = std::move(w_bufs[b]);
@@ -1787,11 +1799,11 @@ static bool qwen_glim_dflash2_inject_kv_impl(
         uint32_t max_req_col = 0u;
         if (col_indices) {
             for (uint32_t i = 0u; i < n_tok; ++i) {
-                if (col_indices[i] >= kHeadTapMaxCols) return false;
+                if (col_indices[i] >= df.tail_max_tap_cols) return false;
                 max_req_col = std::max<uint32_t>(max_req_col, col_indices[i] + 1u);
             }
         } else {
-            if (tail_col_offset + n_tok > kHeadTapMaxCols) return false;
+            if (tail_col_offset + n_tok > df.tail_max_tap_cols) return false;
             max_req_col = tail_col_offset + n_tok;
         }
         uint32_t req_tail_mask = 0u;
@@ -1894,7 +1906,7 @@ static bool qwen_glim_dflash2_inject_kv_impl(
                     for (uint32_t s = 0u; s < 5u; ++s) {
                         if (kGlobalTaps[s] >= global_base) {
                             const size_t src_off =
-                                size_t(s) * kTailTapSlotBytes + size_t(src_col) * kHeadTapColBytes;
+                                size_t(s) * df.tail_tap_slot_bytes + size_t(src_col) * kHeadTapColBytes;
                             copy_regs[n_reg++] = vk::BufferCopy(
                                 src_off,
                                 dst_col_off + size_t(s) * kHeadTapColBytes,
@@ -2088,7 +2100,7 @@ extern "C" __attribute__((visibility("default"))) bool qwen_glim_dflash2_read_co
     std::lock_guard<std::mutex> lk(g_glim_dflash2.mtx);
     auto & df = g_glim_dflash2;
     if (!df.loaded || !df.tail_tap_buf || !df.tail_tap_buf->ptr || !col_indices || n_tok == 0u ||
-        n_tok > kHeadTapMaxCols || !dst_5x6656) {
+        n_tok > df.tail_max_tap_cols || !dst_5x6656) {
         return false;
     }
     constexpr uint32_t kNeedMask = 0x1Fu; // slots 0..4 = [x_1, x_13, x_25, x_37, x_49]
@@ -2107,7 +2119,7 @@ extern "C" __attribute__((visibility("default"))) bool qwen_glim_dflash2_read_co
             qwen_wc_stream_copy_span(
                 reinterpret_cast<uint8_t *>(dst_5x6656 + size_t(i) * 33280ull + size_t(s) * 6656ull),
                 base,
-                size_t(s) * kTailTapSlotBytes + size_t(c) * kHeadTapColBytes,
+                size_t(s) * df.tail_tap_slot_bytes + size_t(c) * kHeadTapColBytes,
                 kHeadTapColBytes,
                 cap);
         }
@@ -2214,19 +2226,19 @@ extern "C" __attribute__((visibility("default"))) bool qwen_glim_dflash2_read_co
         qwen_wc_stream_copy_span(
             reinterpret_cast<uint8_t *>(dst_h1 + size_t(i) * 6656ull),
             base,
-            0ull * kTailTapSlotBytes + size_t(c) * kHeadTapColBytes,
+            0ull * df.tail_tap_slot_bytes + size_t(c) * kHeadTapColBytes,
             kHeadTapColBytes,
             cap);
         qwen_wc_stream_copy_span(
             reinterpret_cast<uint8_t *>(dst_h25 + size_t(i) * 6656ull),
             base,
-            2ull * kTailTapSlotBytes + size_t(c) * kHeadTapColBytes,
+            2ull * df.tail_tap_slot_bytes + size_t(c) * kHeadTapColBytes,
             kHeadTapColBytes,
             cap);
         qwen_wc_stream_copy_span(
             reinterpret_cast<uint8_t *>(dst_h51 + size_t(i) * 6656ull),
             base,
-            5ull * kTailTapSlotBytes + size_t(c) * kHeadTapColBytes,
+            5ull * df.tail_tap_slot_bytes + size_t(c) * kHeadTapColBytes,
             kHeadTapColBytes,
             cap);
     }
@@ -2258,7 +2270,7 @@ extern "C" __attribute__((visibility("default"))) bool qwen_glim_dflash2_read_co
         qwen_wc_stream_copy_span(
             reinterpret_cast<uint8_t *>(dst_h51 + size_t(i) * 6656ull),
             base,
-            5ull * kTailTapSlotBytes + size_t(c) * kHeadTapColBytes,
+            5ull * df.tail_tap_slot_bytes + size_t(c) * kHeadTapColBytes,
             kHeadTapColBytes,
             cap);
     }
@@ -2342,11 +2354,11 @@ static uint32_t qwen_glim_dflash2_draft_block_impl(
         uint32_t max_req_col = 0u;
         if (fused_inj->col_indices) {
             for (uint32_t i = 0u; i < fused_inj->n_tok; ++i) {
-                if (fused_inj->col_indices[i] >= kHeadTapMaxCols) return 0u;
+                if (fused_inj->col_indices[i] >= df.tail_max_tap_cols) return 0u;
                 max_req_col = std::max<uint32_t>(max_req_col, fused_inj->col_indices[i] + 1u);
             }
         } else {
-            if (fused_inj->tail_col_offset + fused_inj->n_tok > kHeadTapMaxCols) return 0u;
+            if (fused_inj->tail_col_offset + fused_inj->n_tok > df.tail_max_tap_cols) return 0u;
             max_req_col = fused_inj->tail_col_offset + fused_inj->n_tok;
         }
         uint32_t req_tail_mask = 0u;
@@ -2546,7 +2558,7 @@ static uint32_t qwen_glim_dflash2_draft_block_impl(
                 const size_t dst_col_off = dst_cat_base + size_t(c) * 33280ull * sizeof(float);
                 for (uint32_t s = 0u; s < 5u; ++s) {
                     if (kGlobalTapsFused[s] >= global_base_inj) {
-                        const size_t src_off = size_t(s) * kTailTapSlotBytes + size_t(src_col) * kHeadTapColBytes;
+                        const size_t src_off = size_t(s) * df.tail_tap_slot_bytes + size_t(src_col) * kHeadTapColBytes;
                         copy_regs[n_reg++] = vk::BufferCopy(
                             src_off,
                             dst_col_off + size_t(s) * kHeadTapColBytes,

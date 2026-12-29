@@ -1584,7 +1584,7 @@
             for (int si = 0; si < 2; ++si) {
                 pf_rx_slots[si].x27_f32.resize(std::size_t(glimmer15_dual::kDualMaxPrefill) * glimmer15_dual::kDualEmbdDim);
                 pf_rx_slots[si].x27_q16.resize(std::size_t(glimmer15_dual::kDualMaxPrefill) * glimmer15_dual::kDualX27Q16Bytes);
-                pf_rx_slots[si].tap_raw.resize(std::size_t(glimmer15_dual::kDualMaxPrefill) * glimmer15_dual::kDualTapQ8Bytes);
+                pf_rx_slots[si].tap_raw.resize(std::size_t(glimmer15_dual::kDualMaxPrefill) * glimmer15_dual::kDualTapQ4Bytes);
             }
             auto & x27_buf     = pf_rx_slots[0].x27_f32;
             auto & x27_q16_buf = pf_rx_slots[0].x27_q16;
@@ -1659,23 +1659,28 @@
                                     if (pbase < 0 || cnt == 0u || cnt > glimmer15_dual::kDualMaxPrefill ||
                                         t_off + t_cnt > cnt || out.req.payload_bytes != x27_wb + tap_wb) {
                                         out.eof_or_err = true;
-                                    } else if (x27_q16) {
-                                        if (!glimmer15_dual::recv_all_exact(local_fd, local_slot->x27_q16.data(), x27_wb) ||
-                                            (tap_wb > 0u && !glimmer15_dual::recv_all_exact(local_fd, local_slot->tap_raw.data(), tap_wb))) {
-                                            out.eof_or_err = true;
-                                        } else {
-                                            glimmer15_dual::dequantize_q16_0_span_f32(
-                                                local_slot->x27_q16.data(),
-                                                cnt * glimmer15_dual::kDualEmbdDim,
-                                                local_slot->x27_f32.data());
-                                            out.prefill_payload_ready = true;
-                                        }
                                     } else {
-                                        if (!glimmer15_dual::recv_all_exact(local_fd, local_slot->x27_f32.data(), x27_wb) ||
-                                            (tap_wb > 0u && !glimmer15_dual::recv_all_exact(local_fd, local_slot->tap_raw.data(), tap_wb))) {
-                                            out.eof_or_err = true;
-                                        } else {
-                                            out.prefill_payload_ready = true;
+                                        if (tap_wb > local_slot->tap_raw.size()) {
+                                            try { local_slot->tap_raw.resize(tap_wb); } catch (...) { out.eof_or_err = true; }
+                                        }
+                                        if (!out.eof_or_err && x27_q16) {
+                                            if (!glimmer15_dual::recv_all_exact(local_fd, local_slot->x27_q16.data(), x27_wb) ||
+                                                (tap_wb > 0u && !glimmer15_dual::recv_all_exact(local_fd, local_slot->tap_raw.data(), tap_wb))) {
+                                                out.eof_or_err = true;
+                                            } else {
+                                                glimmer15_dual::dequantize_q16_0_span_f32(
+                                                    local_slot->x27_q16.data(),
+                                                    cnt * glimmer15_dual::kDualEmbdDim,
+                                                    local_slot->x27_f32.data());
+                                                out.prefill_payload_ready = true;
+                                            }
+                                        } else if (!out.eof_or_err) {
+                                            if (!glimmer15_dual::recv_all_exact(local_fd, local_slot->x27_f32.data(), x27_wb) ||
+                                                (tap_wb > 0u && !glimmer15_dual::recv_all_exact(local_fd, local_slot->tap_raw.data(), tap_wb))) {
+                                                out.eof_or_err = true;
+                                            } else {
+                                                out.prefill_payload_ready = true;
+                                            }
                                         }
                                     }
                                 }
@@ -2685,6 +2690,9 @@
                                 cur_pf_slot = prefetched_msg.slot_idx;
                             } else {
                                 auto & s0 = pf_rx_slots[0];
+                                if (tap_bytes > s0.tap_raw.size()) {
+                                    s0.tap_raw.resize(tap_bytes);
+                                }
                                 if (pf_x27_q16) {
                                     if (!glimmer15_dual::recv_all_exact(cfd, s0.x27_q16.data(), x27_wire_bytes)) break;
                                     if (tap_bytes > 0u) {
@@ -2802,16 +2810,18 @@
                                     throw std::runtime_error("Dual-PS5 Tail prefill batch setup failed");
                                 }
                             }
-                            const bool async_deq_taps =
-                                capture_tail_taps && (qwen_glim_dflash2_inject_kv != nullptr) &&
-                                (tap_count > 0u) && (tap_count <= kTailTapStageMaxCols);
+                            const std::uint32_t async_tap_cols =
+                                (capture_tail_taps && (qwen_glim_dflash2_inject_kv != nullptr) && (tap_count > 0u))
+                                    ? std::min<std::uint32_t>(tap_count, kTailTapStageMaxCols)
+                                    : 0u;
+                            const bool async_deq_taps = (async_tap_cols > 0u);
                             if (async_deq_taps) {
-                                // Stage 3A (Plan 9): Hide 100% of 3x6656 Q4_0/Q8_0 tap dequantization behind Tail's 24-layer GPU pass!
-                                tail_deq_worker.run_async([&]() {
+                                // Stage 3A (Plan 9): Hide 3x6656 Q4_0/Q8_0 tap dequantization behind Tail's 24-layer GPU pass!
+                                tail_deq_worker.run_async([&, async_tap_cols]() {
                                     if (pf_taps_q4) {
-                                        glimmer15_dual::dequantize_taps_3x6656_q4_0(cur_pf.tap_raw.data(), tap_count, tap_f32_stage.data());
+                                        glimmer15_dual::dequantize_taps_3x6656_q4_0(cur_pf.tap_raw.data(), async_tap_cols, tap_f32_stage.data());
                                     } else {
-                                        glimmer15_dual::dequantize_taps_3x6656_q8_0(cur_pf.tap_raw.data(), tap_count, tap_f32_stage.data());
+                                        glimmer15_dual::dequantize_taps_3x6656_q8_0(cur_pf.tap_raw.data(), async_tap_cols, tap_f32_stage.data());
                                     }
                                 });
                             }
@@ -2871,35 +2881,32 @@
                             }
 
                             if (capture_tail_taps && qwen_glim_dflash2_inject_kv) {
-                                if (async_deq_taps) {
-                                    for (std::uint32_t toff = 0u; toff < tap_count; toff += kTailTapDeqSubCols) {
-                                        const std::uint32_t tm = std::min<std::uint32_t>(kTailTapDeqSubCols, tap_count - toff);
-                                        (void)qwen_glim_dflash2_inject_kv(
-                                            pos_base + static_cast<std::int32_t>(tap_col_offset + toff),
+                                for (std::uint32_t toff = 0u; toff < async_tap_cols; toff += kTailTapDeqSubCols) {
+                                    const std::uint32_t tm = std::min<std::uint32_t>(kTailTapDeqSubCols, async_tap_cols - toff);
+                                    (void)qwen_glim_dflash2_inject_kv(
+                                        pos_base + static_cast<std::int32_t>(tap_col_offset + toff),
+                                        tm,
+                                        tap_f32_stage.data() + std::size_t(toff) * glimmer15_dual::kDualTapFloats,
+                                        tap_col_offset + toff);
+                                }
+                                for (std::uint32_t toff = async_tap_cols; toff < tap_count; toff += kTailTapDeqSubCols) {
+                                    const std::uint32_t tm = std::min<std::uint32_t>(kTailTapDeqSubCols, tap_count - toff);
+                                    if (pf_taps_q4) {
+                                        glimmer15_dual::dequantize_taps_3x6656_q4_0(
+                                            cur_pf.tap_raw.data() + std::size_t(toff) * glimmer15_dual::kDualTapQ4Bytes,
                                             tm,
-                                            tap_f32_stage.data() + std::size_t(toff) * glimmer15_dual::kDualTapFloats,
-                                            tap_col_offset + toff);
-                                    }
-                                } else {
-                                    for (std::uint32_t toff = 0u; toff < tap_count; toff += kTailTapDeqSubCols) {
-                                        const std::uint32_t tm = std::min<std::uint32_t>(kTailTapDeqSubCols, tap_count - toff);
-                                        if (pf_taps_q4) {
-                                            glimmer15_dual::dequantize_taps_3x6656_q4_0(
-                                                cur_pf.tap_raw.data() + std::size_t(toff) * glimmer15_dual::kDualTapQ4Bytes,
-                                                tm,
-                                                tap_f32_buf.data());
-                                        } else {
-                                            glimmer15_dual::dequantize_taps_3x6656_q8_0(
-                                                cur_pf.tap_raw.data() + std::size_t(toff) * glimmer15_dual::kDualTapQ8Bytes,
-                                                tm,
-                                                tap_f32_buf.data());
-                                        }
-                                        (void)qwen_glim_dflash2_inject_kv(
-                                            pos_base + static_cast<std::int32_t>(tap_col_offset + toff),
+                                            tap_f32_buf.data());
+                                    } else {
+                                        glimmer15_dual::dequantize_taps_3x6656_q8_0(
+                                            cur_pf.tap_raw.data() + std::size_t(toff) * glimmer15_dual::kDualTapQ8Bytes,
                                             tm,
-                                            tap_f32_buf.data(),
-                                            tap_col_offset + toff);
+                                            tap_f32_buf.data());
                                     }
+                                    (void)qwen_glim_dflash2_inject_kv(
+                                        pos_base + static_cast<std::int32_t>(tap_col_offset + toff),
+                                        tm,
+                                        tap_f32_buf.data(),
+                                        tap_col_offset + toff);
                                 }
                             }
                             tail_rpc_prefill_chunks.fetch_add(1u, std::memory_order_relaxed);

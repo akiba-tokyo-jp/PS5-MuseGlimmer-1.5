@@ -5168,9 +5168,14 @@ struct PrefixCacheHelper {
                 }
                 if (kv1m_vault_active_req) {
                     if (prompt_len > resident_pool_cells + 512u && kv1m_q_start_idx > 512u) {
-                        // Item 1A: Align document-body checkpoint `doc_ckpt1` to a natural 512-token chunk boundary
-                        // (`((kv1m_q_start_idx - 1) / 512) * 512`, e.g. 36,864 on 37.1K) to avoid extra partial-chunk splits!
-                        std::size_t c1 = ((kv1m_q_start_idx - 1u) / 512u) * 512u;
+                        // Item 1A / Plan 3: Align document-body checkpoint `doc_ckpt1` to a natural `prefill_tokens_`
+                        // chunk boundary (`1,024` on Dual-PS5, `512` on Single-PS5, e.g. 36,864 = 36 * 1024 on 37.1K)
+                        // to avoid extra partial-chunk splits!
+                        const std::size_t ckpt_align = std::max<std::size_t>(512u, engine.prefill_tokens_);
+                        std::size_t c1 = ((kv1m_q_start_idx - 1u) / ckpt_align) * ckpt_align;
+                        if (c1 <= start_tok_idx || c1 < 2048u) {
+                            c1 = ((kv1m_q_start_idx - 1u) / 512u) * 512u;
+                        }
                         if (c1 <= start_tok_idx || c1 < 2048u) {
                             c1 = ((prompt_len - 512u) / 64u) * 64u;
                         }
@@ -5198,6 +5203,12 @@ struct PrefixCacheHelper {
                     step_limit = tail_canon_pos - i;
                 }
                 if (kv1m_paged_prefill) {
+                    if (i >= resident_pool_cells && (std::size_t(engine.position_) % 64u) != 0u) {
+                        const std::size_t rem_to_page = 64u - (std::size_t(engine.position_) % 64u);
+                        if (step_limit > rem_to_page) {
+                            step_limit = rem_to_page;
+                        }
+                    }
                     if (i < resident_pool_cells && i + step_limit > resident_pool_cells) {
                         step_limit = resident_pool_cells - i;
                     } else if (i < kv1m_q_start_idx && i + step_limit > kv1m_q_start_idx) {
@@ -5222,11 +5233,17 @@ struct PrefixCacheHelper {
                 // 385..512 tok -> 256+rest) + Full 512-Token Single-Pass 128x128 FP16 GEMM Body (256-tok kickoff -> 512-tok body)!
                 if (dual_head_ != nullptr) {
                     const std::size_t total_new = prompt_len - cur_pos;
+                    const std::size_t rem_to_end = prompt_len - i;
                     std::size_t dual_pf_cap = engine.prefill_tokens_;
                     if (total_new <= 384u) {
                         dual_pf_cap = 128u;
                     } else if (i == cur_pos) {
                         dual_pf_cap = 256u;
+                    } else if (rem_to_end <= 512u && rem_to_end > 256u) {
+                        // Taper final drain step to <= 256 tokens so exposed Tail drain after Head completion stays ~0.34 s!
+                        dual_pf_cap = 256u;
+                    } else if (rem_to_end <= 1024u && rem_to_end > 512u) {
+                        dual_pf_cap = std::min<std::size_t>(dual_pf_cap, 512u);
                     }
                     if (raw_count > dual_pf_cap) {
                         raw_count = dual_pf_cap;
@@ -5371,8 +5388,8 @@ struct PrefixCacheHelper {
 #if QWEN_HAS_GLIMMER15_DUAL_PIPELINE
                         if (la_sync_ != nullptr && la_sync_->is_running() &&
                             qwen_glim_dflash2_read_committed_taps5_f32 != nullptr &&
-                            local_df_tap_cnt <= 512u) {
-                            std::uint32_t pf_cols[512];
+                            local_df_tap_cnt <= 1024u) {
+                            std::uint32_t pf_cols[1024];
                             for (std::uint32_t ci = 0u; ci < local_df_tap_cnt; ++ci) {
                                 pf_cols[ci] = local_df_tap_col_off + ci;
                             }

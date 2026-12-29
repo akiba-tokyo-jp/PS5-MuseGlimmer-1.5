@@ -1066,7 +1066,7 @@ def transform_glimmer15_candidate_entry(
     out = _require_replace(
         out,
         "                    if (pv >= 1 && pv <= 256) configured_prefill_tokens = pv;",
-        "                    if (pv >= 1 && pv <= 512) configured_prefill_tokens = pv;",
+        "                    if (pv >= 1 && pv <= 1024) configured_prefill_tokens = pv;",
         "glimmer15_configurable_prefill_tokens_512",
     )
     out = _require_replace(
@@ -2864,7 +2864,7 @@ def transform_cache_zero_submit_moe_sync(cache_text: str) -> str:
 
 def transform_cache_wide_batch_and_hot_prewarm(cache_text: str, max_batch: int = 256) -> str:
     """Widen MoE cache batch capacity (max_batch 32->256/512, miss arrays 320->512) and add QWMOER01 hot-expert save/prewarm."""
-    if max_batch < 32 or max_batch > 512:
+    if max_batch < 32 or max_batch > 1024:
         raise ValueError(f"Unsupported MoE cache max_batch: {max_batch}")
     out = _require_replace(
         cache_text,

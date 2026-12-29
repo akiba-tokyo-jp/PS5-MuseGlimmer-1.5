@@ -16,8 +16,10 @@ layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
 const uint BK_PAIRS = 16u;
 
 struct TileVec8 {
-    f16vec4 lo;
-    f16vec4 hi;
+    f16vec2 p0;
+    f16vec2 p1;
+    f16vec2 p2;
+    f16vec2 p3;
 };
 
 layout(push_constant) uniform Parameters {
@@ -34,16 +36,16 @@ layout(binding = 1) readonly  buffer W1Buf4   { uvec4 w1_u4[];     };
 layout(binding = 2) readonly  buffer W2Buf4   { uvec4 w2_u4[];     };
 layout(binding = 3) readonly  buffer W3Buf4   { uvec4 w3_u4[];     };
 layout(binding = 4) readonly  buffer XTileBuf { uvec4 x_tile_u4[]; };
-layout(binding = 5) writeonly buffer DstBuf   { float data_d[];    };
+layout(binding = 5) writeonly buffer DstBuf   { vec4  data_d4[];   };
 #elif defined(GLIM_FP16_FGU)
 layout(binding = 0) readonly  buffer W0Buf4   { uvec4 w0_u4[];     };
 layout(binding = 1) readonly  buffer W1Buf4   { uvec4 w1_u4[];     };
 layout(binding = 2) readonly  buffer XTileBuf { uvec4 x_tile_u4[]; };
-layout(binding = 3) writeonly buffer DstBuf   { float data_d[];    };
+layout(binding = 3) writeonly buffer DstBuf   { vec4  data_d4[];   };
 #else
 layout(binding = 0) readonly  buffer W0Buf4   { uvec4 w0_u4[];     };
 layout(binding = 1) readonly  buffer XTileBuf { uvec4 x_tile_u4[]; };
-layout(binding = 2) writeonly buffer DstBuf   { float data_d[];    };
+layout(binding = 2) writeonly buffer DstBuf   { vec4  data_d4[];   };
 #endif
 
 shared uint     s_iq4nl_pair_f16[256];
@@ -57,12 +59,10 @@ float iq4nl_val(const uint idx) {
 
 TileVec8 uvec4_to_tile8(const uvec4 u) {
     TileVec8 t;
-    const vec2 p0 = unpackHalf2x16(u.x);
-    const vec2 p1 = unpackHalf2x16(u.y);
-    const vec2 p2 = unpackHalf2x16(u.z);
-    const vec2 p3 = unpackHalf2x16(u.w);
-    t.lo = f16vec4(float16_t(p0.x), float16_t(p0.y), float16_t(p1.x), float16_t(p1.y));
-    t.hi = f16vec4(float16_t(p2.x), float16_t(p2.y), float16_t(p3.x), float16_t(p3.y));
+    t.p0 = unpackFloat2x16(u.x);
+    t.p1 = unpackFloat2x16(u.y);
+    t.p2 = unpackFloat2x16(u.z);
+    t.p3 = unpackFloat2x16(u.w);
     return t;
 }
 
@@ -75,6 +75,8 @@ void load_w_or_x_stage(
     const uint btid,
     const uint l4,
     const uint k32,
+    const uvec4 prev_v1,
+    const uvec4 prev_v2,
     out uvec4 v0,
     out uvec4 v1,
     out uvec4 v2,
@@ -83,28 +85,43 @@ void load_w_or_x_stage(
     if (is_w_wave) {
         v3 = uvec4(0u);
         if (row_ok) {
-            const uint p_idx    = k32 >> 4u;
-            const uint soa_lane = ((k32 & 15u) << 2u) + l4;
-            const uint ix2      = soa_lane >> 5u;
-            const uint tb       = row_tbase4 + p_idx * 68u;
+            const uint p_idx       = k32 >> 4u;
+            const uint soa_lane    = ((k32 & 15u) << 2u) + l4;
+            const uint tb          = row_tbase4 + p_idx * 68u;
+            const bool reload_meta = ((k32 & 7u) == 0u);
+            const uint ix2         = soa_lane >> 5u;
 #if defined(GLIM_FP16_QKVG)
             if (which_mat == 0u) {
-                v0 = w0_u4[tb + soa_lane]; v1 = w0_u4[tb + 64u + ix2]; v2 = w0_u4[tb + 66u + ix2];
+                v0 = w0_u4[tb + soa_lane];
+                v1 = reload_meta ? w0_u4[tb + 64u + ix2] : prev_v1;
+                v2 = reload_meta ? w0_u4[tb + 66u + ix2] : prev_v2;
             } else if (which_mat == 1u) {
-                v0 = w1_u4[tb + soa_lane]; v1 = w1_u4[tb + 64u + ix2]; v2 = w1_u4[tb + 66u + ix2];
+                v0 = w1_u4[tb + soa_lane];
+                v1 = reload_meta ? w1_u4[tb + 64u + ix2] : prev_v1;
+                v2 = reload_meta ? w1_u4[tb + 66u + ix2] : prev_v2;
             } else if (which_mat == 2u) {
-                v0 = w2_u4[tb + soa_lane]; v1 = w2_u4[tb + 64u + ix2]; v2 = w2_u4[tb + 66u + ix2];
+                v0 = w2_u4[tb + soa_lane];
+                v1 = reload_meta ? w2_u4[tb + 64u + ix2] : prev_v1;
+                v2 = reload_meta ? w2_u4[tb + 66u + ix2] : prev_v2;
             } else {
-                v0 = w3_u4[tb + soa_lane]; v1 = w3_u4[tb + 64u + ix2]; v2 = w3_u4[tb + 66u + ix2];
+                v0 = w3_u4[tb + soa_lane];
+                v1 = reload_meta ? w3_u4[tb + 64u + ix2] : prev_v1;
+                v2 = reload_meta ? w3_u4[tb + 66u + ix2] : prev_v2;
             }
 #elif defined(GLIM_FP16_FGU)
             if (which_mat == 0u) {
-                v0 = w0_u4[tb + soa_lane]; v1 = w0_u4[tb + 64u + ix2]; v2 = w0_u4[tb + 66u + ix2];
+                v0 = w0_u4[tb + soa_lane];
+                v1 = reload_meta ? w0_u4[tb + 64u + ix2] : prev_v1;
+                v2 = reload_meta ? w0_u4[tb + 66u + ix2] : prev_v2;
             } else {
-                v0 = w1_u4[tb + soa_lane]; v1 = w1_u4[tb + 64u + ix2]; v2 = w1_u4[tb + 66u + ix2];
+                v0 = w1_u4[tb + soa_lane];
+                v1 = reload_meta ? w1_u4[tb + 64u + ix2] : prev_v1;
+                v2 = reload_meta ? w1_u4[tb + 66u + ix2] : prev_v2;
             }
 #else
-            v0 = w0_u4[tb + soa_lane]; v1 = w0_u4[tb + 64u + ix2]; v2 = w0_u4[tb + 66u + ix2];
+            v0 = w0_u4[tb + soa_lane];
+            v1 = reload_meta ? w0_u4[tb + 64u + ix2] : prev_v1;
+            v2 = reload_meta ? w0_u4[tb + 66u + ix2] : prev_v2;
 #endif
         } else {
             v0 = uvec4(0u); v1 = uvec4(0u); v2 = uvec4(0u);
@@ -138,18 +155,11 @@ void main() {
     const uint a_wbase   = local_g32 * 17u;
 
 #if defined(GLIM_FP16_QKVG)
-    uint which_mat  = 0u;
-    uint row4_group = 0u;
-    const bool row_ok = true;
-    if (wg_x < 32u) {
-        which_mat = 0u; row4_group = wg_x * 32u + local_g32;
-    } else if (wg_x < 34u) {
-        which_mat = 1u; row4_group = (wg_x - 32u) * 32u + local_g32;
-    } else if (wg_x < 36u) {
-        which_mat = 2u; row4_group = (wg_x - 34u) * 32u + local_g32;
-    } else {
-        which_mat = 3u; row4_group = (wg_x - 36u) * 32u + local_g32;
-    }
+    const uint which_mat  = (wg_x < 32u) ? 0u : ((wg_x < 34u) ? 1u : ((wg_x < 36u) ? 2u : 3u));
+    const uint wg_mbase   = (wg_x < 32u) ? 0u : ((wg_x < 34u) ? 32u : ((wg_x < 36u) ? 34u : 36u));
+    const uint local_wg   = wg_x - wg_mbase;
+    const uint row4_group = local_wg * 32u + local_g32;
+    const bool row_ok     = true;
 #elif defined(GLIM_FP16_FGU)
     const uint which_mat  = (local_g32 >= 16u) ? 1u : 0u;
     const uint g16        = local_g32 & 15u;
@@ -179,19 +189,19 @@ void main() {
     const uint tiwc    = tiw >> 3u;
 
 #if defined(GLIM_FP16_FGU)
-    const uint g32_0   = (warp_r << 3u) + tiwr;
-    const uint g32_1   = g32_0 + 16u;
+    const uint g32_0      = (warp_r << 3u) + tiwr;
+    const uint A1_LDS_OFF = 16u * 17u;
 #else
-    const uint g32_0   = (warp_r << 4u) + tiwr;
-    const uint g32_1   = g32_0 + 8u;
+    const uint g32_0      = (warp_r << 4u) + tiwr;
+    const uint g32_1      = g32_0 + 8u;
+    const uint A1_LDS_OFF = 8u * 17u;
 #endif
-    const uint c32_0   = (warp_c << 4u) + tiwc;
-    const uint c32_1   = c32_0 + 8u;
+    const uint c32_0      = (warp_c << 4u) + tiwc;
+    const uint c32_1      = c32_0 + 8u;
+    const uint B1_LDS_OFF = 8u * 17u;
 
-    const uint a_lds0  = g32_0 * 17u;
-    const uint a_lds1  = g32_1 * 17u;
-    const uint xb_lds0 = c32_0 * 17u;
-    const uint xb_lds1 = c32_1 * 17u;
+    const uint a_lds0     = g32_0 * 17u;
+    const uint xb_lds0    = c32_0 * 17u;
 
     const uint wg_col0    = wg_y * 128u;
     const bool active_col = (wg_col0 + (c32_0 << 2u)) < p.n_cols;
@@ -228,19 +238,19 @@ void main() {
                         g0_r[r] = vec4(p0.x, p1.x, p2.x, p3.x) * db;
                         g1_r[r] = vec4(p0.y, p1.y, p2.y, p3.y) * db;
                     }
-                    t0.lo = f16vec4(g0_r[0].x, g0_r[1].x, g0_r[0].y, g0_r[1].y);
-                    t0.hi = f16vec4(g0_r[2].x, g0_r[3].x, g0_r[2].y, g0_r[3].y);
-                    t1.lo = f16vec4(g0_r[0].z, g0_r[1].z, g0_r[0].w, g0_r[1].w);
-                    t1.hi = f16vec4(g0_r[2].z, g0_r[3].z, g0_r[2].w, g0_r[3].w);
-                    t2.lo = f16vec4(g1_r[0].x, g1_r[1].x, g1_r[0].y, g1_r[1].y);
-                    t2.hi = f16vec4(g1_r[2].x, g1_r[3].x, g1_r[2].y, g1_r[3].y);
-                    t3.lo = f16vec4(g1_r[0].z, g1_r[1].z, g1_r[0].w, g1_r[1].w);
-                    t3.hi = f16vec4(g1_r[2].z, g1_r[3].z, g1_r[2].w, g1_r[3].w);
+                    t0.p0 = f16vec2(g0_r[0].x, g0_r[1].x); t0.p1 = f16vec2(g0_r[0].y, g0_r[1].y);
+                    t0.p2 = f16vec2(g0_r[2].x, g0_r[3].x); t0.p3 = f16vec2(g0_r[2].y, g0_r[3].y);
+                    t1.p0 = f16vec2(g0_r[0].z, g0_r[1].z); t1.p1 = f16vec2(g0_r[0].w, g0_r[1].w);
+                    t1.p2 = f16vec2(g0_r[2].z, g0_r[3].z); t1.p3 = f16vec2(g0_r[2].w, g0_r[3].w);
+                    t2.p0 = f16vec2(g1_r[0].x, g1_r[1].x); t2.p1 = f16vec2(g1_r[0].y, g1_r[1].y);
+                    t2.p2 = f16vec2(g1_r[2].x, g1_r[3].x); t2.p3 = f16vec2(g1_r[2].y, g1_r[3].y);
+                    t3.p0 = f16vec2(g1_r[0].z, g1_r[1].z); t3.p1 = f16vec2(g1_r[0].w, g1_r[1].w);
+                    t3.p2 = f16vec2(g1_r[2].z, g1_r[3].z); t3.p3 = f16vec2(g1_r[2].w, g1_r[3].w);
                 } else {
-                    t0.lo = f16vec4(0.0hf); t0.hi = f16vec4(0.0hf);
-                    t1.lo = f16vec4(0.0hf); t1.hi = f16vec4(0.0hf);
-                    t2.lo = f16vec4(0.0hf); t2.hi = f16vec4(0.0hf);
-                    t3.lo = f16vec4(0.0hf); t3.hi = f16vec4(0.0hf);
+                    t0.p0 = f16vec2(0.0hf); t0.p1 = f16vec2(0.0hf); t0.p2 = f16vec2(0.0hf); t0.p3 = f16vec2(0.0hf);
+                    t1.p0 = f16vec2(0.0hf); t1.p1 = f16vec2(0.0hf); t1.p2 = f16vec2(0.0hf); t1.p3 = f16vec2(0.0hf);
+                    t2.p0 = f16vec2(0.0hf); t2.p1 = f16vec2(0.0hf); t2.p2 = f16vec2(0.0hf); t2.p3 = f16vec2(0.0hf);
+                    t3.p0 = f16vec2(0.0hf); t3.p1 = f16vec2(0.0hf); t3.p2 = f16vec2(0.0hf); t3.p3 = f16vec2(0.0hf);
                 }
                 buf_a[a_wbase + kp0] = t0;
                 buf_a[a_wbase + kp1] = t1;
@@ -259,6 +269,7 @@ void main() {
         if (step < n_k32) {
             load_w_or_x_stage(
                 is_w_wave, which_mat, row_ok, row_tbase4, x_tile_base, btid, l4, step,
+                cur_v1, cur_v2,
                 next_v0, next_v1, next_v2, next_v3);
         }
 
@@ -266,79 +277,64 @@ void main() {
             if (active_col) {
                 [[dont_unroll]] for (uint i = 0u; i < BK_PAIRS; ++i) {
                     const TileVec8 a0 = buf_a[a_lds0 + i];
-                    const TileVec8 a1 = buf_a[a_lds1 + i];
+                    const TileVec8 a1 = buf_a[a_lds0 + A1_LDS_OFF + i];
                     const TileVec8 b0 = buf_b[xb_lds0 + i];
-                    const TileVec8 b1 = buf_b[xb_lds1 + i];
+                    const TileVec8 b1 = buf_b[xb_lds0 + B1_LDS_OFF + i];
 
-                    const f16vec2 ax0 = a0.lo.xy;
-                    const f16vec2 ay0 = a0.lo.zw;
-                    const f16vec2 ax1 = a0.hi.xy;
-                    const f16vec2 ay1 = a0.hi.zw;
-                    const f16vec2 ax2 = a1.lo.xy;
-                    const f16vec2 ay2 = a1.lo.zw;
-                    const f16vec2 ax3 = a1.hi.xy;
-                    const f16vec2 ay3 = a1.hi.zw;
-
-                    const f16vec2 bc0 = b0.lo.xy;
-                    const f16vec2 bc1 = b0.lo.zw;
-                    const f16vec2 bc2 = b0.hi.xy;
-                    const f16vec2 bc3 = b0.hi.zw;
-                    const f16vec2 bc4 = b1.lo.xy;
-                    const f16vec2 bc5 = b1.lo.zw;
-                    const f16vec2 bc6 = b1.hi.xy;
-                    const f16vec2 bc7 = b1.hi.zw;
+                    const f16vec2 ax0 = a0.p0, ay0 = a0.p1, ax1 = a0.p2, ay1 = a0.p3;
+                    const f16vec2 ax2 = a1.p0, ay2 = a1.p1, ax3 = a1.p2, ay3 = a1.p3;
 
                     {
-                        const f16vec2 bx = f16vec2(bc0.x), by = f16vec2(bc0.y);
+                        const f16vec2 bx = f16vec2(b0.p0.x), by = f16vec2(b0.p0.y);
                         sums[ 0] = fma(ax0, bx, fma(ay0, by, sums[ 0]));
                         sums[ 1] = fma(ax1, bx, fma(ay1, by, sums[ 1]));
                         sums[ 2] = fma(ax2, bx, fma(ay2, by, sums[ 2]));
                         sums[ 3] = fma(ax3, bx, fma(ay3, by, sums[ 3]));
                     }
                     {
-                        const f16vec2 bx = f16vec2(bc1.x), by = f16vec2(bc1.y);
+                        const f16vec2 bx = f16vec2(b0.p1.x), by = f16vec2(b0.p1.y);
                         sums[ 4] = fma(ax0, bx, fma(ay0, by, sums[ 4]));
                         sums[ 5] = fma(ax1, bx, fma(ay1, by, sums[ 5]));
                         sums[ 6] = fma(ax2, bx, fma(ay2, by, sums[ 6]));
                         sums[ 7] = fma(ax3, bx, fma(ay3, by, sums[ 7]));
                     }
                     {
-                        const f16vec2 bx = f16vec2(bc2.x), by = f16vec2(bc2.y);
+                        const f16vec2 bx = f16vec2(b0.p2.x), by = f16vec2(b0.p2.y);
                         sums[ 8] = fma(ax0, bx, fma(ay0, by, sums[ 8]));
                         sums[ 9] = fma(ax1, bx, fma(ay1, by, sums[ 9]));
                         sums[10] = fma(ax2, bx, fma(ay2, by, sums[10]));
                         sums[11] = fma(ax3, bx, fma(ay3, by, sums[11]));
                     }
                     {
-                        const f16vec2 bx = f16vec2(bc3.x), by = f16vec2(bc3.y);
+                        const f16vec2 bx = f16vec2(b0.p3.x), by = f16vec2(b0.p3.y);
                         sums[12] = fma(ax0, bx, fma(ay0, by, sums[12]));
                         sums[13] = fma(ax1, bx, fma(ay1, by, sums[13]));
                         sums[14] = fma(ax2, bx, fma(ay2, by, sums[14]));
                         sums[15] = fma(ax3, bx, fma(ay3, by, sums[15]));
                     }
                     {
-                        const f16vec2 bx = f16vec2(bc4.x), by = f16vec2(bc4.y);
+                        const f16vec2 bx = f16vec2(b1.p0.x), by = f16vec2(b1.p0.y);
                         sums[16] = fma(ax0, bx, fma(ay0, by, sums[16]));
                         sums[17] = fma(ax1, bx, fma(ay1, by, sums[17]));
                         sums[18] = fma(ax2, bx, fma(ay2, by, sums[18]));
                         sums[19] = fma(ax3, bx, fma(ay3, by, sums[19]));
                     }
                     {
-                        const f16vec2 bx = f16vec2(bc5.x), by = f16vec2(bc5.y);
+                        const f16vec2 bx = f16vec2(b1.p1.x), by = f16vec2(b1.p1.y);
                         sums[20] = fma(ax0, bx, fma(ay0, by, sums[20]));
                         sums[21] = fma(ax1, bx, fma(ay1, by, sums[21]));
                         sums[22] = fma(ax2, bx, fma(ay2, by, sums[22]));
                         sums[23] = fma(ax3, bx, fma(ay3, by, sums[23]));
                     }
                     {
-                        const f16vec2 bx = f16vec2(bc6.x), by = f16vec2(bc6.y);
+                        const f16vec2 bx = f16vec2(b1.p2.x), by = f16vec2(b1.p2.y);
                         sums[24] = fma(ax0, bx, fma(ay0, by, sums[24]));
                         sums[25] = fma(ax1, bx, fma(ay1, by, sums[25]));
                         sums[26] = fma(ax2, bx, fma(ay2, by, sums[26]));
                         sums[27] = fma(ax3, bx, fma(ay3, by, sums[27]));
                     }
                     {
-                        const f16vec2 bx = f16vec2(bc7.x), by = f16vec2(bc7.y);
+                        const f16vec2 bx = f16vec2(b1.p3.x), by = f16vec2(b1.p3.y);
                         sums[28] = fma(ax0, bx, fma(ay0, by, sums[28]));
                         sums[29] = fma(ax1, bx, fma(ay1, by, sums[29]));
                         sums[30] = fma(ax2, bx, fma(ay2, by, sums[30]));
@@ -352,72 +348,58 @@ void main() {
     }
 
 #if defined(GLIM_FP16_FGU)
-    const uint out_r0 = wg_x * 64u + (g32_0 << 2u);
-    if (out_r0 < p.nrows) {
+    const uint out_r4 = (wg_x * 64u + (g32_0 << 2u)) >> 2u;
+    if ((out_r4 << 2u) < p.nrows) {
+        const uint d_off4 = p.d_off >> 2u;
+        const uint d_str4 = p.d_stride >> 2u;
         [[unroll]] for (uint wsic = 0u; wsic < 2u; ++wsic) {
             const uint col_blk = (wsic == 0u) ? (c32_0 << 2u) : (c32_1 << 2u);
             [[unroll]] for (uint cc = 0u; cc < 4u; ++cc) {
                 const uint gcol = wg_col0 + col_blk + cc;
                 if (gcol < p.n_cols) {
-                    const uint base    = ((wsic << 2u) + cc) << 2u;
-                    const uint col_off = p.d_off + gcol * p.d_stride + out_r0;
-                    const vec2 g0 = clamp(vec2(sums[base + 0u]), vec2(-65504.0f), vec2(65504.0f));
-                    const vec2 g1 = clamp(vec2(sums[base + 1u]), vec2(-65504.0f), vec2(65504.0f));
-                    const vec2 u0 = clamp(vec2(sums[base + 2u]), vec2(-65504.0f), vec2(65504.0f));
-                    const vec2 u1 = clamp(vec2(sums[base + 3u]), vec2(-65504.0f), vec2(65504.0f));
-                    const vec2 o0 = (g0 / (vec2(1.0f) + exp(-g0))) * u0;
-                    const vec2 o1 = (g1 / (vec2(1.0f) + exp(-g1))) * u1;
-                    data_d[col_off + 0u] = o0.x;
-                    data_d[col_off + 1u] = o0.y;
-                    data_d[col_off + 2u] = o1.x;
-                    data_d[col_off + 3u] = o1.y;
+                    const uint base = ((wsic << 2u) + cc) << 2u;
+                    const vec4 g = clamp(vec4(vec2(sums[base + 0u]), vec2(sums[base + 1u])), vec4(-65504.0f), vec4(65504.0f));
+                    const vec4 u = clamp(vec4(vec2(sums[base + 2u]), vec2(sums[base + 3u])), vec4(-65504.0f), vec4(65504.0f));
+                    data_d4[d_off4 + gcol * d_str4 + out_r4] = (g / (vec4(1.0f) + exp(-g))) * u;
                 }
             }
         }
     }
 #else
-    uint sub_off   = p.d_off;
-    uint sub_str   = p.d_stride;
-    uint sub_nrows = p.nrows;
-    uint wg_rbase  = wg_x * 128u;
 #if defined(GLIM_FP16_QKVG)
-    if (wg_x < 32u) {
-        sub_off = p.d_off;                       sub_str = 4096u; sub_nrows = 4096u; wg_rbase = wg_x * 128u;
-    } else if (wg_x < 34u) {
-        sub_off = p.d_off + 4096u * p.n_cols;    sub_str = 256u;  sub_nrows = 256u;  wg_rbase = (wg_x - 32u) * 128u;
-    } else if (wg_x < 36u) {
-        sub_off = p.d_off + 4352u * p.n_cols;    sub_str = 256u;  sub_nrows = 256u;  wg_rbase = (wg_x - 34u) * 128u;
-    } else {
-        sub_off = p.d_off + 4608u * p.n_cols;    sub_str = 4096u; sub_nrows = 4096u; wg_rbase = (wg_x - 36u) * 128u;
-    }
+    const uint sub_row_off4 = (which_mat == 0u) ? 0u : ((which_mat == 1u) ? 1024u : ((which_mat == 2u) ? 1088u : 1152u));
+    const uint sub_off4  = (p.d_off >> 2u) + sub_row_off4 * p.n_cols;
+    const uint sub_str4  = ((which_mat & 1u) == (which_mat >> 1u)) ? 1024u : 64u;
+    const uint wg_rbase4 = local_wg * 32u;
+    const uint out_r0_4  = wg_rbase4 + g32_0;
+    const uint out_r1_4  = wg_rbase4 + g32_1;
+    const bool r0_ok     = true;
+    const bool r1_ok     = true;
+#else
+    const uint sub_off4  = p.d_off >> 2u;
+    const uint sub_str4  = p.d_stride >> 2u;
+    const uint wg_rbase4 = wg_x * 32u;
+    const uint out_r0_4  = wg_rbase4 + g32_0;
+    const uint out_r1_4  = wg_rbase4 + g32_1;
+    const bool r0_ok     = ((out_r0_4 << 2u) < p.nrows);
+    const bool r1_ok     = ((out_r1_4 << 2u) < p.nrows);
 #endif
-    const uint out_r0 = wg_rbase + (g32_0 << 2u);
-    const uint out_r1 = wg_rbase + (g32_1 << 2u);
-    const bool r0_ok  = (out_r0 < sub_nrows);
-    const bool r1_ok  = (out_r1 < sub_nrows);
-
     [[unroll]] for (uint wsic = 0u; wsic < 2u; ++wsic) {
         const uint col_blk = (wsic == 0u) ? (c32_0 << 2u) : (c32_1 << 2u);
         [[unroll]] for (uint cc = 0u; cc < 4u; ++cc) {
             const uint gcol = wg_col0 + col_blk + cc;
             if (gcol < p.n_cols) {
-                const uint base    = ((wsic << 2u) + cc) << 2u;
-                const uint col_off = sub_off + gcol * sub_str;
+                const uint base     = ((wsic << 2u) + cc) << 2u;
+                const uint col_off4 = sub_off4 + gcol * sub_str4;
                 if (r0_ok) {
-                    const vec2 s0 = clamp(vec2(sums[base + 0u]), vec2(-65504.0f), vec2(65504.0f));
-                    const vec2 s1 = clamp(vec2(sums[base + 1u]), vec2(-65504.0f), vec2(65504.0f));
-                    data_d[col_off + out_r0 + 0u] = s0.x;
-                    data_d[col_off + out_r0 + 1u] = s0.y;
-                    data_d[col_off + out_r0 + 2u] = s1.x;
-                    data_d[col_off + out_r0 + 3u] = s1.y;
+                    data_d4[col_off4 + out_r0_4] = clamp(
+                        vec4(vec2(sums[base + 0u]), vec2(sums[base + 1u])),
+                        vec4(-65504.0f), vec4(65504.0f));
                 }
                 if (r1_ok) {
-                    const vec2 s2 = clamp(vec2(sums[base + 2u]), vec2(-65504.0f), vec2(65504.0f));
-                    const vec2 s3 = clamp(vec2(sums[base + 3u]), vec2(-65504.0f), vec2(65504.0f));
-                    data_d[col_off + out_r1 + 0u] = s2.x;
-                    data_d[col_off + out_r1 + 1u] = s2.y;
-                    data_d[col_off + out_r1 + 2u] = s3.x;
-                    data_d[col_off + out_r1 + 3u] = s3.y;
+                    data_d4[col_off4 + out_r1_4] = clamp(
+                        vec4(vec2(sums[base + 2u]), vec2(sums[base + 3u])),
+                        vec4(-65504.0f), vec4(65504.0f));
                 }
             }
         }

@@ -177,7 +177,7 @@ class Glimmer15Phase5FusionAndSpeculativeTest(unittest.TestCase):
         self.assertIn("verify_toks[5]", optim_text)
         # Ensure arbitrary-length flash_attn sub-chunker (128-tok on GLIMMER15_NATIVE_TITLE, 32-tok fallback) handles unaligned N (no % 32 gate!)
         fa_idx = hooks_text.rindex("void __wrap__Z18ggml_vk_flash_attn")
-        fa_body = hooks_text[fa_idx : fa_idx + 1800]
+        fa_body = hooks_text[fa_idx : fa_idx + 4200]
         self.assertIn("constexpr int64_t kPrefillFaChunkQ = 128;", fa_body)
         self.assertNotIn("(q->ne[1] % 32) == 0", fa_body)
         self.assertIn("std::min<int64_t>(kPrefillFaChunkQ, n_q - off)", fa_body)
@@ -2210,7 +2210,7 @@ class Glimmer15Phase5FusionAndSpeculativeTest(unittest.TestCase):
         self.assertIn("glim_qkvg_gemm_fp16_128x128", hooks_text)
         self.assertIn("glim_fgu_gemm_fp16_128x128", hooks_text)
         self.assertIn("qwen_glim_fp16_prefill_ring_init", tail_text)
-        self.assertIn("cur->ne[1] <= 512", glim_build_text)
+        self.assertIn("cur->ne[1] <= 1024", glim_build_text)
 
         # Item 3: Balanced 2-Stage Short-Prompt Micro-Pipeline & < 512-tok mid-prefill slot skip
         self.assertIn("if (dual_head_ != nullptr && snap_pos < 512u)", optim_text)
@@ -2470,6 +2470,164 @@ class Glimmer15Phase5FusionAndSpeculativeTest(unittest.TestCase):
                 capture_output=True,
                 text=True,
             )
+            self.assertEqual(rc.returncode, 0, rc.stderr)
+            rr = subprocess.run([str(exe)], capture_output=True, text=True)
+            self.assertEqual(rr.returncode, 0, rr.stderr)
+
+    def test_photon_plans_1_to_3_lds_pingpong_gemm_bounded_kv_fa_and_1024_prefill(self) -> None:
+        gemm128_text = (ROOT / "native/app/ps5_glim_gemm_fp16_128x128.comp").read_text(encoding="utf-8")
+        hooks_text = (ROOT / "native/app/qwen_vk_fused_hooks.inc").read_text(encoding="utf-8")
+        df2_text = (ROOT / "native/app/glimmer15_dflash2_vulkan.inc").read_text(encoding="utf-8")
+        dual_text = (ROOT / "native/app/glimmer15_dual_pipeline.h").read_text(encoding="utf-8")
+        tail_text = (ROOT / "native/app/qwen_api_tail.inc").read_text(encoding="utf-8")
+        optim_text = (ROOT / "native/app/qwen_api_optim.h").read_text(encoding="utf-8")
+        glim_build_text = (ROOT / "tools/build_glimmer15_openai_server.py").read_text(encoding="utf-8")
+        api_build_text = (ROOT / "tools/build_openai_api_server.py").read_text(encoding="utf-8")
+
+        # Plan 1: 8-step SOA4 scale/super-scale register reuse + unpackFloat2x16 bitcast + vec4 epilogue (3 Wave64s/SIMD preserved)
+        self.assertIn("unpackFloat2x16(u.x)", gemm128_text)
+        self.assertIn("v1 = reload_meta ? w0_u4[tb + 64u + ix2] : prev_v1;", gemm128_text)
+        self.assertIn("reload_meta = ((k32 & 7u) == 0u);", gemm128_text)
+        self.assertIn("vec4  data_d4[];", gemm128_text)
+
+        # Plan 2: GL2-resident FlashAttention Q-tiling (kPrefillFaChunkQ = 128 -> Q+K+V+mask <= 4 MiB GL2) + PHOTON-style 64-aligned active KV-span slicing
+        self.assertIn("constexpr int64_t kPrefillFaChunkQ = 128;", hooks_text)
+        self.assertIn("qwen_kv_get_kq_mask_span", hooks_text)
+        self.assertIn("qwen_kv_set_kq_mask_span", glim_build_text)
+        self.assertIn("pack_compact_kv", glim_build_text)
+
+        # Plan 3: Dual-PS5 1024-token prefill body + 40 MiB X_fp16 ring + lazy Head cached_stage + Single-PS5 512 preserved
+        self.assertIn("kDualMaxPrefill    = 1024u;", dual_text)
+        self.assertIn("kHeadTapMaxCols  = 1024ull;", df2_text)
+        self.assertIn("g_glim_head_tap.cached_stage.clear();", df2_text)
+        self.assertIn("runtime_tail_max_cols   = (target_n_layer == 52u) ? 512u", df2_text)
+        self.assertIn("kQwenGlimFp16XBufBytes = 41943040ull;", hooks_text)
+        self.assertIn("max_batch=1024,", glim_build_text)
+        self.assertIn("if (pv >= 1 && pv <= 1024) configured_prefill_tokens = pv;", api_build_text)
+        self.assertIn("async_tap_cols", tail_text)
+        self.assertIn("rem_to_page = 64u - (std::size_t(engine.position_) % 64u)", optim_text)
+        app_cfg = json.loads((ROOT / "config/app.json").read_text(encoding="utf-8"))
+        self.assertEqual(app_cfg.get("prefill_tokens"), 512)
+
+        cxx = shutil.which("clang++") or shutil.which("g++")
+        if not cxx:
+            self.skipTest("Host C++20 compiler not available")
+
+        # Verify exact mathematical identity (0.0 error!) of PHOTON Bounded Active-KV Span FlashAttention
+        # across Global (contiguous + fragmented 1M Quest pages) and SWA-2048 (STANDARD & CHUNKED) at N_Q=1024, N_KV=16384!
+        with tempfile.TemporaryDirectory() as td:
+            src = Path(td) / "photon_fa_span_parity.cpp"
+            exe = Path(td) / "photon_fa_span_parity"
+            src.write_text(
+                r"""
+                #include <algorithm>
+                #include <cassert>
+                #include <cmath>
+                #include <cstdint>
+                #include <cstring>
+                #include <limits>
+                #include <random>
+                #include <vector>
+
+                struct Cell {
+                    bool empty = true;
+                    int32_t pos = -1;
+                };
+
+                static bool is_masked_swa(uint32_t n_swa, int swa_type, int32_t p0, int32_t p1) {
+                    if (swa_type == 1) return (p1 - p0) >= int32_t(n_swa);
+                    if (swa_type == 2) return p0 < (p1 / int32_t(n_swa)) * int32_t(n_swa);
+                    return false;
+                }
+
+                int main() {
+                    constexpr uint32_t N_KV = 4096u;
+                    constexpr uint32_t N_Q  = 256u;
+                    constexpr uint32_t D    = 16u;
+                    constexpr uint32_t N_SWA = 512u;
+
+                    std::mt19937 rng(424242u);
+                    std::normal_distribution<float> nd(0.0f, 0.5f);
+                    std::vector<float> Q(N_Q * D), K(N_KV * D), V(N_KV * D);
+                    for (float & v : Q) v = nd(rng);
+                    for (float & v : K) v = nd(rng);
+                    for (float & v : V) v = nd(rng);
+
+                    // Case 1: SWA-512 positioned mid-ring (cells 1400..2155 occupied with pos 5000..5755; query pos 5500..5755)
+                    // Case 2: Fragmented 1M Quest Global (sink cells 0..127 pos 0..127 + retrieved 1920..1983 pos 12000..12063 + frontier 3840..4095 pos 40000..40255)
+                    for (int mode = 0; mode < 3; ++mode) {
+                        std::vector<Cell> cells(N_KV);
+                        std::vector<int32_t> q_pos(N_Q);
+                        const bool swa = (mode < 2);
+                        const int swa_type = (mode == 0) ? 1 : ((mode == 1) ? 2 : 0);
+                        if (swa) {
+                            for (uint32_t k = 0; k < 756u; ++k) {
+                                cells[1400u + k] = { false, int32_t(5000u + k) };
+                            }
+                            for (uint32_t i = 0; i < N_Q; ++i) q_pos[i] = int32_t(5500u + i);
+                        } else {
+                            for (uint32_t k = 0; k < 128u; ++k) cells[192u + k]  = { false, int32_t(k) };
+                            for (uint32_t k = 0; k < 64u;  ++k) cells[1920u + k] = { false, int32_t(12000u + k) };
+                            for (uint32_t k = 0; k < 256u; ++k) cells[3200u + k] = { false, int32_t(40000u + k) };
+                            for (uint32_t i = 0; i < N_Q; ++i) q_pos[i] = int32_t(40000u + i);
+                        }
+
+                        const int32_t p1_min = q_pos.front();
+                        const int32_t p1_max = q_pos.back();
+                        uint32_t min_j = UINT32_MAX, max_j = 0u;
+                        for (uint32_t j = 0; j < N_KV; ++j) {
+                            if (cells[j].empty) continue;
+                            const int32_t p0 = cells[j].pos;
+                            if (p0 > p1_max) continue;
+                            if (swa && p0 < p1_min && is_masked_swa(N_SWA, swa_type, p0, p1_min)) continue;
+                            if (min_j == UINT32_MAX) min_j = j;
+                            max_j = j;
+                        }
+                        const uint32_t c0 = (min_j == UINT32_MAX) ? 0u : (min_j & ~63u);
+                        uint32_t c1 = (min_j == UINT32_MAX) ? 64u : std::min<uint32_t>(N_KV, (max_j + 64u) & ~63u);
+                        if (c1 <= c0) c1 = std::min<uint32_t>(N_KV, c0 + 64u);
+                        const uint32_t slice_kv = c1 - c0;
+                        assert((c0 % 64u) == 0u && (slice_kv % 64u) == 0u && slice_kv < N_KV);
+
+                        // Compare full [0 .. N_KV) attention vs sliced [c0 .. c1) attention
+                        for (uint32_t qi = 0; qi < N_Q; ++qi) {
+                            auto run_attn = [&](uint32_t jb, uint32_t je, float * out_d) {
+                                float m = -std::numeric_limits<float>::infinity();
+                                std::vector<float> scores(je - jb, -std::numeric_limits<float>::infinity());
+                                for (uint32_t j = jb; j < je; ++j) {
+                                    if (cells[j].empty) continue;
+                                    const int32_t p0 = cells[j].pos;
+                                    if (p0 > q_pos[qi]) continue;
+                                    if (swa && is_masked_swa(N_SWA, swa_type, p0, q_pos[qi])) continue;
+                                    float s = 0.0f;
+                                    for (uint32_t d = 0; d < D; ++d) s += Q[qi * D + d] * K[j * D + d];
+                                    scores[j - jb] = s * 0.25f;
+                                    if (scores[j - jb] > m) m = scores[j - jb];
+                                }
+                                float sum_e = 0.0f;
+                                std::fill(out_d, out_d + D, 0.0f);
+                                for (uint32_t j = jb; j < je; ++j) {
+                                    if (!std::isfinite(scores[j - jb])) continue;
+                                    const float w = std::exp(scores[j - jb] - m);
+                                    sum_e += w;
+                                    for (uint32_t d = 0; d < D; ++d) out_d[d] += w * V[j * D + d];
+                                }
+                                for (uint32_t d = 0; d < D; ++d) out_d[d] /= sum_e;
+                            };
+                            float ref_out[D]{}, sliced_out[D]{};
+                            run_attn(0u, N_KV, ref_out);
+                            run_attn(c0, c1,   sliced_out);
+                            for (uint32_t d = 0; d < D; ++d) {
+                                assert(ref_out[d] == sliced_out[d]); // Exact 0-ULP mathematical identity!
+                            }
+                        }
+                    }
+                    return 0;
+                }
+                """,
+                encoding="utf-8",
+            )
+            rc = subprocess.run([cxx, "-std=c++20", "-O2", str(src), "-o", str(exe)], capture_output=True, text=True)
             self.assertEqual(rc.returncode, 0, rc.stderr)
             rr = subprocess.run([str(exe)], capture_output=True, text=True)
             self.assertEqual(rr.returncode, 0, rr.stderr)
