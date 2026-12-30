@@ -180,6 +180,10 @@ def transform_candidate_entry(
         'extern "C" __attribute__((weak)) ggml_backend_t qwen_context_get_vk_backend(llama_context *) noexcept;',
         'extern "C" __attribute__((weak)) void qwen_register_vk_backend_for_uma_read(ggml_backend_t) noexcept;',
         'extern "C" __attribute__((weak)) void qwen_context_set_full_logits_mode(llama_context *, bool) noexcept;',
+        'extern "C" __attribute__((weak)) void qwen_context_set_q4sk_logits_mode(llama_context *, bool) noexcept;',
+        'extern "C" __attribute__((weak)) void qwen_vk_set_q4sk_pen_ids(const std::int32_t *, std::uint32_t, std::uint32_t) noexcept;',
+        'extern "C" __attribute__((weak)) bool qwen_vk_read_last_q4sk_full_logits_col(std::int32_t, float *, std::uint32_t) noexcept;',
+        'extern "C" __attribute__((weak)) std::uint64_t qwen_q4sk_gpu_dispatch_count() noexcept;',
         "int main(int argc, char ** argv) {",
         "    const auto qwen_d2_t_main_entry = std::chrono::steady_clock::now();",
         "    bool qwen_d2_shader_cache_enabled = true;",
@@ -1103,7 +1107,7 @@ def transform_glimmer15_candidate_entry(
         "            configured_n_ctx, cache_bytes, prefill_tokens);",
         "        auto ctx_params = llama_context_default_params();\n"
         "        ctx_params.n_ctx = configured_n_ctx;\n"
-        "        ctx_params.n_seq_max = 1u;\n"
+        "        ctx_params.n_seq_max = (llama_model_n_layer(model) < 52) ? 2u : 1u;\n"
         "        ctx_params.n_threads = ctx_params.n_threads_batch = 6;\n"
         "        ctx_params.offload_kqv = true;\n"
         "        ctx_params.op_offload = true;\n"
@@ -2332,6 +2336,7 @@ def build_ps5_gdn_fused_spv_header(
         ("qwen_ps5_gdn_conv_silu_l2_spv", "ps5_gdn_conv_silu_l2.comp", []),
         ("qwen_ps5_gdn_conv_silu_l2_dec1_spv", "ps5_gdn_conv_silu_l2_dec1.comp", []),
         ("qwen_ps5_argmax_margin_spv", "ps5_argmax_margin.comp", []),
+        ("qwen_ps5_q4sk_extract_spv", "ps5_q4sk_extract.comp", []),
         ("qwen_ps5_mtp_shortlist_q8_0_spv", "ps5_mtp_shortlist_q8_0.comp", []),
     ]
     if llama_src is not None and (app_inc / "ps5_glim_ffn_gu.comp").is_file():
@@ -2458,9 +2463,10 @@ def build_ps5_gdn_fused_spv_header(
                 ("qwen_ps5_glim_lmh_top2_iq4_xs_c8_spv",     "ps5_glim_mmv.comp", [vk_inc, app_inc_flag, "-DDATA_A_IQ4_XS=1",  "-DFUSED_LMH_TOP2=1", "-DMAX_COLS=8"]),
             ])
         if (app_inc / "ps5_glim_gqa16_fa.comp").is_file():
-            fused_kernels.append(
-                ("qwen_ps5_glim_gqa16_fa_spv", "ps5_glim_gqa16_fa.comp", [vk_inc, app_inc_flag])
-            )
+            fused_kernels.extend([
+                ("qwen_ps5_glim_gqa16_fa_spv",    "ps5_glim_gqa16_fa.comp", [vk_inc, app_inc_flag]),
+                ("qwen_ps5_glim_gqa16_fa_c8_spv", "ps5_glim_gqa16_fa.comp", [vk_inc, app_inc_flag, "-DTILE_Q=8"]),
+            ])
         if (app_inc / "ps5_glim_gqa16_prefill_fa.comp").is_file():
             fused_kernels.append(
                 ("qwen_ps5_glim_gqa16_prefill_fa_spv", "ps5_glim_gqa16_prefill_fa.comp", [vk_inc, app_inc_flag])

@@ -3891,6 +3891,71 @@ public:
 #endif
     }
 
+    // Reset ONLY one slot (0 -> seq 0 / half-ring 0, 1 -> seq 3 / half-ring 1) without disturbing the active partner slot!
+    bool dual_slot_reset_one(std::uint32_t slot_idx) noexcept {
+#if !defined(_WIN32)
+        std::lock_guard<std::mutex> lk(sock_mtx_);
+        if (fd_ < 0 && !ensure_connected_locked()) return false;
+        DualRpcReqHeader req{};
+        req.magic  = kDualReqMagic;
+        req.cmd    = kDualCmdKvOp;
+        req.flags  = kDualRpcFlagDualSlotMode | ((slot_idx != 0u) ? kDualRpcFlagSlot1 : 0u);
+        req.seq_no = ++seq_no_;
+        req.arg0   = kDualKvClear;
+        req.arg1   = 1;
+        req.arg2   = 1; // sub-mode 1: reset single slot only
+        DualRpcRespHeader resp{};
+        if (send_all_exact(fd_, &req, sizeof(req)) &&
+            recv_all_exact(fd_, &resp, sizeof(resp)) &&
+            resp.magic == kDualRespMagic &&
+            resp.cmd == kDualCmdKvOp &&
+            resp.seq_no == req.seq_no &&
+            resp.payload_bytes == 0u) {
+            bytes_tx.fetch_add(sizeof(req), std::memory_order_relaxed);
+            bytes_rx.fetch_add(sizeof(resp), std::memory_order_relaxed);
+            return resp.status == kDualStatusOk;
+        }
+        close_locked();
+        return false;
+#else
+        (void)slot_idx;
+        return false;
+#endif
+    }
+
+    // Transition active single-request Slot 0 (seq 0) into 2-slot dual half-ring mode without clearing seq 0 KV!
+    bool dual_slot_adopt_active_slot0() noexcept {
+#if !defined(_WIN32)
+        clear_staged_draft();
+        std::lock_guard<std::mutex> lk(sock_mtx_);
+        if (!drain_pending_dtail_locked(/*drain_pf_hint_now=*/true)) return false;
+        if (fd_ < 0) return false;
+        DualRpcReqHeader req{};
+        req.magic  = kDualReqMagic;
+        req.cmd    = kDualCmdKvOp;
+        req.flags  = kDualRpcFlagDualSlotMode;
+        req.seq_no = ++seq_no_;
+        req.arg0   = kDualKvClear;
+        req.arg1   = 0;
+        req.arg2   = 2; // sub-mode 2: adopt active seq 0 -> half-ring 0, keep KV intact
+        DualRpcRespHeader resp{};
+        if (send_all_exact(fd_, &req, sizeof(req)) &&
+            recv_all_exact(fd_, &resp, sizeof(resp)) &&
+            resp.magic == kDualRespMagic &&
+            resp.cmd == kDualCmdKvOp &&
+            resp.seq_no == req.seq_no &&
+            resp.payload_bytes == 0u) {
+            bytes_tx.fetch_add(sizeof(req), std::memory_order_relaxed);
+            bytes_rx.fetch_add(sizeof(resp), std::memory_order_relaxed);
+            return resp.status == kDualStatusOk;
+        }
+        close_locked();
+        return false;
+#else
+        return false;
+#endif
+    }
+
     void dual_slot_prefill_nonfinal_sync(
         std::uint32_t slot_idx,
         std::int32_t pos_base,

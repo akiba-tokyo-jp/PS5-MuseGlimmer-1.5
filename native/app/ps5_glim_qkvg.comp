@@ -254,8 +254,9 @@ void main() {
         const uint b1_off   = 4u;
 #endif
 #if MAX_COLS == 1
-        const vec4 b0 = data_b_v4[p.x_v4_off + b_v4_idx];
-        const vec4 b1 = data_b_v4[p.x_v4_off + b_v4_idx + b1_off];
+        const uint c_wg = gl_WorkGroupID.y;
+        const vec4 b0 = data_b_v4[p.x_v4_off + c_wg * p.x_v4_stride + b_v4_idx];
+        const vec4 b1 = data_b_v4[p.x_v4_off + c_wg * p.x_v4_stride + b_v4_idx + b1_off];
 #elif !defined(GLIM_PK_FP16) && (MAX_COLS == 4)
         vec4 b0[4];
         vec4 b1[4];
@@ -413,7 +414,7 @@ void main() {
     }
 
 #if MAX_COLS == 1
-    const uint slab_off = p.d_off + slab_base_mult;
+    const uint slab_off = p.d_off + slab_base_mult * p.n_cols + gl_WorkGroupID.y * slab_rows;
     [[unroll]] for (uint r = 0u; r < 4u; ++r) {
         const float s = subgroupAdd(acc[r]);
         if (lane == 0u) {

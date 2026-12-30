@@ -264,11 +264,14 @@ void main() {
         const uint b1_off   = 1u;
 #endif
 #if MAX_COLS == 1
-        vec4 b0 = data_b_v4[p.x_v4_off + b_v4_idx];
-        vec4 b1 = data_b_v4[p.x_v4_off + b_v4_idx + b1_off];
+        const uint c_wg = gl_WorkGroupID.y;
+        const uint x_base_1 = p.x_v4_off + c_wg * p.x_v4_stride + b_v4_idx;
+        vec4 b0 = data_b_v4[x_base_1];
+        vec4 b1 = data_b_v4[x_base_1 + b1_off];
 #if defined(HAS_GATE)
-        b0 *= eval_sigmoid4(data_g_v4[p.g_v4_off + b_v4_idx]);
-        b1 *= eval_sigmoid4(data_g_v4[p.g_v4_off + b_v4_idx + b1_off]);
+        const uint g_base_1 = p.g_v4_off + c_wg * p.g_v4_stride + b_v4_idx;
+        b0 *= eval_sigmoid4(data_g_v4[g_base_1]);
+        b1 *= eval_sigmoid4(data_g_v4[g_base_1 + b1_off]);
 #endif
 #elif !defined(GLIM_PK_FP16) && (MAX_COLS == 4)
         vec4 b0[4];
@@ -535,7 +538,7 @@ void main() {
                     cb2 = max(cb2, v1);
                 }
             }
-            const uint pkt = p.d_off + gl_WorkGroupID.x * 4u;
+            const uint pkt = p.d_off + gl_WorkGroupID.y * p.d_stride + gl_WorkGroupID.x * 4u;
             data_d_u[pkt + 0u] = floatBitsToUint(cb1);
             data_d_u[pkt + 1u] = floatBitsToUint(cb2);
             data_d_u[pkt + 2u] = uint(ci1);
@@ -615,10 +618,11 @@ void main() {
     }
 #endif
 #elif MAX_COLS == 1
+    const uint out_col_off = gl_WorkGroupID.y * p.d_stride;
     [[unroll]] for (uint r = 0u; r < 4u; ++r) {
         const float s = subgroupAdd(acc[r]);
         if (lane == 0u && row_valid && (first_row + r) < p.nrows) {
-            data_d[p.d_off + first_row + r] = s;
+            data_d[p.d_off + out_col_off + first_row + r] = s;
         }
     }
 #elif MAX_COLS == 4

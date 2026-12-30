@@ -65,11 +65,15 @@ class TestDualTree16C8AndInterleave(unittest.TestCase):
         self.assertIn("qwen_glim_dflash2_set_slot_mode", df_inc)
         self.assertIn("dual_ps5_step_ms", df_inc)
 
-        # Server 2-request burst coalescing & ping-pong Head/Tail pipeline interleaver
+        # Server continuous 2-slot batching, immediate refill, 0-byte stop holdback & >2048 half-ring
         self.assertIn("ExecutePairFn", srv)
+        self.assertIn("ExecutePairContinuousFn", srv)
         self.assertIn("is_pair_eligible_req", srv)
         self.assertIn("generate_dual_interleaved_pair", opt)
-        self.assertIn("execute_api_job_pair", tail)
+        self.assertIn("14336u", opt)
+        self.assertIn("dual_slot_reset_one", opt)
+        self.assertIn("execute_api_job_pair_continuous", tail)
+        self.assertIn("qwen_glim_dflash2_migrate_to_half_ring0", df_inc)
         self.assertIn("kDualRpcFlagDualSlotMode", tail)
         self.assertIn("kDualRpcFlagSlot1", tail)
         self.assertIn("hdr[3] <= 784u", sampler)

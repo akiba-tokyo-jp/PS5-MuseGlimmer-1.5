@@ -157,11 +157,35 @@ using ExecuteFn = std::function<void(
     const std::shared_ptr<ApiJob> & job,
     const std::function<void(const std::string &)> & on_piece)>;
 
+using PopNextJobFn = std::function<std::shared_ptr<ApiJob>()>;
+using FinishJobFn  = std::function<void(const std::shared_ptr<ApiJob> &)>;
+using BeginCtrlFn  = std::function<std::function<void(const std::string &)>(const std::shared_ptr<ApiJob> &)>;
+struct ContinuousJoinContext {
+    std::atomic<bool> * pending_ready = nullptr;
+    PopNextJobFn        pop_next_job;
+    BeginCtrlFn         begin_job_ctrl;
+    FinishJobFn         finish_job_ctrl;
+};
+inline ContinuousJoinContext *& active_join_context_slot() noexcept {
+    static thread_local ContinuousJoinContext * s_ctx = nullptr;
+    return s_ctx;
+}
+inline ContinuousJoinContext * active_join_context() noexcept {
+    return active_join_context_slot();
+}
 using ExecutePairFn = std::function<bool(
     const std::shared_ptr<ApiJob> & job0,
     const std::function<void(const std::string &)> & on_piece0,
     const std::shared_ptr<ApiJob> & job1,
     const std::function<void(const std::string &)> & on_piece1)>;
+using ExecutePairContinuousFn = std::function<bool(
+    const std::shared_ptr<ApiJob> & job0,
+    const std::function<void(const std::string &)> & on_piece0,
+    const std::shared_ptr<ApiJob> & job1,
+    const std::function<void(const std::string &)> & on_piece1,
+    const PopNextJobFn & pop_next_job,
+    const BeginCtrlFn & begin_job_ctrl,
+    const FinishJobFn & finish_job_ctrl)>;
 
 inline void add_cors(httplib::Response & res) {
     res.set_header("Access-Control-Allow-Origin", "*");
@@ -513,7 +537,8 @@ inline void serve_openai_api(
     std::atomic<bool> * stop_requested = nullptr,
     const std::function<void()> & on_idle = {},
     const std::string & default_reasoning_effort = "",
-    const ExecutePairFn & execute_pair = {}) {
+    const ExecutePairFn & execute_pair = {},
+    const ExecutePairContinuousFn & execute_pair_continuous = {}) {
 
     const auto check_faulted = [&]() -> bool {
         return is_faulted ? is_faulted() : false;
@@ -535,6 +560,16 @@ inline void serve_openai_api(
     std::mutex q_mutex;
     std::condition_variable q_cv;
     std::deque<std::shared_ptr<ApiJob>> queue;
+    std::atomic<bool> pending_join_ready{false};
+    auto is_pair_eligible_req = [](const ApiRequest & r) noexcept -> bool {
+        return !r.ps5_reset_session &&
+               !r.ps5_strict_determinism &&
+               !r.ps5_return_token_trace &&
+               (r.ps5_test_pos_base == 0u) &&
+               r.gbnf_grammar.empty() &&
+               r.lazy_tool_gbnf_grammar.empty() &&
+               !r.prior_rut_detected;
+    };
     std::shared_ptr<ApiJob> active_job;
     std::chrono::steady_clock::time_point active_started_steady{};
     Json last_request_snapshot = Json::object();
@@ -1146,6 +1181,7 @@ inline void serve_openai_api(
                 return;
             }
             queue.push_back(job);
+            pending_join_ready.store(!queue.empty() && is_pair_eligible_req(queue.front()->req), std::memory_order_release);
         }
         q_cv.notify_one();
 
@@ -1302,16 +1338,6 @@ inline void serve_openai_api(
     }
     if (on_stage) on_stage("openai_api_http_listening");
 
-    auto is_pair_eligible_req = [](const ApiRequest & r) noexcept -> bool {
-        return !r.ps5_reset_session &&
-               !r.ps5_strict_determinism &&
-               !r.ps5_return_token_trace &&
-               (r.ps5_test_pos_base == 0u) &&
-               r.gbnf_grammar.empty() &&
-               r.lazy_tool_gbnf_grammar.empty() &&
-               !r.prior_rut_detected;
-    };
-
     // Single-owner producer loop: all Vulkan/model work stays strictly on this thread.
     for (;;) {
         std::shared_ptr<ApiJob> job;
@@ -1331,20 +1357,17 @@ inline void serve_openai_api(
             } else {
                 job = std::move(queue.front());
                 queue.pop_front();
-                if (execute_pair && is_pair_eligible_req(job->req)) {
-                    if (queue.empty()) {
-                        q_cv.wait_for(lk, std::chrono::milliseconds(3), [&] {
-                            return !queue.empty() || (stop_requested && stop_requested->load(std::memory_order_relaxed));
-                        });
-                    }
-                    if (!queue.empty() && is_pair_eligible_req(queue.front()->req)) {
-                        job2 = std::move(queue.front());
-                        queue.pop_front();
-                    }
+                // True 0ms first-request start: pair immediately if a 2nd eligible job is already queued;
+                // late arrivals (even +1ms later!) dynamically join mid-flight via pending_join_ready.
+                if ((execute_pair || execute_pair_continuous) && is_pair_eligible_req(job->req) &&
+                    !queue.empty() && is_pair_eligible_req(queue.front()->req)) {
+                    job2 = std::move(queue.front());
+                    queue.pop_front();
                 }
+                pending_join_ready.store(!queue.empty() && is_pair_eligible_req(queue.front()->req), std::memory_order_release);
                 active_job = job;
                 active_started_steady = std::chrono::steady_clock::now();
-                last_request_snapshot = {{"id", job->req.id}, {"state", job2 ? "Generating (2-Req Interleaved)" : "Generating"}};
+                last_request_snapshot = {{"id", job->req.id}, {"state", job2 ? "Generating (2-Req Continuous)" : "Generating"}};
             }
         }
         if (run_idle) {
@@ -1483,7 +1506,19 @@ inline void serve_openai_api(
                     flush_utf8(emit, true);
                     return;
                 }
-                const std::size_t keep = max_stop_len > 1 ? max_stop_len - 1 : 0;
+                // Step 5 (TTFT): Hold back ONLY the longest suffix of `pending` that matches a proper
+                // prefix of a configured stop string (`0` byte holdback on normal prose/reasoning tokens!).
+                std::size_t keep = 0;
+                for (const auto & st : job->req.stop) {
+                    if (st.size() <= 1u) continue;
+                    const std::size_t lim = std::min(pending.size(), st.size() - 1u);
+                    for (std::size_t k = lim; k > keep; --k) {
+                        if (pending.compare(pending.size() - k, k, st, 0, k) == 0) {
+                            keep = k;
+                            break;
+                        }
+                    }
+                }
                 if (pending.size() > keep) {
                     const std::string emit = pending.substr(0, pending.size() - keep);
                     pending.erase(0, emit.size());
@@ -1553,27 +1588,113 @@ inline void serve_openai_api(
         };
 
         JobOutputController ctrl0(job);
-        if (job2 && execute_pair) {
+        std::mutex extra_ctrls_mtx;
+        std::unordered_map<std::uint64_t, std::shared_ptr<JobOutputController>> extra_ctrls;
+        std::shared_ptr<ApiJob> last_completed_job;
+
+        auto pop_next_eligible_cb = [&]() -> std::shared_ptr<ApiJob> {
+            std::lock_guard<std::mutex> lk(q_mutex);
+            std::shared_ptr<ApiJob> nj;
+            if (!queue.empty() && is_pair_eligible_req(queue.front()->req)) {
+                nj = std::move(queue.front());
+                queue.pop_front();
+            }
+            pending_join_ready.store(!queue.empty() && is_pair_eligible_req(queue.front()->req), std::memory_order_release);
+            return nj;
+        };
+        auto begin_ctrl_cb = [&](const std::shared_ptr<ApiJob> & nj) -> std::function<void(const std::string &)> {
+            auto nc = std::make_shared<JobOutputController>(nj);
+            {
+                std::lock_guard<std::mutex> lk(extra_ctrls_mtx);
+                extra_ctrls[nj->req.seq_num] = nc;
+            }
+            return [nc](const std::string & p) { nc->emit_piece(p); };
+        };
+        auto finish_ctrl_cb = [&](const std::shared_ptr<ApiJob> & fj) {
+            std::shared_ptr<JobOutputController> nc;
+            {
+                std::lock_guard<std::mutex> lk(extra_ctrls_mtx);
+                auto it = extra_ctrls.find(fj->req.seq_num);
+                if (it != extra_ctrls.end()) {
+                    nc = std::move(it->second);
+                    extra_ctrls.erase(it);
+                }
+            }
+            if (nc) {
+                nc->finalize_success_or_error(completed_requests, failed_requests);
+                nc->notify_done();
+            } else if (fj == job && !job->done) {
+                ctrl0.finalize_success_or_error(completed_requests, failed_requests);
+                ctrl0.notify_done();
+            } else if (job2 && fj == job2 && !job2->done) {
+                // caller finalizes job2 when present
+            }
+            if (fj && fj->ok) last_completed_job = fj;
+        };
+        auto finalize_remaining_extra_ctrls = [&]() {
+            std::lock_guard<std::mutex> lk(extra_ctrls_mtx);
+            for (auto & kv : extra_ctrls) {
+                if (!kv.second->job->done) {
+                    kv.second->finalize_success_or_error(completed_requests, failed_requests);
+                    kv.second->notify_done();
+                }
+            }
+            extra_ctrls.clear();
+        };
+
+        if (job2 && (execute_pair_continuous || execute_pair)) {
             JobOutputController ctrl1(job2);
+            auto finish_ctrl_pair_cb = [&](const std::shared_ptr<ApiJob> & fj) {
+                if (fj == job2 && !job2->done) {
+                    ctrl1.finalize_success_or_error(completed_requests, failed_requests);
+                    ctrl1.notify_done();
+                    if (fj->ok) last_completed_job = fj;
+                    return;
+                }
+                finish_ctrl_cb(fj);
+            };
             bool pair_handled = false;
             try {
-                pair_handled = execute_pair(
-                    job,
-                    [&](const std::string & p) { ctrl0.emit_piece(p); },
-                    job2,
-                    [&](const std::string & p) { ctrl1.emit_piece(p); });
+                if (execute_pair_continuous) {
+                    pair_handled = execute_pair_continuous(
+                        job,
+                        [&](const std::string & p) { ctrl0.emit_piece(p); },
+                        job2,
+                        [&](const std::string & p) { ctrl1.emit_piece(p); },
+                        pop_next_eligible_cb,
+                        begin_ctrl_cb,
+                        finish_ctrl_pair_cb);
+                } else {
+                    pair_handled = execute_pair(
+                        job,
+                        [&](const std::string & p) { ctrl0.emit_piece(p); },
+                        job2,
+                        [&](const std::string & p) { ctrl1.emit_piece(p); });
+                }
                 if (pair_handled) {
-                    ctrl0.finalize_success_or_error(completed_requests, failed_requests);
-                    ctrl1.finalize_success_or_error(completed_requests, failed_requests);
-                    ctrl0.notify_done();
-                    ctrl1.notify_done();
+                    if (!job->done) {
+                        ctrl0.finalize_success_or_error(completed_requests, failed_requests);
+                        ctrl0.notify_done();
+                    }
+                    if (!job2->done) {
+                        ctrl1.finalize_success_or_error(completed_requests, failed_requests);
+                        ctrl1.notify_done();
+                    }
+                    finalize_remaining_extra_ctrls();
+                    if (last_completed_job) job2 = last_completed_job;
                 }
             } catch (const std::exception & e) {
                 pair_handled = true;
-                ctrl0.fail_exception(e.what(), failed_requests);
-                ctrl1.fail_exception(e.what(), failed_requests);
-                ctrl0.notify_done();
-                ctrl1.notify_done();
+                if (!job->done) { ctrl0.fail_exception(e.what(), failed_requests); ctrl0.notify_done(); }
+                if (!job2->done) { ctrl1.fail_exception(e.what(), failed_requests); ctrl1.notify_done(); }
+                std::lock_guard<std::mutex> lk(extra_ctrls_mtx);
+                for (auto & kv : extra_ctrls) {
+                    if (!kv.second->job->done) {
+                        kv.second->fail_exception(e.what(), failed_requests);
+                        kv.second->notify_done();
+                    }
+                }
+                extra_ctrls.clear();
             }
             if (!pair_handled) {
                 run_single_job(ctrl0);
@@ -1587,7 +1708,21 @@ inline void serve_openai_api(
                 job = job2;
             }
         } else {
+            ContinuousJoinContext join_ctx{
+                &pending_join_ready,
+                pop_next_eligible_cb,
+                begin_ctrl_cb,
+                finish_ctrl_cb
+            };
+            const bool allow_mid_join = execute_pair_continuous && is_pair_eligible_req(job->req);
+            if (allow_mid_join) active_join_context_slot() = &join_ctx;
+            struct JoinScopeReset {
+                bool on;
+                ~JoinScopeReset() { if (on) active_join_context_slot() = nullptr; }
+            } join_reset{allow_mid_join};
             run_single_job(ctrl0);
+            finalize_remaining_extra_ctrls();
+            if (last_completed_job) job2 = last_completed_job;
         }
 
         {

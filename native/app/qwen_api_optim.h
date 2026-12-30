@@ -137,6 +137,7 @@ extern "C" void qwen_glim_tail_tap_set_want_h51(bool) noexcept __attribute__((we
 extern "C" bool qwen_glim_dflash2_is_ready() noexcept __attribute__((weak));
 extern "C" void qwen_glim_dflash2_reset_kv() noexcept __attribute__((weak));
 extern "C" void qwen_glim_dflash2_set_slot_mode(std::uint32_t, bool, bool) noexcept __attribute__((weak));
+extern "C" void qwen_glim_dflash2_migrate_to_half_ring0() noexcept __attribute__((weak));
 extern "C" void qwen_glim_dflash2_trim_kv(std::int32_t) noexcept __attribute__((weak));
 extern "C" bool qwen_glim_dflash2_inject_kv(std::int32_t, std::uint32_t, const float *, std::uint32_t) noexcept __attribute__((weak));
 extern "C" bool qwen_glim_dflash2_inject_kv_cols(std::int32_t, std::uint32_t, const std::uint32_t *) noexcept __attribute__((weak));
@@ -5836,6 +5837,25 @@ struct PrefixCacheHelper {
         }
     }
 
+    struct DualAdoptedSlot0 {
+        bool                                   active           = false;
+        llama_pos                              cur_pos          = 0;
+        llama_token                            pending_tok      = LLAMA_TOKEN_NULL;
+        std::uint32_t                          prompt_tokens    = 0u;
+        std::uint32_t                          generated_tokens = 0u;
+        float                                  df_acc_ema       = 0.72f;
+        float                                  df_yld_ema       = 2.35f;
+        std::uint32_t                          prev_df_acc      = 0u;
+        double                                 tokenize_ms      = 0.0;
+        double                                 prefill_ms       = 0.0;
+        double                                 ttft_ms          = 0.0;
+        std::chrono::steady_clock::time_point  t_start{};
+        std::chrono::steady_clock::time_point  t_first_tok{};
+        std::vector<llama_token>               prompt_tokens_vec;
+        std::vector<llama_token>               generated_ids;
+        glimmer15::GlimmerSamplerAndLoopController sampler_ctrl{};
+    };
+
     template <typename CancelFn, typename EmitFn, typename ResetFlopsFn>
     static bool generate_target_only(
         LlamaEngine & engine,
@@ -5863,6 +5883,8 @@ struct PrefixCacheHelper {
 #endif
         , std::uint32_t dflash2_block_override = 0u
         , float dflash2_p_min_override = -1.0f
+        , const std::function<bool()> & should_join_dual = {}
+        , DualAdoptedSlot0 * out_adopt_slot0 = nullptr
         )
     {
 #if __has_include("llama-ext.h")
@@ -8368,6 +8390,28 @@ struct PrefixCacheHelper {
                         }
                         if (done_loop) break;
                         pending_tok = next_pending;
+                        if (out_adopt_slot0 && should_join_dual && !abort_spec_batch &&
+                            !cur_full_logits_mode && gram_guard.chain == nullptr &&
+                            cur_pos <= 8192 && !glimmer15::glimmer15_tiered_kv_1m().is_paging_active() &&
+                            should_join_dual()) {
+                            if (pf_ready_next || pf_seq0_untrimmed) {
+                                (void)llama_memory_seq_rm(kv_mem_dual, 0, cur_pos, -1);
+                                pf_ready_next     = false;
+                                pf_seq0_untrimmed = false;
+                            }
+                            out_adopt_slot0->active           = true;
+                            out_adopt_slot0->cur_pos          = cur_pos;
+                            out_adopt_slot0->pending_tok      = pending_tok;
+                            out_adopt_slot0->prompt_tokens    = static_cast<std::uint32_t>(engine.prompt_.size());
+                            out_adopt_slot0->generated_tokens = generated;
+                            out_adopt_slot0->df_acc_ema       = dual_df_acc_ema;
+                            out_adopt_slot0->df_yld_ema       = dual_df_yield_ema;
+                            out_adopt_slot0->prev_df_acc      = prev_df_acc;
+                            out_adopt_slot0->prompt_tokens_vec = engine.prompt_;
+                            out_adopt_slot0->sampler_ctrl     = sampler_ctrl;
+                            engine.pending_ = LLAMA_TOKEN_NULL;
+                            return true;
+                        }
                     }
                     engine.pending_ = LLAMA_TOKEN_NULL;
                     return true;
@@ -9999,7 +10043,10 @@ struct PrefixCacheHelper {
         glimmer15_dual::DualPipelineClient & dual_head,
         qwen_api_opt::MtpSpeculativeStats * pld_stats,
         DualInterleavedSlotSpec & s0,
-        DualInterleavedSlotSpec & s1)
+        DualInterleavedSlotSpec & s1,
+        const std::function<bool(int /*slot_idx*/, DualInterleavedSlotSpec & /*out_spec*/)> & try_refill_slot = {},
+        const std::function<void(int /*slot_idx*/, const DualInterleavedSlotSpec & /*done_spec*/)> & on_slot_completed = {},
+        const DualAdoptedSlot0 * adopt_s0 = nullptr)
     {
         engine.require_healthy();
         if (!engine.batch_ || !engine.vocabulary_ || !engine.context_) {
@@ -10030,10 +10077,20 @@ struct PrefixCacheHelper {
             return false;
         }
 
+        const bool is_adopted = (adopt_s0 != nullptr && adopt_s0->active);
         const auto t_pair_start = ProfileClock::now();
         DualInterleavedSlotSpec * slots[2] = { &s0, &s1 };
         std::vector<llama_token>  toks[2];
         for (int si = 0; si < 2; ++si) {
+            if (is_adopted && si == 0) {
+                toks[0]          = adopt_s0->prompt_tokens_vec;
+                s0.prompt_tokens = adopt_s0->prompt_tokens;
+                s0.generated_tokens = adopt_s0->generated_tokens;
+                s0.tokenize_ms   = adopt_s0->tokenize_ms;
+                s0.prefill_ms    = adopt_s0->prefill_ms;
+                s0.ttft_ms       = adopt_s0->ttft_ms;
+                continue;
+            }
             const auto t_tok = ProfileClock::now();
             engine.finish();
             const std::uint32_t pt = pcache.tokenize_cached(
@@ -10048,7 +10105,7 @@ struct PrefixCacheHelper {
         }
 
         if (toks[0].empty() || toks[1].empty() ||
-            toks[0].size() > 2048u || toks[1].size() > 2048u ||
+            toks[0].size() > 8192u || toks[1].size() > 8192u ||
             toks[0].size() >= n_ctx_live || toks[1].size() >= n_ctx_live) {
             return false;
         }
@@ -10056,15 +10113,26 @@ struct PrefixCacheHelper {
             std::min<std::uint32_t>(s0.max_tokens > 0u ? s0.max_tokens : 1u, n_ctx_live - static_cast<std::uint32_t>(toks[0].size())),
             std::min<std::uint32_t>(s1.max_tokens > 0u ? s1.max_tokens : 1u, n_ctx_live - static_cast<std::uint32_t>(toks[1].size()))
         };
-        if (toks[0].size() + max_out[0] + toks[1].size() + max_out[1] > 6144u) {
-            return false;
-        }
-
-        pcache.invalidate_live_kv();
-        llama_memory_clear(kv_mem, true);
-        glimmer15::glimmer15_tiered_kv_1m().reset();
-        if (!dual_head.dual_slot_reset_all()) {
-            return false;
+        if (is_adopted) {
+            const std::size_t s0_end = std::size_t(adopt_s0->cur_pos) + std::size_t(max_out[0] > adopt_s0->generated_tokens ? (max_out[0] - adopt_s0->generated_tokens) : 0u);
+            if (s0_end + toks[1].size() + max_out[1] > 14336u) {
+                return false;
+            }
+            pcache.invalidate_live_kv();
+            if (!dual_head.dual_slot_adopt_active_slot0()) {
+                return false;
+            }
+            (void)llama_memory_seq_rm(kv_mem, 3, -1, -1);
+        } else {
+            if (toks[0].size() + max_out[0] + toks[1].size() + max_out[1] > 14336u) {
+                return false;
+            }
+            pcache.invalidate_live_kv();
+            llama_memory_clear(kv_mem, true);
+            glimmer15::glimmer15_tiered_kv_1m().reset();
+            if (!dual_head.dual_slot_reset_all()) {
+                return false;
+            }
         }
         dual_head.interleaved_pairs.fetch_add(1u, std::memory_order_relaxed);
 
@@ -10095,11 +10163,15 @@ struct PrefixCacheHelper {
             }
         } cleanup_guard(bhdr, kv_mem, pcache, engine, dual_head);
 
-        // Seed Tail's dynamic DFlash-2 shortlist with unique prompt tokens of BOTH slots in 1 fast RPC
+        // Seed Tail's dynamic DFlash-2 shortlist with unique prompt tokens of BOTH slots (or Slot 1 on adopt)
         if (dual_head.dflash2_enabled()) {
             std::vector<std::int32_t> combined_obs;
-            combined_obs.reserve(toks[0].size() + toks[1].size());
-            for (llama_token t : toks[0]) combined_obs.push_back(static_cast<std::int32_t>(t));
+            if (!is_adopted) {
+                combined_obs.reserve(toks[0].size() + toks[1].size());
+                for (llama_token t : toks[0]) combined_obs.push_back(static_cast<std::int32_t>(t));
+            } else {
+                combined_obs.reserve(toks[1].size());
+            }
             for (llama_token t : toks[1]) combined_obs.push_back(static_cast<std::int32_t>(t));
             (void)dual_head.kv_observe_tokens(combined_obs.data(), static_cast<std::uint32_t>(combined_obs.size()));
         }
@@ -10270,6 +10342,9 @@ struct PrefixCacheHelper {
                 out_tap_off = static_cast<std::uint32_t>(eff_st - static_cast<llama_pos>(pos_base));
                 out_tap_cnt = count - out_tap_off;
             }
+            if (pos_base >= 2048u && qwen_context_iswa_prune_swa_before != nullptr) {
+                (void)qwen_context_iswa_prune_swa_before(engine.context_, slot_seq_id[si], static_cast<llama_pos>(pos_base - 2048u));
+            }
             if (qwen_glim_head_tap_arm_decode_wire) qwen_glim_head_tap_arm_decode_wire(true, out_tap_cnt > 0u);
             else if (qwen_glim_head_tap_arm) qwen_glim_head_tap_arm(true, out_tap_cnt > 0u);
             if (qwen_reset_vk_serialized_flops_cap) qwen_reset_vk_serialized_flops_cap();
@@ -10320,13 +10395,9 @@ struct PrefixCacheHelper {
             }
         };
 
-        // ---------------------------------------------------------------------
-        // Overlapped 2-Slot Prefill:
-        //   1) Head prefills Slot 0 -> sends Slot 0 final chunk async to Tail
-        //   2) WHILE Tail GPU prefills Slot 0 + drafts Tree-16, Head GPU prefills Slot 1!
-        // ---------------------------------------------------------------------
+        // Overlapped 2-Slot Prefill (or 0ms-re-prefill Slot 1 join when `is_adopted` is true!):
         qwen_app_route_phase(false);
-        const bool pf_use_q4sk[2] = {
+        bool pf_use_q4sk[2] = {
             !s0.sampling.is_pure_greedy(),
             !s1.sampling.is_pure_greedy()
         };
@@ -10336,46 +10407,26 @@ struct PrefixCacheHelper {
 
         std::vector<std::uint8_t> pf_x27_0, pf_taps_0, pf_x27_1, pf_taps_1;
         std::uint32_t tap_off_0 = 0u, tap_cnt_0 = 0u, tap_off_1 = 0u, tap_cnt_1 = 0u;
-        const auto t_pf0 = ProfileClock::now();
         const std::uint32_t L0 = static_cast<std::uint32_t>(toks[0].size());
         const std::uint32_t L1 = static_cast<std::uint32_t>(toks[1].size());
-        std::uint32_t p0_off = 0u;
-        while (p0_off < L0) {
-            const std::uint32_t cnt = std::min<std::uint32_t>(256u, L0 - p0_off);
-            const bool is_fin = (p0_off + cnt >= L0);
-            run_head_prefill_chunk(0, p0_off, cnt, is_fin, tap_off_0, tap_cnt_0, pf_x27_0, pf_taps_0);
-            if (!is_fin) {
-                dual_head.dual_slot_prefill_nonfinal_sync(
-                    0u, static_cast<std::int32_t>(p0_off), cnt,
-                    pf_x27_0.data(), pf_taps_0.data(), tap_off_0, tap_cnt_0);
-            }
-            p0_off += cnt;
-        }
-        const std::uint32_t fin_cnt_0 = ((L0 - 1u) % 256u) + 1u;
-        const std::uint32_t fin_base_0 = L0 - fin_cnt_0;
-        const std::uint32_t seq_pf0 = dual_head.dual_slot_send_prefill_final_async(
-            0u, static_cast<std::int32_t>(fin_base_0), fin_cnt_0,
-            pf_x27_0.data(), pf_taps_0.data(), tap_off_0, tap_cnt_0,
-            pf_use_q4sk[0], want_df_cfg[0], s0.dflash2_block_tokens, s0.dflash2_p_min);
-
-        // OVERLAP: Run Slot 1's first prefill chunk on Head GPU (`seq_id = 3`) WHILE Tail GPU runs Slot 0!
         const auto t_pf1 = ProfileClock::now();
-        const std::uint32_t c1_first = std::min<std::uint32_t>(256u, L1);
-        const bool c1_first_is_fin = (c1_first >= L1);
-        run_head_prefill_chunk(1, 0u, c1_first, c1_first_is_fin, tap_off_1, tap_cnt_1, pf_x27_1, pf_taps_1);
-
-        // Complete Slot 0 prefill & emit Slot 0's first SSE token immediately!
-        dual_head.dual_slot_recv_prefill_final_complete(
-            seq_pf0, static_cast<std::int32_t>(L0), pf_use_q4sk[0], pf_rx_lg[0].data(), &staged[0]);
-        s0.prefill_ms = double(profile_elapsed_ns(t_pf0)) / 1e6;
-        pending_tok[0] = sample_single_row(0, pf_rx_lg[0].data(), 0);
-        (void)emit_slot_token(0, pending_tok[0]);
-
-        // Send Slot 1 prefill to Tail (finishing any remaining >256 chunks first)
-        if (!c1_first_is_fin) {
-            dual_head.dual_slot_prefill_nonfinal_sync(
-                1u, 0, c1_first, pf_x27_1.data(), pf_taps_1.data(), tap_off_1, tap_cnt_1);
-            std::uint32_t p1_off = c1_first;
+        std::uint32_t seq_pf1 = 0u;
+        if (is_adopted) {
+            cur_pos[0]     = adopt_s0->cur_pos;
+            pending_tok[0] = adopt_s0->pending_tok;
+            have_first[0]  = true;
+            t_first_tok0   = adopt_s0->t_first_tok;
+            df_acc_ema[0]  = adopt_s0->df_acc_ema;
+            df_yld_ema[0]  = adopt_s0->df_yld_ema;
+            prev_df_acc[0] = adopt_s0->prev_df_acc;
+            sampler_ctrl[0] = adopt_s0->sampler_ctrl;
+            if (allow_suffix[0]) {
+                std::vector<llama_token> seed0 = toks[0];
+                seed0.insert(seed0.end(), adopt_s0->generated_ids.begin(), adopt_s0->generated_ids.end());
+                s_pair_pld[0].begin_request(engine.vocabulary_, seed0.data(), seed0.size(), max_out[0] + 8u);
+            }
+            // Prefill Slot 1 chunks immediately (`seq_id = 3`); Slot 0's KV & state remain untouched!
+            std::uint32_t p1_off = 0u;
             while (p1_off < L1) {
                 const std::uint32_t cnt = std::min<std::uint32_t>(256u, L1 - p1_off);
                 const bool is_fin = (p1_off + cnt >= L1);
@@ -10387,13 +10438,69 @@ struct PrefixCacheHelper {
                 }
                 p1_off += cnt;
             }
+            const std::uint32_t fin_cnt_1  = ((L1 - 1u) % 256u) + 1u;
+            const std::uint32_t fin_base_1 = L1 - fin_cnt_1;
+            seq_pf1 = dual_head.dual_slot_send_prefill_final_async(
+                1u, static_cast<std::int32_t>(fin_base_1), fin_cnt_1,
+                pf_x27_1.data(), pf_taps_1.data(), tap_off_1, tap_cnt_1,
+                pf_use_q4sk[1], want_df_cfg[1], s1.dflash2_block_tokens, s1.dflash2_p_min);
+        } else {
+            const auto t_pf0 = ProfileClock::now();
+            std::uint32_t p0_off = 0u;
+            while (p0_off < L0) {
+                const std::uint32_t cnt = std::min<std::uint32_t>(256u, L0 - p0_off);
+                const bool is_fin = (p0_off + cnt >= L0);
+                run_head_prefill_chunk(0, p0_off, cnt, is_fin, tap_off_0, tap_cnt_0, pf_x27_0, pf_taps_0);
+                if (!is_fin) {
+                    dual_head.dual_slot_prefill_nonfinal_sync(
+                        0u, static_cast<std::int32_t>(p0_off), cnt,
+                        pf_x27_0.data(), pf_taps_0.data(), tap_off_0, tap_cnt_0);
+                }
+                p0_off += cnt;
+            }
+            const std::uint32_t fin_cnt_0 = ((L0 - 1u) % 256u) + 1u;
+            const std::uint32_t fin_base_0 = L0 - fin_cnt_0;
+            const std::uint32_t seq_pf0 = dual_head.dual_slot_send_prefill_final_async(
+                0u, static_cast<std::int32_t>(fin_base_0), fin_cnt_0,
+                pf_x27_0.data(), pf_taps_0.data(), tap_off_0, tap_cnt_0,
+                pf_use_q4sk[0], want_df_cfg[0], s0.dflash2_block_tokens, s0.dflash2_p_min);
+
+            // OVERLAP: Run Slot 1's first prefill chunk on Head GPU (`seq_id = 3`) WHILE Tail GPU runs Slot 0!
+            const std::uint32_t c1_first = std::min<std::uint32_t>(256u, L1);
+            const bool c1_first_is_fin = (c1_first >= L1);
+            run_head_prefill_chunk(1, 0u, c1_first, c1_first_is_fin, tap_off_1, tap_cnt_1, pf_x27_1, pf_taps_1);
+
+            // Complete Slot 0 prefill & emit Slot 0's first SSE token immediately!
+            dual_head.dual_slot_recv_prefill_final_complete(
+                seq_pf0, static_cast<std::int32_t>(L0), pf_use_q4sk[0], pf_rx_lg[0].data(), &staged[0]);
+            s0.prefill_ms = double(profile_elapsed_ns(t_pf0)) / 1e6;
+            pending_tok[0] = sample_single_row(0, pf_rx_lg[0].data(), 0);
+            (void)emit_slot_token(0, pending_tok[0]);
+
+            // Send Slot 1 prefill to Tail (finishing any remaining >256 chunks first)
+            if (!c1_first_is_fin) {
+                dual_head.dual_slot_prefill_nonfinal_sync(
+                    1u, 0, c1_first, pf_x27_1.data(), pf_taps_1.data(), tap_off_1, tap_cnt_1);
+                std::uint32_t p1_off = c1_first;
+                while (p1_off < L1) {
+                    const std::uint32_t cnt = std::min<std::uint32_t>(256u, L1 - p1_off);
+                    const bool is_fin = (p1_off + cnt >= L1);
+                    run_head_prefill_chunk(1, p1_off, cnt, is_fin, tap_off_1, tap_cnt_1, pf_x27_1, pf_taps_1);
+                    if (!is_fin) {
+                        dual_head.dual_slot_prefill_nonfinal_sync(
+                            1u, static_cast<std::int32_t>(p1_off), cnt,
+                            pf_x27_1.data(), pf_taps_1.data(), tap_off_1, tap_cnt_1);
+                    }
+                    p1_off += cnt;
+                }
+            }
+            const std::uint32_t fin_cnt_1  = ((L1 - 1u) % 256u) + 1u;
+            const std::uint32_t fin_base_1 = L1 - fin_cnt_1;
+            seq_pf1 = dual_head.dual_slot_send_prefill_final_async(
+                1u, static_cast<std::int32_t>(fin_base_1), fin_cnt_1,
+                pf_x27_1.data(), pf_taps_1.data(), tap_off_1, tap_cnt_1,
+                pf_use_q4sk[1], want_df_cfg[1], s1.dflash2_block_tokens, s1.dflash2_p_min);
         }
-        const std::uint32_t fin_cnt_1  = ((L1 - 1u) % 256u) + 1u;
-        const std::uint32_t fin_base_1 = L1 - fin_cnt_1;
-        const std::uint32_t seq_pf1 = dual_head.dual_slot_send_prefill_final_async(
-            1u, static_cast<std::int32_t>(fin_base_1), fin_cnt_1,
-            pf_x27_1.data(), pf_taps_1.data(), tap_off_1, tap_cnt_1,
-            pf_use_q4sk[1], want_df_cfg[1], s1.dflash2_block_tokens, s1.dflash2_p_min);
 
         qwen_app_route_phase(true);
         qwen_api_opt::DecodeAsyncGuard decode_async_guard;
@@ -10436,8 +10543,8 @@ struct PrefixCacheHelper {
                 done[si] = true;
                 return;
             }
-            if (cur_pos[si] >= 2304 && qwen_context_iswa_prune_swa_before != nullptr) {
-                (void)qwen_context_iswa_prune_swa_before(engine.context_, slot_seq_id[si], cur_pos[si] - 2304);
+            if (cur_pos[si] >= 2048 && qwen_context_iswa_prune_swa_before != nullptr) {
+                (void)qwen_context_iswa_prune_swa_before(engine.context_, slot_seq_id[si], cur_pos[si] - 2048);
             }
             abort_spec[si] = false;
             pr.use_stoch   = sampler_ctrl[si].is_sampling_or_escape_active();
@@ -10953,13 +11060,172 @@ struct PrefixCacheHelper {
             }
         }
 
-        // Steady-state Ping-Pong Interleaved Decode Loop:
-        //   Head GPU runs `partner` (`seq_id = 3` or `0`) CONCURRENTLY with Tail GPU running `cur_t` (`seq_id = 0` or `3`)!
-        while (tail_busy_slot >= 0 || !done[0] || !done[1]) {
+        std::chrono::steady_clock::time_point t_slot_start[2] = { is_adopted ? adopt_s0->t_start : t_pair_start, t_pair_start };
+        std::chrono::steady_clock::time_point t_pf_start[2]   = { t_pair_start, t_pair_start };
+        std::uint32_t      pf_off[2]      = { 0u, 0u };
+        bool               pf_active[2]   = { false, false };
+        bool               pf_fin_sent[2] = { false, false };
+        std::uint32_t      pf_await_sq[2] = { 0u, 0u };
+        std::vector<std::uint8_t> r_x27[2], r_taps[2];
+        std::uint32_t      r_tap_off[2]   = { 0u, 0u };
+        std::uint32_t      r_tap_cnt[2]   = { 0u, 0u };
+        bool               slot_reported[2] = { false, false };
+        std::uint32_t      refill_count   = 0u;
+        constexpr std::uint32_t kMaxContinuousRefills = 64u;
+
+        auto try_admit_into_slot = [&](int si) -> bool {
+            if (!try_refill_slot || !on_slot_completed || refill_count >= kMaxContinuousRefills) return false;
+            DualInterleavedSlotSpec next_sp{};
+            if (!try_refill_slot(si, next_sp)) return false;
+
+            // Finalize the finished job in slot `si` before overwriting `slots[si]`
+            if (!slot_reported[si]) {
+                slots[si]->total_ms = double(profile_elapsed_ns(t_slot_start[si])) / 1e6;
+                on_slot_completed(si, *slots[si]);
+                slot_reported[si] = true;
+            }
+
+            // Reset ONLY slot `si` on Head (`seq_id = 0` or `3`) and Tail (`half-ring 0` or `1`)
+            (void)llama_memory_seq_rm(kv_mem, slot_seq_id[si], -1, -1);
+            if (!dual_head.dual_slot_reset_one(static_cast<std::uint32_t>(si))) {
+                throw std::runtime_error("Dual-PS5 continuous batching dual_slot_reset_one failed");
+            }
+
+            *slots[si] = std::move(next_sp);
+            slot_reported[si] = false;
+            t_slot_start[si]  = ProfileClock::now();
+            t_pf_start[si]    = t_slot_start[si];
+
+            const auto t_tok = ProfileClock::now();
+            const std::uint32_t pt = pcache.tokenize_cached(
+                engine,
+                slots[si]->rendered_prompt,
+                slots[si]->rendered_prefix,
+                slots[si]->rendered_system_prefix);
+            toks[si] = engine.prompt_;
+            slots[si]->prompt_tokens = pt;
+            slots[si]->tokenize_ms   = double(profile_elapsed_ns(t_tok)) / 1e6;
+
+            const int partner = si ^ 1;
+            const std::size_t partner_used = done[partner] ? 0u : (std::size_t(cur_pos[partner]) + std::size_t(max_out[partner] > slots[partner]->generated_tokens ? (max_out[partner] - slots[partner]->generated_tokens) : 0u));
+            if (toks[si].empty() || toks[si].size() > 8192u || toks[si].size() >= n_ctx_live) {
+                slots[si]->stopped_cancel = true;
+                done[si] = true;
+                return false;
+            }
+            const std::uint32_t max_rem_comb = (partner_used < 14336u) ? static_cast<std::uint32_t>(14336u - partner_used) : 1u;
+            max_out[si] = std::min<std::uint32_t>({
+                slots[si]->max_tokens > 0u ? slots[si]->max_tokens : 1u,
+                n_ctx_live - static_cast<std::uint32_t>(toks[si].size()),
+                max_rem_comb > toks[si].size() ? (max_rem_comb - static_cast<std::uint32_t>(toks[si].size())) : 1u
+            });
+
+            const std::uint64_t eff_seq = (slots[si]->sampling.temperature <= 0.0f)
+                ? static_cast<std::uint64_t>(toks[si].size())
+                : slots[si]->seq_num;
+            sampler_ctrl[si].reset(slots[si]->sampling, n_vocab, eff_seq);
+            if (slots[si]->sampling.loop_breaker && (!slots[si]->prior_assistant_replies.empty() || slots[si]->atem_direct_user_prefill)) {
+                std::vector<std::vector<std::int32_t>> prior_toks;
+                for (std::size_t i = 0u; i < std::min<std::size_t>(slots[si]->prior_assistant_replies.size(), 4u); ++i) {
+                    auto v = tok_plain(slots[si]->prior_assistant_replies[i], 384u);
+                    if (v.size() >= 4u) prior_toks.push_back(std::move(v));
+                }
+                const auto user_toks = tok_plain(slots[si]->latest_user_content, 512u);
+                sampler_ctrl[si].seed_prior_assistant_replies(prior_toks, false, user_toks, slots[si]->atem_direct_user_prefill);
+            }
+            allow_suffix[si] = (slots[si]->spec_mode >= 1u);
+            want_df_cfg[si]  = (slots[si]->spec_mode >= 2u) && dual_head.dflash2_enabled();
+            if (allow_suffix[si]) {
+                s_pair_pld[si].begin_request(engine.vocabulary_, toks[si].data(), toks[si].size(), max_out[si] + 8u);
+            }
+            if (want_df_cfg[si]) {
+                (void)dual_head.kv_observe_tokens(
+                    reinterpret_cast<const std::int32_t *>(toks[si].data()),
+                    static_cast<std::uint32_t>(toks[si].size()));
+            }
+            cur_pos[si]     = static_cast<llama_pos>(toks[si].size());
+            pending_tok[si] = LLAMA_TOKEN_NULL;
+            done[si]        = false;
+            abort_spec[si]  = false;
+            have_first[si]  = false;
+            df_acc_ema[si]  = 0.72f;
+            df_yld_ema[si]  = 2.35f;
+            prev_df_acc[si] = 0u;
+            staged[si].clear();
+            prep[si].ready   = false;
+            inflight[si].active = false;
+            pf_off[si]      = 0u;
+            pf_active[si]   = true;
+            pf_fin_sent[si] = false;
+            pf_await_sq[si] = 0u;
+            pf_use_q4sk[si] = !slots[si]->sampling.is_pure_greedy();
+            pf_rx_lg[si].resize(pf_use_q4sk[si] ? glimmer15_dual::kDualQ4skFloats : glimmer15_dual::kDualQ4amFloats);
+            ++refill_count;
+            return true;
+        };
+
+        // Steady-state Ping-Pong Continuous-Batching Loop:
+        //   - Head GPU runs `partner` decode (OR overlapped 256-tok prefill chunk of a refilled slot!)
+        //     CONCURRENTLY with Tail GPU running `cur_t` (`seq_id = 0` or `3`)!
+        //   - When either slot completes, immediately poll `try_admit_into_slot(si)` to refill from queue!
+        auto advance_refill_head_chunk = [&](int si) {
+            if (!pf_active[si] || pf_fin_sent[si]) return;
+            const std::uint32_t L = static_cast<std::uint32_t>(toks[si].size());
+            const std::uint32_t cnt = std::min<std::uint32_t>(256u, L - pf_off[si]);
+            const bool is_fin = (pf_off[si] + cnt >= L);
+            qwen_app_route_phase(false);
+            run_head_prefill_chunk(si, pf_off[si], cnt, is_fin, r_tap_off[si], r_tap_cnt[si], r_x27[si], r_taps[si]);
+            qwen_app_route_phase(true);
+            pf_off[si] += cnt;
+        };
+
+        auto flush_refill_chunk_to_tail = [&](int si) -> bool {
+            if (!pf_active[si] || pf_fin_sent[si]) return false;
+            const std::uint32_t L = static_cast<std::uint32_t>(toks[si].size());
+            const std::uint32_t cnt = static_cast<std::uint32_t>(r_x27[si].size() / glimmer15_dual::kDualX27Q16Bytes);
+            const std::int32_t chunk_base = static_cast<std::int32_t>(pf_off[si] - cnt);
+            const bool is_fin = (pf_off[si] >= L);
+            if (is_fin) {
+                pf_await_sq[si] = dual_head.dual_slot_send_prefill_final_async(
+                    static_cast<std::uint32_t>(si), chunk_base, cnt,
+                    r_x27[si].data(), r_taps[si].data(), r_tap_off[si], r_tap_cnt[si],
+                    pf_use_q4sk[si], want_df_cfg[si], slots[si]->dflash2_block_tokens, slots[si]->dflash2_p_min);
+                pf_fin_sent[si] = true;
+                return true;
+            }
+            dual_head.dual_slot_prefill_nonfinal_sync(
+                static_cast<std::uint32_t>(si), chunk_base, cnt,
+                r_x27[si].data(), r_taps[si].data(), r_tap_off[si], r_tap_cnt[si]);
+            return false;
+        };
+
+        auto complete_refill_prefill_tail = [&](int si) {
+            const std::uint32_t L = static_cast<std::uint32_t>(toks[si].size());
+            dual_head.dual_slot_recv_prefill_final_complete(
+                pf_await_sq[si], static_cast<std::int32_t>(L), pf_use_q4sk[si], pf_rx_lg[si].data(), &staged[si]);
+            slots[si]->prefill_ms = double(profile_elapsed_ns(t_pf_start[si])) / 1e6;
+            pf_active[si]   = false;
+            pf_fin_sent[si] = false;
+            pending_tok[si] = sample_single_row(si, pf_rx_lg[si].data(), 0);
+            (void)emit_slot_token(si, pending_tok[si]);
+        };
+
+        int tail_pf_busy_slot = -1;
+        while (tail_busy_slot >= 0 || tail_pf_busy_slot >= 0 || !done[0] || !done[1]) {
+            // Poll queue for any idle finished slot before launching next step
+            for (int si = 0; si < 2; ++si) {
+                if (done[si] && !pf_active[si] && tail_busy_slot != si && tail_pf_busy_slot != si) {
+                    (void)try_admit_into_slot(si);
+                }
+            }
             if (tail_busy_slot >= 0) {
                 const int cur_t   = tail_busy_slot;
                 const int partner = cur_t ^ 1;
-                if (!done[partner] && !prep[partner].ready) {
+                bool partner_ran_pf = false;
+                if (pf_active[partner] && !pf_fin_sent[partner]) {
+                    advance_refill_head_chunk(partner);
+                    partner_ran_pf = true;
+                } else if (!done[partner] && !pf_active[partner] && !prep[partner].ready) {
                     prepare_and_run_head_decode_step(partner);
                     if (prep[partner].ready) {
                         dual_head.interleaved_steps.fetch_add(1u, std::memory_order_relaxed);
@@ -10967,24 +11233,63 @@ struct PrefixCacheHelper {
                 }
                 finish_tail_decode_step(cur_t);
                 tail_busy_slot = -1;
+                if (done[cur_t]) {
+                    (void)try_admit_into_slot(cur_t);
+                }
 
-                if (prep[partner].ready) {
+                if (partner_ran_pf) {
+                    if (flush_refill_chunk_to_tail(partner)) {
+                        tail_pf_busy_slot = partner;
+                    } else if (!done[cur_t] && !pf_active[cur_t]) {
+                        prepare_and_run_head_decode_step(cur_t);
+                        if (prep[cur_t].ready) {
+                            send_prepared_slot_to_tail(cur_t);
+                            tail_busy_slot = cur_t;
+                        }
+                    }
+                } else if (prep[partner].ready) {
                     send_prepared_slot_to_tail(partner);
                     tail_busy_slot = partner;
-                } else if (!done[cur_t]) {
+                } else if (!done[cur_t] && !pf_active[cur_t]) {
                     prepare_and_run_head_decode_step(cur_t);
                     if (prep[cur_t].ready) {
                         send_prepared_slot_to_tail(cur_t);
                         tail_busy_slot = cur_t;
                     }
-                } else if (!done[partner]) {
+                } else if (!done[partner] && !pf_active[partner]) {
                     prepare_and_run_head_decode_step(partner);
                     if (prep[partner].ready) {
                         send_prepared_slot_to_tail(partner);
                         tail_busy_slot = partner;
                     }
                 }
+            } else if (tail_pf_busy_slot >= 0) {
+                const int cur_p   = tail_pf_busy_slot;
+                const int partner = cur_p ^ 1;
+                if (!done[partner] && !pf_active[partner] && !prep[partner].ready) {
+                    prepare_and_run_head_decode_step(partner);
+                }
+                complete_refill_prefill_tail(cur_p);
+                tail_pf_busy_slot = -1;
+                if (prep[partner].ready) {
+                    send_prepared_slot_to_tail(partner);
+                    tail_busy_slot = partner;
+                } else if (!done[cur_p]) {
+                    prepare_and_run_head_decode_step(cur_p);
+                    if (prep[cur_p].ready) {
+                        send_prepared_slot_to_tail(cur_p);
+                        tail_busy_slot = cur_p;
+                    }
+                }
             } else {
+                const int next_p = pf_active[0] ? 0 : (pf_active[1] ? 1 : -1);
+                if (next_p >= 0) {
+                    advance_refill_head_chunk(next_p);
+                    if (flush_refill_chunk_to_tail(next_p)) {
+                        tail_pf_busy_slot = next_p;
+                    }
+                    continue;
+                }
                 const int next_s = !done[0] ? 0 : 1;
                 prepare_and_run_head_decode_step(next_s);
                 if (prep[next_s].ready) {
@@ -10996,9 +11301,19 @@ struct PrefixCacheHelper {
             }
         }
 
-        const double pair_tot_ms = double(profile_elapsed_ns(t_pair_start)) / 1e6;
-        s0.total_ms = pair_tot_ms;
-        s1.total_ms = pair_tot_ms;
+        if (on_slot_completed) {
+            for (int si = 0; si < 2; ++si) {
+                if (!slot_reported[si]) {
+                    slots[si]->total_ms = double(profile_elapsed_ns(t_slot_start[si])) / 1e6;
+                    on_slot_completed(si, *slots[si]);
+                    slot_reported[si] = true;
+                }
+            }
+        } else {
+            const double pair_tot_ms = double(profile_elapsed_ns(t_pair_start)) / 1e6;
+            s0.total_ms = pair_tot_ms;
+            s1.total_ms = pair_tot_ms;
+        }
         return true;
     }
 #endif

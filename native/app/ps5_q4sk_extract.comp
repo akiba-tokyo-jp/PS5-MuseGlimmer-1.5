@@ -1,0 +1,543 @@
+// SPDX-License-Identifier: MIT
+// PS5 gfx1013 2-Stage All-36-CU (512-thread / 8-Wave64, 11.4 KiB LDS, ~24 VGPRs, <20 KiB SPIR-V)
+// 0-ULP Exact GPU Q4SK Top-512 + Penalty Packet Extractor:
+//   - Stage 0 ({32, n_cols, 1} = 128..512 WGs across all 36 CUs):
+//       13-bit valid/unpenalized VGPR bitmask + Wave64 subgroupBallot coalesced 3-pass (11-11-10) Radix Select +
+//       512-thread parallel prefix scan -> 512 local survivors/WG in GL2-resident scratch.
+//   - Stage 1 ({1, n_cols, 1}):
+//       GL2-resident 16,384 Stage-0 survivor pairs + Wave64 coalesced 3-pass Radix Select +
+//       exact 2-pass (9+9 bit) lowest-ID tie break + 512-thread LDS Bitonic Sort + penalized gather -> Q4SK packet.
+#version 450
+#extension GL_EXT_control_flow_attributes : enable
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_vote : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_KHR_shader_subgroup_ballot : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+
+layout(local_size_x = 512, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant) uniform Parameters {
+    uint mode;        // 0 = Stage-0 ({32, n_cols, 1}), 1 = Stage-1 ({1, n_cols, 1})
+    uint n_vocab;
+    uint nb_src1_f32;
+    uint nb_dst1_u32;
+    uint src_off;
+    uint dst_off;
+} p;
+
+layout(binding = 0, std430) readonly  buffer SrcBuf     { float src[];     };
+layout(binding = 1, std430) readonly  buffer PenBuf     { uint  pen_u[];   };
+layout(binding = 2, std430) writeonly buffer DstBuf     { uint  dst_u[];   };
+layout(binding = 3, std430)           buffer ScratchBuf { uint  scratch[]; };
+
+shared uint s_hist[2048];     // 8,192 B: radix histogram, then [1024..1535]=ord_key & [1536..2047]=tok_id
+shared uint s_pen_hash[512];  // 2,048 B: open-addressed hash table for <= 272 penalized token IDs
+shared uint s_pen_list[272];  // 1,088 B: ordered deduplicated penalized token IDs
+shared uint s_wave_cnt[8];    //    32 B: per-Wave64 totals for parallel prefix scans
+shared uint s_n_pen;
+shared uint s_bad;
+shared uint s_valid_tot;
+shared uint s_prefix;
+shared uint s_rem_k;
+shared uint s_gt_cnt;
+shared uint s_tie_tot;
+shared uint s_id_pref;
+
+const uint kScratchColStrideU32 = 33792u; // 256 header u32 + 32 * 512 * 2 pair u32 (132 KiB/col)
+
+uint float_to_ord_u32(const float v, out bool finite_ok) {
+    const uint u = floatBitsToUint(v);
+    finite_ok = ((u & 0x7F800000u) != 0x7F800000u);
+    if (!finite_ok) {
+        return 0u;
+    }
+    if ((u & 0x7FFFFFFFu) == 0u) {
+        return 0x80000000u;
+    }
+    return ((u & 0x80000000u) != 0u) ? (~u) : (u ^ 0x80000000u);
+}
+
+uint float_to_ord_fast(const float v) {
+    const uint u = floatBitsToUint(v);
+    if ((u & 0x7FFFFFFFu) == 0u) {
+        return 0x80000000u;
+    }
+    return ((u & 0x80000000u) != 0u) ? (~u) : (u ^ 0x80000000u);
+}
+
+uint ord_to_float_u32(const uint ord) {
+    return (ord >= 0x80000000u) ? (ord ^ 0x80000000u) : (~ord);
+}
+
+bool is_penalized(const uint idx, const uint n_pen) {
+    if (n_pen == 0u) {
+        return false;
+    }
+    uint h = (idx * 2654435761u) & 511u;
+    [[dont_unroll]] for (uint pr = 0u; pr < 512u; ++pr) {
+        const uint slot = s_pen_hash[h];
+        if (slot == idx) {
+            return true;
+        }
+        if (slot == 0xFFFFFFFFu) {
+            return false;
+        }
+        h = (h + 1u) & 511u;
+    }
+    return false;
+}
+
+void hist_add_coalesced(const uint bin, const bool is_act) {
+    bool todo = is_act;
+    while (subgroupAny(todo)) {
+        const uvec4 bal   = subgroupBallot(todo);
+        const uint  first = subgroupBallotFindLSB(bal);
+        const uint  lbin  = subgroupShuffle(bin, first);
+        const bool  match = todo && (bin == lbin);
+        const uint  cnt   = subgroupBallotBitCount(subgroupBallot(match));
+        if (gl_SubgroupInvocationID == first) {
+            atomicAdd(s_hist[lbin], cnt);
+        }
+        if (match) {
+            todo = false;
+        }
+    }
+}
+
+void select_top_bin_2048(const uint tid, const uint wid, const uint lane, const uint prev_pref, const uint shift_bits) {
+    const uint b0 = 2047u - (tid << 2u);
+    const uint c0 = s_hist[b0];
+    const uint c1 = s_hist[b0 - 1u];
+    const uint c2 = s_hist[b0 - 2u];
+    const uint c3 = s_hist[b0 - 3u];
+    const uint ts = c0 + c1 + c2 + c3;
+
+    const uint w_excl = subgroupExclusiveAdd(ts);
+    const uint w_tot  = subgroupAdd(ts);
+    if (lane == 0u) {
+        s_wave_cnt[wid] = w_tot;
+    }
+    barrier();
+
+    uint w_base = 0u;
+    [[unroll]] for (uint w = 0u; w < 8u; ++w) {
+        if (w < wid) w_base += s_wave_cnt[w];
+    }
+    const uint pfx = w_base + w_excl;
+    const uint rem = s_rem_k;
+    if (pfx < rem && (pfx + ts) >= rem) {
+        uint acc = pfx;
+        uint chosen = b0 - 3u;
+        if (acc + c0 >= rem) {
+            chosen = b0;
+        } else {
+            acc += c0;
+            if (acc + c1 >= rem) {
+                chosen = b0 - 1u;
+            } else {
+                acc += c1;
+                if (acc + c2 >= rem) {
+                    chosen = b0 - 2u;
+                } else {
+                    acc += c2;
+                    chosen = b0 - 3u;
+                }
+            }
+        }
+        s_prefix = prev_pref | (chosen << shift_bits);
+        s_rem_k  = rem - acc;
+    }
+    barrier();
+}
+
+void main() {
+    const uint tid  = gl_LocalInvocationID.x;
+    const uint wid  = gl_SubgroupID;
+    const uint lane = gl_SubgroupInvocationID;
+
+    // =========================================================================
+    // STAGE 0 ({32, n_cols, 1}): 32 WGs/col across all 36 CUs -> 512 survivors/WG
+    // =========================================================================
+    if (p.mode == 0u) {
+        const uint wg       = gl_WorkGroupID.x;
+        const uint tok      = gl_WorkGroupID.y;
+        const uint row_base = p.src_off + tok * p.nb_src1_f32;
+        const uint sc_col   = tok * kScratchColStrideU32;
+        const uint out_pair = sc_col + 256u + wg * 1024u;
+
+        s_pen_hash[tid] = 0xFFFFFFFFu;
+        if (tid == 0u) {
+            s_n_pen     = min(pen_u[0], 272u);
+            s_bad       = 0u;
+            s_valid_tot = 0u;
+            s_gt_cnt    = 0u;
+            s_prefix    = 0u;
+        }
+        barrier();
+
+        const uint n_pen = s_n_pen;
+        if (tid < n_pen) {
+            const uint uid = pen_u[1u + tid];
+            if (uid < p.n_vocab) {
+                uint h = (uid * 2654435761u) & 511u;
+                while (atomicCompSwap(s_pen_hash[h], 0xFFFFFFFFu, uid) != 0xFFFFFFFFu) {
+                    h = (h + 1u) & 511u;
+                }
+            }
+        }
+        barrier();
+
+        uint valid_mask = 0u;
+        uint my_valid   = 0u;
+        uint my_bad     = 0u;
+        const uint base_idx = wg * 512u + tid;
+
+        [[dont_unroll]] for (uint rpass = 0u; rpass < 3u; ++rpass) {
+            s_hist[tid]          = 0u;
+            s_hist[512u + tid]   = 0u;
+            s_hist[1024u + tid]  = 0u;
+            s_hist[1536u + tid]  = 0u;
+            barrier();
+
+            const uint pmask = (rpass == 0u) ? 0u   : ((rpass == 1u) ? 0xFFE00000u : 0xFFFFFC00u);
+            const uint shf   = (rpass == 0u) ? 21u  : ((rpass == 1u) ? 10u         : 0u);
+            const uint bmsk  = (rpass == 2u) ? 1023u : 2047u;
+            const uint pref  = (rpass == 0u) ? 0u   : s_prefix;
+
+            [[dont_unroll]] for (uint j = 0u; j < 13u; ++j) {
+                const uint idx = base_idx + (j << 14u);
+                uint key = 0u;
+                if (rpass == 0u) {
+                    if (idx < p.n_vocab) {
+                        bool fin = true;
+                        const uint k = float_to_ord_u32(src[row_base + idx], fin);
+                        if (!fin) {
+                            my_bad = 1u;
+                        } else if (!is_penalized(idx, n_pen)) {
+                            key         = k;
+                            valid_mask |= (1u << j);
+                            my_valid   += 1u;
+                        }
+                    }
+                } else if ((valid_mask & (1u << j)) != 0u) {
+                    key = float_to_ord_fast(src[row_base + idx]);
+                }
+                hist_add_coalesced((key >> shf) & bmsk, (key != 0u) && ((key & pmask) == pref));
+            }
+
+            if (rpass == 0u) {
+                if (subgroupAny(my_bad != 0u)) {
+                    if (subgroupElect()) atomicOr(s_bad, 1u);
+                }
+                const uint w_v = subgroupAdd(my_valid);
+                if (lane == 0u) {
+                    s_wave_cnt[wid] = w_v;
+                }
+                barrier();
+                if (tid == 0u) {
+                    uint vtot = 0u;
+                    [[unroll]] for (uint w = 0u; w < 8u; ++w) vtot += s_wave_cnt[w];
+                    s_valid_tot          = vtot;
+                    s_rem_k              = min(512u, vtot);
+                    scratch[sc_col + wg] = s_bad;
+                }
+                barrier();
+                if (s_bad != 0u || s_valid_tot <= 512u) {
+                    break;
+                }
+            } else {
+                barrier();
+            }
+            select_top_bin_2048(tid, wid, lane, pref, shf);
+        }
+
+        if (s_bad != 0u) {
+            return;
+        }
+        const uint vtot = s_valid_tot;
+        if (vtot <= 512u) {
+            [[dont_unroll]] for (uint j = 0u; j < 13u; ++j) {
+                if ((valid_mask & (1u << j)) != 0u) {
+                    const uint idx   = base_idx + (j << 14u);
+                    const uint dst_s = atomicAdd(s_gt_cnt, 1u);
+                    scratch[out_pair + (dst_s << 1u)]      = float_to_ord_fast(src[row_base + idx]);
+                    scratch[out_pair + (dst_s << 1u) + 1u] = idx;
+                }
+            }
+            barrier();
+            if (tid >= vtot) {
+                scratch[out_pair + (tid << 1u)]      = 0u;
+                scratch[out_pair + (tid << 1u) + 1u] = 0xFFFFFFFFu;
+            }
+            return;
+        }
+
+        const uint k512 = s_prefix;
+        [[dont_unroll]] for (uint j = 0u; j < 13u; ++j) {
+            if ((valid_mask & (1u << j)) != 0u) {
+                const uint idx = base_idx + (j << 14u);
+                const uint k   = float_to_ord_fast(src[row_base + idx]);
+                if (k > k512) {
+                    const uint dst_s = atomicAdd(s_gt_cnt, 1u);
+                    scratch[out_pair + (dst_s << 1u)]      = k;
+                    scratch[out_pair + (dst_s << 1u) + 1u] = idx;
+                }
+            }
+        }
+        barrier();
+
+        if (s_gt_cnt < 512u) {
+            [[dont_unroll]] for (uint j = 0u; j < 13u; ++j) {
+                const uint idx = base_idx + (j << 14u);
+                const bool is_tie = ((valid_mask & (1u << j)) != 0u) &&
+                                    (k512 != 0u) &&
+                                    (float_to_ord_fast(src[row_base + idx]) == k512);
+                const uvec4 tbal  = subgroupBallot(is_tie);
+                const uint  w_cnt = subgroupBallotBitCount(tbal);
+                if (lane == 0u) {
+                    s_wave_cnt[wid] = w_cnt;
+                }
+                barrier();
+
+                const uint base_t = s_gt_cnt;
+                uint w_off = 0u;
+                [[unroll]] for (uint w = 0u; w < 8u; ++w) {
+                    if (w < wid) w_off += s_wave_cnt[w];
+                }
+                if (is_tie) {
+                    const uint dst_s = base_t + w_off + subgroupBallotExclusiveBitCount(tbal);
+                    if (dst_s < 512u) {
+                        scratch[out_pair + (dst_s << 1u)]      = k512;
+                        scratch[out_pair + (dst_s << 1u) + 1u] = idx;
+                    }
+                }
+                barrier();
+                if (tid == 0u) {
+                    uint step_tot = 0u;
+                    [[unroll]] for (uint w = 0u; w < 8u; ++w) step_tot += s_wave_cnt[w];
+                    s_gt_cnt = min(512u, base_t + step_tot);
+                }
+                barrier();
+                if (s_gt_cnt >= 512u) {
+                    break;
+                }
+            }
+        }
+        return;
+    }
+
+    // =========================================================================
+    // STAGE 1 ({1, n_cols, 1}): Global Top-512 over 16,384 GL2 survivors + Bitonic Sort + Penalty Gather
+    // =========================================================================
+    const uint tok      = gl_WorkGroupID.y;
+    const uint row_base = p.src_off + tok * p.nb_src1_f32;
+    const uint out_row  = p.dst_off + tok * p.nb_dst1_u32;
+    const uint sc_col   = tok * kScratchColStrideU32;
+    const uint in_pair  = sc_col + 256u;
+
+    if (tid == 0u) {
+        const uint np = min(pen_u[0], 272u);
+        s_n_pen     = np;
+        s_bad       = 0u;
+        s_valid_tot = 0u;
+        s_gt_cnt    = 0u;
+        s_tie_tot   = 0u;
+        s_prefix    = 0u;
+        s_id_pref   = 0u;
+    }
+    barrier();
+
+    if (tid < 32u && scratch[sc_col + tid] != 0u) {
+        atomicOr(s_bad, 1u);
+    }
+    const uint n_pen      = s_n_pen;
+    const uint want_unpen = (p.n_vocab > n_pen) ? min(512u, p.n_vocab - n_pen) : 0u;
+    if (tid < n_pen) {
+        s_pen_list[tid] = pen_u[1u + tid];
+    }
+    barrier();
+
+    if (s_bad != 0u || (want_unpen + n_pen) == 0u) {
+        if (tid < 4u) {
+            dst_u[out_row + tid] = 0u;
+        }
+        return;
+    }
+
+    if (want_unpen > 0u) {
+        [[dont_unroll]] for (uint rpass = 0u; rpass < 3u; ++rpass) {
+            s_hist[tid]          = 0u;
+            s_hist[512u + tid]   = 0u;
+            s_hist[1024u + tid]  = 0u;
+            s_hist[1536u + tid]  = 0u;
+            barrier();
+
+            const uint pmask = (rpass == 0u) ? 0u   : ((rpass == 1u) ? 0xFFE00000u : 0xFFFFFC00u);
+            const uint shf   = (rpass == 0u) ? 21u  : ((rpass == 1u) ? 10u         : 0u);
+            const uint bmsk  = (rpass == 2u) ? 1023u : 2047u;
+            const uint pref  = (rpass == 0u) ? 0u   : s_prefix;
+
+            uint my_valid = 0u;
+            [[dont_unroll]] for (uint j = 0u; j < 32u; ++j) {
+                const uint k = scratch[in_pair + (((j << 9u) + tid) << 1u)];
+                if (rpass == 0u && k != 0u) {
+                    my_valid += 1u;
+                }
+                hist_add_coalesced((k >> shf) & bmsk, (k != 0u) && ((k & pmask) == pref));
+            }
+
+            if (rpass == 0u) {
+                const uint w_v = subgroupAdd(my_valid);
+                if (lane == 0u) {
+                    s_wave_cnt[wid] = w_v;
+                }
+                barrier();
+                if (tid == 0u) {
+                    uint vtot = 0u;
+                    [[unroll]] for (uint w = 0u; w < 8u; ++w) vtot += s_wave_cnt[w];
+                    s_valid_tot = vtot;
+                    s_rem_k     = min(want_unpen, vtot);
+                }
+                barrier();
+                if (s_valid_tot <= min(want_unpen, s_valid_tot)) {
+                    s_prefix = 0u;
+                    break;
+                }
+            } else {
+                barrier();
+            }
+            select_top_bin_2048(tid, wid, lane, pref, shf);
+        }
+
+        const uint eff_want = min(want_unpen, s_valid_tot);
+        const uint k512     = s_prefix;
+
+        s_hist[1024u + tid] = 0u;
+        s_hist[1536u + tid] = 0xFFFFFFFFu;
+        barrier();
+
+        uint my_ties = 0u;
+        [[dont_unroll]] for (uint j = 0u; j < 32u; ++j) {
+            const uint p_idx = ((j << 9u) + tid) << 1u;
+            const uint k     = scratch[in_pair + p_idx];
+            if (k > k512 && k != 0u) {
+                const uint dst_s = atomicAdd(s_gt_cnt, 1u);
+                s_hist[1024u + dst_s] = k;
+                s_hist[1536u + dst_s] = scratch[in_pair + p_idx + 1u];
+            } else if (k == k512 && k != 0u) {
+                my_ties += 1u;
+            }
+        }
+        const uint w_ties = subgroupAdd(my_ties);
+        if (lane == 0u && w_ties > 0u) {
+            atomicAdd(s_tie_tot, w_ties);
+        }
+        barrier();
+
+        const uint gt_cnt = s_gt_cnt;
+        if (gt_cnt < eff_want && s_tie_tot > 0u) {
+            const uint need_ties = eff_want - gt_cnt;
+            uint id_lim = 0xFFFFFFFFu;
+            if (s_tie_tot > need_ties) {
+                if (tid == 0u) {
+                    s_rem_k   = need_ties;
+                    s_id_pref = 0u;
+                }
+                [[dont_unroll]] for (uint ap = 0u; ap < 2u; ++ap) {
+                    s_hist[tid] = 0u;
+                    barrier();
+                    const uint shf  = (ap == 0u) ? 9u : 0u;
+                    const uint msk  = (ap == 0u) ? 0u : 0xFFFFFE00u;
+                    const uint pref = s_id_pref;
+                    [[dont_unroll]] for (uint j = 0u; j < 32u; ++j) {
+                        const uint p_idx = ((j << 9u) + tid) << 1u;
+                        const uint id    = scratch[in_pair + p_idx + 1u];
+                        const bool m     = (scratch[in_pair + p_idx] == k512) && (k512 != 0u) && ((id & msk) == pref);
+                        hist_add_coalesced((id >> shf) & 511u, m);
+                    }
+                    barrier();
+
+                    const uint c0     = s_hist[tid];
+                    const uint w_excl = subgroupExclusiveAdd(c0);
+                    const uint w_tot  = subgroupAdd(c0);
+                    if (lane == 0u) {
+                        s_wave_cnt[wid] = w_tot;
+                    }
+                    barrier();
+                    uint w_base = 0u;
+                    [[unroll]] for (uint w = 0u; w < 8u; ++w) {
+                        if (w < wid) w_base += s_wave_cnt[w];
+                    }
+                    const uint pfx = w_base + w_excl;
+                    const uint rem = s_rem_k;
+                    if (pfx < rem && (pfx + c0) >= rem) {
+                        s_id_pref = pref | (tid << shf);
+                        s_rem_k   = rem - pfx;
+                    }
+                    barrier();
+                }
+                id_lim = s_id_pref;
+            }
+
+            [[dont_unroll]] for (uint j = 0u; j < 32u; ++j) {
+                const uint p_idx = ((j << 9u) + tid) << 1u;
+                const uint id    = scratch[in_pair + p_idx + 1u];
+                if (scratch[in_pair + p_idx] == k512 && k512 != 0u && id <= id_lim) {
+                    const uint dst_s = atomicAdd(s_gt_cnt, 1u);
+                    if (dst_s < eff_want) {
+                        s_hist[1024u + dst_s] = k512;
+                        s_hist[1536u + dst_s] = id;
+                    }
+                }
+            }
+            barrier();
+        }
+
+        [[dont_unroll]] for (uint k = 2u; k <= 512u; k <<= 1u) {
+            [[dont_unroll]] for (uint j = k >> 1u; j > 0u; j >>= 1u) {
+                const uint ixj = tid ^ j;
+                if (ixj > tid) {
+                    const uint ka = s_hist[1024u + tid];
+                    const uint ia = s_hist[1536u + tid];
+                    const uint kb = s_hist[1024u + ixj];
+                    const uint ib = s_hist[1536u + ixj];
+                    const bool a_better     = (ka > kb) || (ka == kb && ia < ib);
+                    const bool want_a_first = ((tid & k) == 0u);
+                    if (a_better != want_a_first) {
+                        s_hist[1024u + tid] = kb;
+                        s_hist[1536u + tid] = ib;
+                        s_hist[1024u + ixj] = ka;
+                        s_hist[1536u + ixj] = ia;
+                    }
+                }
+                barrier();
+            }
+        }
+
+        if (tid < eff_want) {
+            const uint ord = s_hist[1024u + tid];
+            const uint id  = s_hist[1536u + tid];
+            dst_u[out_row + 4u + (tid << 1u)]      = ord_to_float_u32(ord);
+            dst_u[out_row + 4u + (tid << 1u) + 1u] = id;
+        }
+        if (tid >= eff_want && tid < want_unpen) {
+            dst_u[out_row + 4u + (tid << 1u)]      = 0xFF800000u;
+            dst_u[out_row + 4u + (tid << 1u) + 1u] = 0u;
+        }
+    }
+
+    if (tid < n_pen) {
+        const uint pid  = s_pen_list[tid];
+        const uint slot = want_unpen + tid;
+        const uint raw  = (pid < p.n_vocab) ? floatBitsToUint(src[row_base + pid]) : 0xFF800000u;
+        dst_u[out_row + 4u + (slot << 1u)]      = raw;
+        dst_u[out_row + 4u + (slot << 1u) + 1u] = pid;
+    }
+    if (tid == 0u) {
+        dst_u[out_row + 0u] = 0x5134534Bu; // kDualQ4skMagic0 ("Q4SK")
+        dst_u[out_row + 1u] = 0x4B533451u; // kDualQ4skMagic1 ("KS4Q")
+        dst_u[out_row + 2u] = p.n_vocab;
+        dst_u[out_row + 3u] = want_unpen + n_pen;
+    }
+}

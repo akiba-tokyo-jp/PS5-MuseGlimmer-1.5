@@ -19,6 +19,7 @@
 #extension GL_KHR_shader_subgroup_ballot : require
 #extension GL_KHR_shader_subgroup_shuffle : require
 #extension GL_KHR_shader_subgroup_vote : require
+#extension GL_KHR_shader_subgroup_clustered : require
 
 struct block_q8_0_u16 {
     float16_t d;
@@ -63,10 +64,16 @@ layout(binding = 3) readonly  buffer MaskBuf  { float16_t      data_m[];   };
 layout(binding = 4)           buffer SplitBuf { vec4           split_v4[]; };
 layout(binding = 5) writeonly buffer DstBuf   { vec4           data_d4[];  };
 
-shared vec4  sh_kv[16][32];       // 8,192 B: reused for 16 dequantized K[128] then 16 dequantized V[128]
-shared uvec2 sh_q_hi[16][2][32];  // 8,192 B: tokens 3..4 pre-scaled Q in packed FP16x2 (16.33 KiB total LDS -> 3 WGs/WGP!)
-shared float sh_mask[5][16];      //   320 B: coalesced 16-wide F16->F32 masks for 5 tokens x 16 KV positions
-shared uint  sh_valid_bits;       //     4 B: 16-bit mask of unmasked KV columns in [pos0 .. pos0 + 15]
+#ifndef TILE_Q
+#define TILE_Q 5
+#endif
+#define N_Q_REG 3
+#define N_Q_LDS (TILE_Q - N_Q_REG)
+
+shared vec4  sh_kv[16][32];          // 8,192 B: reused for 16 dequantized K[128] then 16 dequantized V[128]
+shared uvec2 sh_q_hi[16][N_Q_LDS][32]; // 8,192 B (TILE_Q=5) or 24,576 B (TILE_Q=8 -> 32.5 KiB total LDS, 2 WGs/WGP!)
+shared float sh_mask[TILE_Q][16];    //   320..512 B: coalesced 16-wide F16->F32 masks for TILE_Q tokens x 16 KV positions
+shared uint  sh_valid_bits;          //     4 B: 16-bit mask of unmasked KV columns in [pos0 .. pos0 + 15]
 
 uvec2 pack_q_hi(const vec4 qv) {
     return uvec2(packHalf2x16(qv.xy), packHalf2x16(qv.zw));
@@ -77,19 +84,27 @@ vec4 unpack_q_hi(const uvec2 u) {
 }
 
 float reduce16_sum(float v) {
+#if TILE_Q <= 5
     v += subgroupShuffleXor(v, 1u);
     v += subgroupShuffleXor(v, 2u);
     v += subgroupShuffleXor(v, 4u);
     v += subgroupShuffleXor(v, 8u);
     return v;
+#else
+    return subgroupClusteredAdd(v, 16u);
+#endif
 }
 
 float reduce16_max(float v) {
+#if TILE_Q <= 5
     v = max(v, subgroupShuffleXor(v, 1u));
     v = max(v, subgroupShuffleXor(v, 2u));
     v = max(v, subgroupShuffleXor(v, 4u));
     v = max(v, subgroupShuffleXor(v, 8u));
     return v;
+#else
+    return subgroupClusteredMax(v, 16u);
+#endif
 }
 
 void store_vec4_out(const uint db_v4, const uint dv0, const uint dv1, const vec4 o0, const vec4 o1) {
@@ -109,6 +124,7 @@ void main() {
     const uint dv0      = (ib << 3u) + in4;    // vec4 index 0..31 for lo half [ib*32 + 4*in4]
     const uint dv1      = dv0 + 4u;            // vec4 index 0..31 for hi half [ib*32 + 16 + 4*in4]
 
+#if TILE_Q <= 5
     // -------------------------------------------------------------------------
     // mode 1: Zero-barrier 16-subwave Split-K online-softmax merge ({2, n_tok, 1})
     // -------------------------------------------------------------------------
@@ -144,30 +160,37 @@ void main() {
         store_vec4_out(db_v4, dv0, dv1, g_acc0 * inv_l, g_acc1 * inv_l);
         return;
     }
+#endif
 
     // -------------------------------------------------------------------------
-    // mode 0: Bc=16 Tiled 4-Wave64 (16 GQA heads x 2..5 tokens) Single-Scan Split-K ({split_k, 2, n_ttiles})
+    // mode 0: Bc=16 Tiled 4-Wave64 (16 GQA heads x 2..TILE_Q tokens) Single-Scan Split-K ({split_k, 2, n_ttiles})
     // -------------------------------------------------------------------------
     const uint split_idx = gl_WorkGroupID.x;
     const uint kv_head   = gl_WorkGroupID.y;
-    const uint tok_base  = gl_WorkGroupID.z * 5u;
+    const uint tok_base  = gl_WorkGroupID.z * uint(TILE_Q);
     if (split_idx >= p.split_k || kv_head >= 2u || tok_base >= p.n_tok) {
         return;
     }
-    const uint tile_toks = min(5u, p.n_tok - tok_base);
+    const uint tile_toks = min(uint(TILE_Q), p.n_tok - tok_base);
     const uint qh        = kv_head * 16u + g16;
 
-    vec4  q_lo0[3];
-    vec4  q_lo1[3];
-    vec4  acc0[5];
-    vec4  acc1[5];
-    float m_max[5];
-    float l_sum[5];
-    [[unroll]] for (uint t = 0u; t < 5u; ++t) {
+#if N_Q_REG > 0
+    vec4  q_lo0[N_Q_REG];
+    vec4  q_lo1[N_Q_REG];
+#endif
+    vec4  acc0[TILE_Q];
+    vec4  acc1[TILE_Q];
+    float m_max[TILE_Q];
+    float l_sum[TILE_Q];
+    [[unroll]] for (uint t = 0u; t < uint(TILE_Q); ++t) {
         acc0[t]  = vec4(0.0f);
         acc1[t]  = vec4(0.0f);
         m_max[t] = -1.0e30f;
         l_sum[t] = 0.0f;
+    }
+#if N_Q_REG > 0
+#if TILE_Q <= 5
+    [[unroll]] for (uint t = 0u; t < uint(TILE_Q); ++t) {
         vec4 qv0 = vec4(0.0f);
         vec4 qv1 = vec4(0.0f);
         if (t < tile_toks) {
@@ -175,14 +198,49 @@ void main() {
             qv0 = data_q4[qb_v4 + dv0] * p.scale;
             qv1 = data_q4[qb_v4 + dv1] * p.scale;
         }
-        if (t < 3u) {
+        if (t < uint(N_Q_REG)) {
             q_lo0[t] = qv0;
             q_lo1[t] = qv1;
         } else {
-            sh_q_hi[g16][t - 3u][l16]       = pack_q_hi(qv0);
-            sh_q_hi[g16][t - 3u][16u + l16] = pack_q_hi(qv1);
+            sh_q_hi[g16][t - uint(N_Q_REG)][l16]       = pack_q_hi(qv0);
+            sh_q_hi[g16][t - uint(N_Q_REG)][16u + l16] = pack_q_hi(qv1);
         }
     }
+#else
+    [[unroll]] for (uint t = 0u; t < uint(N_Q_REG); ++t) {
+        vec4 qv0 = vec4(0.0f), qv1 = vec4(0.0f);
+        if (t < tile_toks) {
+            const uint qb_v4 = (p.q_off_f32 + (tok_base + t) * p.nbq1_f32 + qh * p.nbq2_f32) >> 2u;
+            qv0 = data_q4[qb_v4 + dv0] * p.scale;
+            qv1 = data_q4[qb_v4 + dv1] * p.scale;
+        }
+        q_lo0[t] = qv0;
+        q_lo1[t] = qv1;
+    }
+    [[dont_unroll]] for (uint t = uint(N_Q_REG); t < uint(TILE_Q); ++t) {
+        vec4 qv0 = vec4(0.0f), qv1 = vec4(0.0f);
+        if (t < tile_toks) {
+            const uint qb_v4 = (p.q_off_f32 + (tok_base + t) * p.nbq1_f32 + qh * p.nbq2_f32) >> 2u;
+            qv0 = data_q4[qb_v4 + dv0] * p.scale;
+            qv1 = data_q4[qb_v4 + dv1] * p.scale;
+        }
+        sh_q_hi[g16][t - uint(N_Q_REG)][l16]       = pack_q_hi(qv0);
+        sh_q_hi[g16][t - uint(N_Q_REG)][16u + l16] = pack_q_hi(qv1);
+    }
+#endif
+#else
+    [[dont_unroll]] for (uint t = 0u; t < uint(TILE_Q); ++t) {
+        vec4 qv0 = vec4(0.0f);
+        vec4 qv1 = vec4(0.0f);
+        if (t < tile_toks) {
+            const uint qb_v4 = (p.q_off_f32 + (tok_base + t) * p.nbq1_f32 + qh * p.nbq2_f32) >> 2u;
+            qv0 = data_q4[qb_v4 + dv0] * p.scale;
+            qv1 = data_q4[qb_v4 + dv1] * p.scale;
+        }
+        sh_q_hi[g16][t][l16]       = pack_q_hi(qv0);
+        sh_q_hi[g16][t][16u + l16] = pack_q_hi(qv1);
+    }
+#endif
     barrier();
 
     const uint start_kv = split_idx * p.split_kv;
@@ -232,9 +290,9 @@ void main() {
         }
         barrier();
 
-        // 3. Score 16 keys (lane l16 holds score for key s = l16 -> 0 B score LDS) + 16-lane parallel block softmax (100% unrolled, 0 spill!)
-        float my_sc[5];
-        [[unroll]] for (uint t = 0u; t < 5u; ++t) {
+        // 3. Score 16 keys (lane l16 holds score for key s = l16 -> 0 B score LDS) + 16-lane parallel block softmax
+        float my_sc[TILE_Q];
+        [[unroll]] for (uint t = 0u; t < uint(TILE_Q); ++t) {
             my_sc[t] = -1.0e34f;
         }
         uint vm = valid_bits;
@@ -243,24 +301,43 @@ void main() {
             vm &= (vm - 1u);
             const vec4 kp0 = sh_kv[s][l16];
             const vec4 kp1 = sh_kv[s][16u + l16];
-            [[unroll]] for (uint t = 0u; t < 3u; ++t) {
+#if N_Q_REG > 0
+            [[unroll]] for (uint t = 0u; t < uint(N_Q_REG); ++t) {
                 if (t < tile_toks && sh_mask[t][s] > -1.0e30f) {
                     const float dp = reduce16_sum(dot(q_lo0[t], kp0) + dot(q_lo1[t], kp1));
                     if (l16 == s) my_sc[t] = dp + sh_mask[t][s];
                 }
             }
-            [[unroll]] for (uint t = 3u; t < 5u; ++t) {
+#if TILE_Q <= 5
+            [[unroll]] for (uint t = uint(N_Q_REG); t < uint(TILE_Q); ++t) {
+#else
+            [[dont_unroll]] for (uint t = uint(N_Q_REG); t < uint(TILE_Q); ++t) {
+#endif
                 if (t < tile_toks && sh_mask[t][s] > -1.0e30f) {
-                    const vec4 qp0 = unpack_q_hi(sh_q_hi[g16][t - 3u][l16]);
-                    const vec4 qp1 = unpack_q_hi(sh_q_hi[g16][t - 3u][16u + l16]);
+                    const vec4 qp0 = unpack_q_hi(sh_q_hi[g16][t - uint(N_Q_REG)][l16]);
+                    const vec4 qp1 = unpack_q_hi(sh_q_hi[g16][t - uint(N_Q_REG)][16u + l16]);
                     const float dp = reduce16_sum(dot(qp0, kp0) + dot(qp1, kp1));
                     if (l16 == s) my_sc[t] = dp + sh_mask[t][s];
                 }
             }
+#else
+            [[dont_unroll]] for (uint t = 0u; t < uint(TILE_Q); ++t) {
+                if (t < tile_toks && sh_mask[t][s] > -1.0e30f) {
+                    const vec4 qp0 = unpack_q_hi(sh_q_hi[g16][t][l16]);
+                    const vec4 qp1 = unpack_q_hi(sh_q_hi[g16][t][16u + l16]);
+                    const float dp = reduce16_sum(dot(qp0, kp0) + dot(qp1, kp1));
+                    if (l16 == s) my_sc[t] = dp + sh_mask[t][s];
+                }
+            }
+#endif
         }
 
-        float my_beta[5];
-        [[unroll]] for (uint t = 0u; t < 5u; ++t) {
+        float my_beta[TILE_Q];
+#if TILE_Q <= 5
+        [[unroll]] for (uint t = 0u; t < uint(TILE_Q); ++t) {
+#else
+        [[dont_unroll]] for (uint t = 0u; t < uint(TILE_Q); ++t) {
+#endif
             my_beta[t] = 0.0f;
             if (t < tile_toks) {
                 const float bmax  = reduce16_max(my_sc[t]);
@@ -296,7 +373,7 @@ void main() {
             const vec4 vp0 = sh_kv[s][l16];
             const vec4 vp1 = sh_kv[s][16u + l16];
             const uint src_lane = sub_base | s;
-            [[unroll]] for (uint t = 0u; t < 5u; ++t) {
+            [[unroll]] for (uint t = 0u; t < uint(TILE_Q); ++t) {
                 if (t < tile_toks) {
                     const float beta = subgroupShuffle(my_beta[t], src_lane);
                     acc0[t] = fma(vp0, vec4(beta), acc0[t]);
@@ -307,7 +384,7 @@ void main() {
         barrier();
     }
 
-    [[unroll]] for (uint t = 0u; t < 5u; ++t) {
+    [[unroll]] for (uint t = 0u; t < uint(TILE_Q); ++t) {
         if (t < tile_toks) {
             const uint gtok = tok_base + t;
             if (p.split_k <= 1u) {

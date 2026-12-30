@@ -50,7 +50,9 @@ class Glimmer15Phase5FusionAndSpeculativeTest(unittest.TestCase):
             self.assertTrue(hdr.is_file())
             hdr_txt = hdr.read_text(encoding="utf-8")
             spv_files = sorted((out_dir / "ps5_gdn_shaders").glob("qwen_ps5_glim_*.spv"))
-            self.assertEqual(len(spv_files), 118)
+            self.assertEqual(len(spv_files), 119)
+            self.assertIn("qwen_ps5_glim_gqa16_fa_c8_spv", hdr_txt)
+            self.assertIn("qwen_ps5_q4sk_extract_spv", hdr_txt)
             for req_sym in (
                 "qwen_ps5_glim_gqa16_fa_spv",
                 "qwen_ps5_glim_gqa16_prefill_fa_spv",

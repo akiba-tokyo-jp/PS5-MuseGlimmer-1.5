@@ -289,22 +289,20 @@ public:
             if (ed < cur.hi && sp < 64) stk[sp++] = { ed, cur.hi };
         }
 
-        // Preserve >= 1,344 MiB free Direct RAM (>= 1,024 MiB OS hard reserve + 320 MiB Prefix KV Cache headroom):
-        //   - Single-PS5 52L (~1,213 MiB free): allocates 0 B (100% untouched).
-        //   - Dual-PS5 28L Head (~3,632 MiB free): mirrors 100% of 1.33 GiB token_embd.weight -> 0 B runtime SSD I/O!
-        //   - Dual-PS5 24L Tail (~2,010 MiB free): mirrors ~666 MiB (~98.7K most frequent BPE rows) + Flexible SetBank fallback!
-        constexpr std::uint64_t kDirectReserveFloor = 1344ull << 20;
+        // Preserve >= 1,760 MiB free Direct RAM on Dual-PS5 Tail partial mirrors (while still mirroring 100% of
+        // 1.33 GiB token_embd.weight on 28L Head where >= 3,150 MiB is free, and 0 B on Single-PS5 52L):
+        constexpr std::uint64_t kFullMirrorReserveFloor    = 1728ull << 20;
+        constexpr std::uint64_t kPartialMirrorReserveFloor = 1824ull << 20;
         constexpr std::uint64_t kGran = 2ull << 20;
-        if (total_avail <= kDirectReserveFloor + (128ull << 20)) return false;
-
-        const std::uint64_t budget = total_avail - kDirectReserveFloor;
         const std::uint64_t full_aligned = ((file_bytes + kGran - 1ull) / kGran) * kGran;
         std::size_t alloc_b = 0;
         std::uint64_t target_b = 0;
-        if (budget >= full_aligned && largest_avail >= full_aligned) {
+        if (total_avail >= full_aligned + kFullMirrorReserveFloor && largest_avail >= full_aligned) {
             alloc_b  = static_cast<std::size_t>(full_aligned);
             target_b = file_bytes;
         } else {
+            if (total_avail <= kPartialMirrorReserveFloor + (128ull << 20)) return false;
+            const std::uint64_t budget = total_avail - kPartialMirrorReserveFloor;
             const std::uint64_t cap = std::min<std::uint64_t>(budget, largest_avail) & ~(kGran - 1ull);
             if (cap < (128ull << 20)) return false;
             alloc_b  = static_cast<std::size_t>(cap);

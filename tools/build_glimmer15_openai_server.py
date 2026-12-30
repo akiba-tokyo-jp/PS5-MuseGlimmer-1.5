@@ -200,7 +200,8 @@ def _patch_muse_glimmer_final_layer_crop(muse_src_text: str) -> str:
         '#include "models.h"\n'
         '#include <cstring>\n'
         'extern "C" bool qwen_app_route_is_decode();\n'
-        'extern "C" bool glimmer15_decode_needs_full_logits() noexcept;\n',
+        'extern "C" bool glimmer15_decode_needs_full_logits() noexcept;\n'
+        'extern "C" bool glimmer15_decode_needs_q4sk_logits() noexcept;\n',
         "glimmer15_muse_extern_decls",
     )
     out = base._require_replace(
@@ -654,7 +655,16 @@ def _patch_muse_glimmer_final_layer_crop(muse_src_text: str) -> str:
         "        cur = ggml_scale(ctx0, cur, hparams.f_logit_scale);\n"
         "    }\n"
         '    cb(cur, "result_output", -1);\n'
-        "    if (qwen_app_route_is_decode() && !glimmer15_decode_needs_full_logits() &&\n"
+        "    if (!glimmer15_decode_needs_full_logits() && glimmer15_decode_needs_q4sk_logits() &&\n"
+        "        n_outputs >= 1 && n_outputs <= 16 &&\n"
+        "        cur->type == GGML_TYPE_F32 && ggml_is_contiguous(cur) && cur->ne[0] >= 1572 && cur->ne[1] == n_outputs) {\n"
+        "        ggml_tensor * sk = ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, 1572, n_outputs);\n"
+        "        sk->op = GGML_OP_UPSCALE;\n"
+        "        sk->op_params[0] = 0;\n"
+        "        sk->src[0] = cur;\n"
+        '        ggml_set_name(sk, "qwen_q4sk_m");\n'
+        "        cur = sk;\n"
+        "    } else if (qwen_app_route_is_decode() && !glimmer15_decode_needs_full_logits() &&\n"
         "        n_tokens <= 16 && n_outputs >= 1 && n_outputs <= 16 &&\n"
         "        cur->type == GGML_TYPE_F32 && ggml_is_contiguous(cur) && cur->ne[0] >= 1028 && cur->ne[1] == n_outputs) {\n"
         "        ggml_tensor * am = ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, 1028, n_outputs);\n"
@@ -2566,6 +2576,7 @@ extern "C" __attribute__((visibility("default"))) bool glimmer15_read_tok_embd_r
         'extern "C" bool qwen_app_route_is_decode();\n'
         'namespace {\n'
         'static std::atomic<bool> g_glimmer15_need_full_logits{false};\n'
+        'static std::atomic<bool> g_glimmer15_need_q4sk_logits{false};\n'
         'static std::atomic<bool> g_glimmer15_invalidate_gf_prev{false};\n'
         'static thread_local int  g_glimmer15_last_graph_is_decode = -1;\n'
         '} // namespace',
@@ -2642,6 +2653,16 @@ extern "C" __attribute__((visibility("default"))) bool glimmer15_read_tok_embd_r
         "    (void)ctx;",
         "    const bool prev = g_glimmer15_need_full_logits.exchange(need_full, std::memory_order_acq_rel);",
         "    if (prev != need_full) {",
+        "        g_glimmer15_invalidate_gf_prev.store(true, std::memory_order_release);",
+        "    }",
+        "}",
+        'extern "C" __attribute__((visibility("default"))) bool glimmer15_decode_needs_q4sk_logits() noexcept {',
+        "    return g_glimmer15_need_q4sk_logits.load(std::memory_order_acquire);",
+        "}",
+        'extern "C" __attribute__((visibility("default"))) void qwen_context_set_q4sk_logits_mode(llama_context * ctx, bool need_q4sk) noexcept {',
+        "    (void)ctx;",
+        "    const bool prev = g_glimmer15_need_q4sk_logits.exchange(need_q4sk, std::memory_order_acq_rel);",
+        "    if (prev != need_q4sk) {",
         "        g_glimmer15_invalidate_gf_prev.store(true, std::memory_order_release);",
         "    }",
         "}",
