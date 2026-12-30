@@ -6625,15 +6625,11 @@ struct PrefixCacheHelper {
                         const std::uint32_t rem_out = max_out - generated;
                         const std::uint32_t rem_ctx = static_cast<std::uint32_t>(n_ctx_live - std::uint32_t(cur_pos));
 
-                        // Mode-aware optimum verified live on Dual-PS5:
-                        // - `temp < 0.25`: B=6/mv=7 streak + pm=0.44 -> 62.5% head_pf hit / 88.9% chain (24/27), ~2.26 tok/step!
-                        // - `temp >= 0.25`: B=4/mv=3 + pm=0.48 -> 39.27 tok/s ALL6_MEAN (43.09 cpp20, 48.20 code, 6.04ms dtail_wait)!
-                        const bool promote_c6_streak =
-                            (sampling.temperature < 0.25f) &&
-                            ((prev_df_acc >= 3u && dual_df_acc_ema >= 0.76f && dual_df_yield_ema >= 2.55f) ||
-                             ((dual_df_acc_ema >= 0.80f) && (dual_df_yield_ema >= 2.70f)));
-                        std::uint32_t auto_bt = promote_c6_streak ? 6u : 4u;
-                        std::uint32_t auto_mv = promote_c6_streak ? 7u : 3u;
+                        // Hardware-verified Dual-PS5 optimum (all-6 sweep):
+                        // - `B=4, mv=3` (`_c4` 2-WG/WGP N_CP=2 coop-LDS): 41.15 tok/s t0 (CONV=36.61, CODE=50.23, JSON=58.5)
+                        //   and 39.27 tok/s t6 (CONV=34.79, CODE=48.22, cpp20=43.08), avoiding the _c5/_c6/_c8 1-WG/WGP cliff!
+                        const std::uint32_t auto_bt = 4u;
+                        const std::uint32_t auto_mv = 3u;
                         float         auto_pm = (sampling.temperature >= 0.50f)
                             ? 0.48f
                             : ((dual_df_acc_ema < 0.50f) ? 0.48f : 0.44f);
@@ -6656,7 +6652,7 @@ struct PrefixCacheHelper {
                             dual_wire_flg | ((streak_pf_eligible || pf_ready_next) ? 0u : glimmer15_dual::kDualWireMetaDisableHeadPf);
                         const std::uint32_t ov_bt_cap_d = ((cur_bt_d & 0x1Fu) | step_wire_flg) | ((cur_mv_d & 0x3Fu) << 8u);
 
-                        const std::uint32_t c6_draft_cap = std::max<std::uint32_t>(cur_mv_d, (ov_mv_cap_d == 0u) ? 15u : cur_mv_d);
+                        const std::uint32_t c6_draft_cap = cur_mv_d;
                         const std::uint32_t max_draft_dual = (spec_allowed_now && rem_out > 1u && rem_ctx > 1u)
                             ? std::min<std::uint32_t>({15u, c6_draft_cap, rem_out - 1u, rem_ctx - 1u})
                             : 0u;
@@ -10561,15 +10557,10 @@ struct PrefixCacheHelper {
             const std::uint32_t rem_out = max_out[si] - slots[si]->generated_tokens;
             const std::uint32_t rem_ctx = n_ctx_live - static_cast<std::uint32_t>(cur_pos[si]);
 
-            const bool promote_c6 =
-                ((prev_df_acc[si] >= 3u && df_acc_ema[si] >= 0.76f && df_yld_ema[si] >= 2.55f) ||
-                 (df_acc_ema[si] >= 0.80f && df_yld_ema[si] >= 2.70f));
-            const std::uint32_t auto_bt = promote_c6 ? 6u : 4u;
-            const std::uint32_t auto_mv = promote_c6
-                ? ((slots[si]->sampling.temperature >= 0.25f) ? 5u : 7u)
-                : 3u;
+            const std::uint32_t auto_bt = 4u;
+            const std::uint32_t auto_mv = 3u;
             const float auto_pm = (slots[si]->sampling.temperature >= 0.50f)
-                ? 0.46f
+                ? 0.48f
                 : ((df_acc_ema[si] < 0.50f) ? 0.48f : 0.44f);
             const std::uint32_t cur_bt = (slots[si]->dflash2_block_tokens >= 2u && slots[si]->dflash2_block_tokens <= 16u)
                 ? slots[si]->dflash2_block_tokens : auto_bt;
@@ -10580,7 +10571,7 @@ struct PrefixCacheHelper {
             pr.bt_mv_wire = (cur_bt & 0x1Fu) | ((cur_mv & 0x3Fu) << 8u);
 
             const std::uint32_t max_draft = (spec_ok && rem_out > 1u && rem_ctx > 1u)
-                ? std::min<std::uint32_t>({ 15u, std::max<std::uint32_t>(cur_mv, 15u), rem_out - 1u, rem_ctx - 1u })
+                ? std::min<std::uint32_t>({ 15u, cur_mv, rem_out - 1u, rem_ctx - 1u })
                 : 0u;
 
             if (pr.use_stoch && sampler_ctrl[si].has_forced_token() && rem_out > 1u && rem_ctx > 1u) {

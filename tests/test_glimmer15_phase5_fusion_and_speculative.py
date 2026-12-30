@@ -203,7 +203,9 @@ class Glimmer15Phase5FusionAndSpeculativeTest(unittest.TestCase):
         self.assertIn("kDf2FlagStochWideTree", df2_text)
         self.assertIn("min_path_mgn >= 1.25f", tail_text)
         self.assertIn("min_path_mgn >= 0.35f", tail_text)
-        self.assertIn("promote_c6_streak", optim_text)
+        self.assertIn("const std::uint32_t auto_bt = 4u;", optim_text)
+        self.assertIn("const std::uint32_t auto_mv = 3u;", optim_text)
+        self.assertIn("const std::uint32_t c6_draft_cap = cur_mv_d;", optim_text)
 
         # Plan 3 & 6: GBNF speculative tree verification + in-band FCOL full-logits fallback + response_format GBNF + auto effort
         self.assertIn("kDualStochFetchColMagic", dual_text)
