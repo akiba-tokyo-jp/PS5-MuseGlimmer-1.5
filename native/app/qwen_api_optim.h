@@ -157,6 +157,13 @@ extern "C" void qwen_glim_dflash2_run_idle_lookahead(
 extern "C" void qwen_glim_dflash2_run_idle_head_prefetch(
     std::int32_t, std::int32_t, std::uint32_t, const std::int32_t *,
     std::uint32_t, float, std::int32_t *) noexcept __attribute__((weak));
+extern "C" void qwen_glim_dflash2_inject_and_run_idle_head_prefetch(
+    std::int32_t, std::uint32_t, const float *, const std::uint32_t *,
+    std::int32_t, std::int32_t, std::uint32_t, const std::int32_t *,
+    std::uint32_t, float, std::int32_t *) noexcept __attribute__((weak));
+extern "C" void qwen_glim_dflash2_run_idle_pass_c(
+    std::int32_t, std::int32_t, std::uint32_t, const std::int32_t *,
+    std::uint32_t, float) noexcept __attribute__((weak));
 extern "C" void qwen_glim_dflash2_idle_la_stats(std::uint64_t *) noexcept __attribute__((weak));
 extern "C" std::size_t qwen_glim_dflash2_export_kv_snapshot(std::uint8_t *, std::size_t) noexcept __attribute__((weak));
 extern "C" bool qwen_glim_dflash2_import_kv_snapshot(const std::uint8_t *, std::size_t) noexcept __attribute__((weak));
@@ -5272,21 +5279,52 @@ struct PrefixCacheHelper {
                 }
                 std::size_t raw_count = std::min<std::size_t>(engine.prefill_tokens_, step_limit);
 #if defined(GLIMMER15_NATIVE_TITLE) && QWEN_HAS_GLIMMER15_DUAL_PIPELINE && defined(__ELF__)
-                // Item 3: 128-Tile-Aligned Short-Prompt Micro-Pipeline (129..384 tok -> 128-tok single-tile overlapping stages;
-                // 385..512 tok -> 256+rest) + Full 512-Token Single-Pass 128x128 FP16 GEMM Body (256-tok kickoff -> 512-tok body)!
+                // Item 3: Sweep-Exact Multi-Regime 2-Console Prefill Pipeline:
+                // - 33..48 & 65..80 tokens: split off <= 16-tok `multi_c4` tail (`32+(1..16)` / `64+(1..16)`) for 2-console overlap!
+                // - 81..384 tokens: unpadded 128-tile `128x128` FP16 Cooperative GEMM pipeline (zero extra 6.7 GiB weight sweeps!).
+                // - 385..512 tokens: fast 128-tok kickoff (starting Tail 335 ms earlier!) -> 256-tok body -> 128-tok drain!
+                // - 513..1024 tokens: 2-stage 256-tok kickoff -> 512-tok body -> 256/128 drain!
+                // - > 1024 tokens: 128 -> 256 -> 512 ramp-up -> 512-tok FP16 GEMM body (379.3 tok/s) -> 256 -> 128 drain taper!
                 if (dual_head_ != nullptr) {
                     const std::size_t total_new = prompt_len - cur_pos;
                     const std::size_t rem_to_end = prompt_len - i;
                     std::size_t dual_pf_cap = engine.prefill_tokens_;
-                    if (total_new <= 384u) {
+                    if (!kv1m_paged_prefill && total_new <= 48u) {
+                        dual_pf_cap = 32u;
+                    } else if (!kv1m_paged_prefill && total_new <= 80u) {
+                        dual_pf_cap = 64u;
+                    } else if (total_new <= 384u) {
                         dual_pf_cap = 128u;
-                    } else if (i == cur_pos) {
-                        dual_pf_cap = 256u;
-                    } else if (rem_to_end <= 512u && rem_to_end > 256u) {
-                        // Taper final drain step to <= 256 tokens so exposed Tail drain after Head completion stays ~0.34 s!
-                        dual_pf_cap = 256u;
-                    } else if (rem_to_end <= 1024u && rem_to_end > 512u) {
-                        dual_pf_cap = std::min<std::size_t>(dual_pf_cap, 512u);
+                    } else if (total_new <= 512u) {
+                        if (i == cur_pos) {
+                            dual_pf_cap = 128u;
+                        } else if (rem_to_end <= 256u && rem_to_end > 128u) {
+                            dual_pf_cap = 128u;
+                        } else {
+                            dual_pf_cap = 256u;
+                        }
+                    } else if (total_new <= 1024u) {
+                        if (i == cur_pos) {
+                            dual_pf_cap = 256u;
+                        } else if (rem_to_end <= 256u && rem_to_end > 128u) {
+                            dual_pf_cap = 128u;
+                        } else if (rem_to_end <= 512u && rem_to_end > 256u) {
+                            dual_pf_cap = 256u;
+                        } else {
+                            dual_pf_cap = std::min<std::size_t>(dual_pf_cap, 512u);
+                        }
+                    } else {
+                        if (i == cur_pos) {
+                            dual_pf_cap = 128u;
+                        } else if (i == cur_pos + 128u && rem_to_end > 512u) {
+                            dual_pf_cap = 256u;
+                        } else if (rem_to_end <= 256u && rem_to_end > 128u) {
+                            dual_pf_cap = 128u;
+                        } else if (rem_to_end <= 512u && rem_to_end > 256u) {
+                            dual_pf_cap = 256u;
+                        } else if (rem_to_end <= 1024u && rem_to_end > 512u) {
+                            dual_pf_cap = std::min<std::size_t>(dual_pf_cap, 512u);
+                        }
                     }
                     if (raw_count > dual_pf_cap) {
                         raw_count = dual_pf_cap;
@@ -6573,18 +6611,18 @@ struct PrefixCacheHelper {
                         const float         cur_pm_d = (dflash2_p_min_override >= 0.0f && dflash2_p_min_override <= 0.95f)
                             ? dflash2_p_min_override
                             : auto_pm;
-                        // Streak-gated Head 28-Layer Speculative Pipeline Prefetch:
-                        // Activate idle Pass-B + Head 28L precomputation ONLY during verified high-acceptance streaks
-                        // (eliminating choppy-prose misses & low-yield 2-col replacements while surfing 50-70 tok/s chains!).
+                        // Continuous Tail Pass-B + Calibrated Two-Tier Head 28-Layer Speculative Pipeline Prefetch:
+                        // Tail ALWAYS computes Pass-B in its free ~25.5 ms idle window (serving both 0.00 ms `idle_la` and `head_pf`),
+                        // while Head runs 28L speculative prefetch on (a) ultra-confident `kDualPfHighConfBit` step-1 streak ignition,
+                        // (b) active high-acceptance streaks (`streak_pf_eligible`), or (c) `used_head_prefetch` / `suffix_pf_avail` chains!
                         const bool streak_pf_eligible =
                             !disable_head_spec_pf &&
                             ((sampling.temperature < 0.25f)
-                                ? ((prev_df_acc >= 2u && dual_df_acc_ema >= 0.70f) ||
-                                   (dual_df_acc_ema >= 0.76f && dual_df_yield_ema >= 2.45f))
-                                : ((prev_df_acc >= 2u && dual_df_acc_ema >= 0.58f) ||
-                                   (dual_df_acc_ema >= 0.68f)));
-                        const std::uint32_t step_wire_flg =
-                            dual_wire_flg | ((streak_pf_eligible || pf_ready_next) ? 0u : glimmer15_dual::kDualWireMetaDisableHeadPf);
+                                ? ((prev_df_acc >= 2u && dual_df_acc_ema >= 0.64f) ||
+                                   (dual_df_acc_ema >= 0.72f && dual_df_yield_ema >= 2.30f))
+                                : ((prev_df_acc >= 2u && dual_df_acc_ema >= 0.56f) ||
+                                   (dual_df_acc_ema >= 0.66f)));
+                        const std::uint32_t step_wire_flg = dual_wire_flg;
                         const std::uint32_t ov_bt_cap_d = ((cur_bt_d & 0x1Fu) | step_wire_flg) | (cur_mv_d << 8u);
 
                         const std::uint32_t c6_draft_cap = std::max<std::uint32_t>(cur_mv_d, (ov_mv_cap_d == 0u) ? 5u : cur_mv_d);
@@ -6630,7 +6668,7 @@ struct PrefixCacheHelper {
                                 (!gram_guard.chain || pending_tok != kGlimmerEomTokenId)) {
                                 const auto td_chk = pld.draft_tree_width5(4u, false, /*peek_only=*/true);
                                 if (td_chk.primary_match_len >= 6u && td_chk.primary_disagree == 0u &&
-                                    td_chk.n_a >= 4u && static_cast<std::int32_t>(td_chk.a[0]) != pf_ready_toks[1]) {
+                                    td_chk.n_a >= 4u) {
                                     verbatim_suf_override = true;
                                 }
                             }
@@ -6707,12 +6745,13 @@ struct PrefixCacheHelper {
                         const bool graft_conf_suffix =
                             (td_fast.primary_match_len >= 6u && td_fast.primary_disagree == 0u);
                         const bool miss_fast_suffix =
-                            (td_fast.primary_match_len >= 4u && td_fast.primary_disagree == 0u);
+                            ((td_fast.primary_match_len >= 4u && td_fast.primary_disagree == 0u && td_fast_valid_a >= 3u) ||
+                             (td_fast.primary_match_len >= 5u && td_fast.primary_disagree == 0u && td_fast_valid_a >= 2u));
                         const bool suffix_fast_fire =
                             can_use_df_draft &&
                             ((graft_conf_suffix && td_fast_valid_a >= 4u &&
                               (!dual_head->is_staged_draft_ready_nonblocking() || dual_head->is_staged_from_idle_lookahead())) ||
-                             (miss_fast_suffix && td_fast_valid_a >= 3u &&
+                             (miss_fast_suffix &&
                               !dual_head->is_staged_draft_ready_nonblocking()));
 
                         std::uint32_t eagle_hit_len = 0u;
@@ -7136,7 +7175,6 @@ struct PrefixCacheHelper {
                              td_fast.primary_disagree == 0u && td_fast.n_pf_cont >= 4u);
                         const bool enable_head_spec_pf =
                             !disable_head_spec_pf &&
-                            (used_head_prefetch || streak_pf_eligible || suffix_pf_avail) &&
                             (spec_mode >= 2u) &&
                             dual_head->dflash2_enabled() &&
                             !cur_full_logits_mode &&
@@ -7148,7 +7186,7 @@ struct PrefixCacheHelper {
                             if (head_eagle_active) {
                                 on_tail_inflight_eagle();
                             }
-                            if (!enable_head_spec_pf || (n_cols < 3u && !used_head_prefetch && !prev_df_full)) {
+                            if (!enable_head_spec_pf || (n_cols < 2u && !used_head_prefetch && !prev_df_full)) {
                                 if (!used_head_prefetch) {
                                     std::uint32_t drop_a = 0u, drop_c = 0u;
                                     std::int32_t  drop_t[4]{};
@@ -7156,11 +7194,12 @@ struct PrefixCacheHelper {
                                 }
                                 return;
                             }
-                            std::uint32_t cand_acc     = 0u;
-                            std::uint32_t cand_cols    = 0u;
-                            bool          cand_dual2x2 = false;
-                            bool          is_chain     = false;
-                            bool          is_suf_pf    = false;
+                            std::uint32_t cand_acc       = 0u;
+                            std::uint32_t cand_cols      = 0u;
+                            bool          cand_dual2x2   = false;
+                            bool          cand_high_conf = false;
+                            bool          is_chain       = false;
+                            bool          is_suf_pf      = false;
                             std::int32_t  cand_toks[4]{};
                             if (used_head_prefetch) {
                                 if (!dual_head->consume_drained_dtail_for_chain_unlocked(
@@ -7174,9 +7213,11 @@ struct PrefixCacheHelper {
                                         &cand_dual2x2)) {
                                     return;
                                 }
-                                is_chain = true;
+                                is_chain       = true;
+                                cand_high_conf = true;
                             } else if (drafted_by_dflash2 || suffix_pf_avail) {
-                                if (!dual_head->consume_last_prefetch_hint(&cand_acc, &cand_cols, cand_toks, &cand_dual2x2)) {
+                                if (!dual_head->consume_last_prefetch_hint(
+                                        &cand_acc, &cand_cols, cand_toks, &cand_dual2x2, &cand_high_conf)) {
                                     return;
                                 }
                                 is_suf_pf = (!drafted_by_dflash2 && suffix_pf_avail);
@@ -7194,9 +7235,10 @@ struct PrefixCacheHelper {
                                 return;
                             }
 
-                            // Plan 1A: Dual-Root 2x2 Multi-Branch Prefetch (`[b1, a_d0]` + `[b2, b2_d0]` in ONE `_c4` pass,
-                            // supporting BOTH linear steps [seq 1 + seq 2] AND 2-seq tree steps [seq 0 + seq 2 when m_c == 0]!)
-                            if (cand_dual2x2 && cand_cols == 4u && use_stoch_spec) {
+                            const bool allow_multi_seq_pf = use_stoch_spec || !dual_head->is_strict_fp16_determinism();
+                            // Plan 1A: Greedy & Stochastic Dual-Root 2x2 Multi-Branch Prefetch (`[b1, a_d0]` + `[b2, b2_d0]` in ONE `_c4` pass).
+                            // Automatically disables non-seq0 branches when `ps5_strict_determinism` is requested!
+                            if (cand_dual2x2 && cand_cols == 4u && allow_multi_seq_pf) {
                                 auto tok_ok = [&](std::int32_t t) noexcept -> bool {
                                     return t >= 0 && t < n_vocab &&
                                            !llama_vocab_is_eog(engine.vocabulary_, static_cast<llama_token>(t)) &&
@@ -7296,8 +7338,9 @@ struct PrefixCacheHelper {
                                    (!gram_guard.chain || cand_toks[valid_cols] != kGlimmerEomTokenId)) {
                                 ++valid_cols;
                             }
-                            const std::uint32_t min_valid_pf_cols = (sampling.temperature < 0.25f) ? 3u : 2u;
-                            if (valid_cols < min_valid_pf_cols || (valid_cols == 2u && n_cols < 3u && !used_head_prefetch)) {
+                            const std::uint32_t min_valid_pf_cols =
+                                (!allow_multi_seq_pf && !is_chain) ? 3u : 2u;
+                            if (valid_cols < min_valid_pf_cols) {
                                 return;
                             }
                             if (std::uint64_t(pf_pos_base) + valid_cols > n_ctx_live) {
@@ -7306,9 +7349,9 @@ struct PrefixCacheHelper {
                             llama_seq_id pf_seq = -1;
                             if (!use_tree_step && cand_acc == m_a) {
                                 pf_seq = 0;
-                            } else if (!use_tree_step && allow_tree_now) {
+                            } else if (allow_multi_seq_pf && !use_tree_step && allow_tree_now) {
                                 pf_seq = 1;
-                            } else if (use_tree_step && m_c == 0u && allow_tree_now) {
+                            } else if (allow_multi_seq_pf && use_tree_step && m_c == 0u && allow_tree_now) {
                                 pf_seq = 2;
                             }
                             if (pf_seq < 0) {
@@ -7435,8 +7478,9 @@ struct PrefixCacheHelper {
                                 ? std::function<void()>(on_tail_inflight_all)
                                 : std::function<void()>(),
                             /*preserve_pending_dtail=*/used_head_prefetch,
-                            /*preserve_pf_hint=*/(!used_head_prefetch && enable_head_spec_pf && (drafted_by_dflash2 || suffix_pf_avail) && (n_cols >= 3u || prev_df_full)),
-                            static_cast<std::int32_t>(pending_tok));
+                            /*preserve_pf_hint=*/(!used_head_prefetch && enable_head_spec_pf && (drafted_by_dflash2 || suffix_pf_avail) && (n_cols >= 2u || prev_df_full)),
+                            static_cast<std::int32_t>(pending_tok),
+                            /*require_high_conf_pf_hint=*/false);
                         if (!rx_logits || rx_stride == 0u) {
                             throw std::runtime_error("Dual-PS5 Tail decode_verify returned null logits");
                         }

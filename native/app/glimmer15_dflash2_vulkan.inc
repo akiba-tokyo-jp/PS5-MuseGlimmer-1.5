@@ -199,9 +199,12 @@ struct GlimmerDFlash2VkState {
     uint32_t sl_evict_cursor  = 0u;
     uint32_t sl_active_groups = kGlimmerEagleStaticShortlistGroups;
 
-    float   last_sync_full_mass    = 0.0f;
-    int32_t last_sync_root_alt_tok = -1;
-    float   last_sync_root_alt_p   = 0.0f;
+    float    last_sync_full_mass    = 0.0f;
+    int32_t  last_sync_root_alt_tok = -1;
+    float    last_sync_root_alt_p   = 0.0f;
+    uint32_t last_sync_alt_step     = 0u;
+    int32_t  last_sync_alt_tok      = -1;
+    float    last_sync_alt_reach    = 0.0f;
 
     struct Df2SavedLattice {
         bool     valid = false;
@@ -3688,6 +3691,23 @@ static uint32_t qwen_glim_dflash2_draft_block_impl(
         df.last_sync_root_alt_tok = -1;
         df.last_sync_root_alt_p   = 0.0f;
     }
+    df.last_sync_alt_step  = 0u;
+    df.last_sync_alt_tok   = -1;
+    df.last_sync_alt_reach = 0.0f;
+    for (uint32_t k = 0u; k < n_a && k < 6u; ++k) {
+        const int32_t alt_t = step_alt_tok[k];
+        const float   alt_p = step_alt_p[k];
+        if (alt_t < 0 || alt_p < 0.20f) continue;
+        if (n_b > 0u && split_b == k && alt_t == out_draft_ids[10]) continue;
+        if (n_c > 0u && split_c == k && alt_t == out_draft_ids[16]) continue;
+        const float pref_r = (k == 0u) ? 1.0f : std::pow(std::max<float>(1e-4f, a_mass[k - 1u]), 0.72f);
+        const float div_reach = pref_r * alt_p;
+        if (div_reach > df.last_sync_alt_reach) {
+            df.last_sync_alt_step  = k;
+            df.last_sync_alt_tok   = alt_t;
+            df.last_sync_alt_reach = div_reach;
+        }
+    }
 
     if (emit_prefetch24 && n_a >= 1u && K >= 3u) {
         auto eval_pf_rollout = [&](uint32_t bonus_step, int32_t bonus_tok, float prior_reach,
@@ -3708,7 +3728,7 @@ static uint32_t qwen_glim_dflash2_draft_block_impl(
                     break;
                 }
                 const uint32_t rel = out_cols - 1u;
-                const float min_dp = (rel == 0u) ? 0.20f : ((rel == 1u) ? 0.25f : 0.30f);
+                const float min_dp = (rel == 0u) ? 0.20f : ((rel == 1u) ? 0.24f : 0.28f);
                 if (d1 < 0 || dp1 < min_dp) {
                     break;
                 }
@@ -3716,11 +3736,11 @@ static uint32_t qwen_glim_dflash2_draft_block_impl(
                 cur_r *= dp1;
                 exp_d += cur_r;
             }
-            const uint32_t min_roll_cols = stoch_wide_tree ? 2u : 3u;
+            const uint32_t min_roll_cols = 2u;
             if (out_cols < min_roll_cols) {
                 return false;
             }
-            if (out_cols == 2u && prior_reach < 0.34f) {
+            if (out_cols == 2u && prior_reach < (stoch_wide_tree ? 0.33f : 0.30f)) {
                 return false;
             }
             out_score = prior_reach * (1.0f + 0.45f * exp_d);
@@ -3734,26 +3754,27 @@ static uint32_t qwen_glim_dflash2_draft_block_impl(
         float    best_reach   = 0.0f;
         int32_t  best_toks[4]{};
 
-        // 1. Full Branch-A accept continuation (`target_acc = n_a`) + Dual-Root 2x2 [b1, a_d0, b2, b2_d0]
+        // 1. Full Branch-A accept continuation (`target_acc = n_a`) + Greedy & Stochastic Dual-Root 2x2 [b1, a_d0, b2, b2_d0]
         if ((n_a + 1u) < K) {
             int32_t b1 = -1, b2 = -1, b3 = -1;
             float bp1 = 0.0f, bp2 = 0.0f, bp3 = 0.0f;
-            if (eval_step_top3(n_a, a_buf[n_a - 1u], b1, bp1, b2, bp2, b3, bp3) && b1 >= 0 && bp1 >= 0.24f) {
+            if (eval_step_top3(n_a, a_buf[n_a - 1u], b1, bp1, b2, bp2, b3, bp3) && b1 >= 0 && bp1 >= 0.22f) {
                 const float base_r = std::pow(std::max<float>(1e-4f, a_mass[n_a - 1u]), 0.72f);
                 const float full_reach = base_r * bp1;
                 int32_t c_toks[4]{};
                 uint32_t c_cols = 0u;
                 float c_score = 0.0f;
-                const float min_bp1 = stoch_wide_tree ? 0.28f : 0.30f;
+                const float min_bp1 = stoch_wide_tree ? 0.26f : 0.26f;
                 if (bp1 >= min_bp1 && eval_pf_rollout(n_a, b1, full_reach, c_toks, c_cols, c_score)) {
                     best_acc     = n_a;
                     best_cols    = c_cols;
                     best_dual2x2 = false;
-                    best_score   = c_score + 0.03f; // slight preference for zero-seq_cp seq 0 full-accept!
+                    // Prefer >= 3-col zero-seq_cp linear chains when already confident; let Dual-Root 2x2 beat 2-col or ambiguous roots!
+                    best_score   = c_score + ((c_cols >= 3u && !stoch_wide_tree) ? 0.06f : 0.03f);
                     best_reach   = full_reach;
                     for (uint32_t j = 0u; j < c_cols; ++j) best_toks[j] = c_toks[j];
                 }
-                if (stoch_wide_tree && b2 >= 0 && b2 != b1 && uint32_t(b2) < df.n_vocab && bp2 >= 0.14f) {
+                if (b2 >= 0 && b2 != b1 && uint32_t(b2) < df.n_vocab && bp2 >= 0.12f) {
                     int32_t a_d1 = -1, a_d2 = -1, a_d3 = -1;
                     float a_dp1 = 0.0f, a_dp2 = 0.0f, a_dp3 = 0.0f;
                     int32_t b2_d1 = -1, b2_d2 = -1, b2_d3 = -1;
@@ -3761,12 +3782,12 @@ static uint32_t qwen_glim_dflash2_draft_block_impl(
                     if (eval_step_top3(n_a + 1u, b1, a_d1, a_dp1, a_d2, a_dp2, a_d3, a_dp3) &&
                         a_d1 >= 0 && a_dp1 >= 0.22f &&
                         eval_step_top3(n_a + 1u, b2, b2_d1, b2_dp1, b2_d2, b2_dp2, b2_d3, b2_dp3) &&
-                        b2_d1 >= 0 && b2_dp1 >= 0.24f) {
+                        b2_d1 >= 0 && b2_dp1 >= 0.22f) {
                         const float comb_reach = base_r * (bp1 + bp2);
                         const float dual_score = base_r * (
                             bp1 * (1.0f + 0.45f * a_dp1) +
                             bp2 * (1.0f + 0.45f * b2_dp1)) + 0.02f;
-                        if (comb_reach >= (stoch_wide_tree ? 0.30f : 0.27f) &&
+                        if (comb_reach >= (stoch_wide_tree ? 0.28f : 0.23f) &&
                             dual_score > best_score + 0.015f) {
                             best_acc     = n_a;
                             best_cols    = 4u;
@@ -3787,7 +3808,7 @@ static uint32_t qwen_glim_dflash2_draft_block_impl(
         for (uint32_t k = 0u; k < n_a && (k + 1u) < K; ++k) {
             const int32_t alt_t = step_alt_tok[k];
             const float   alt_p = step_alt_p[k];
-            if (alt_t < 0 || alt_p < 0.22f) continue;
+            if (alt_t < 0 || alt_p < 0.21f) continue;
             if (n_b > 0u && split_b == k && alt_t == out_draft_ids[10]) continue;
             if (n_c > 0u && split_c == k && alt_t == out_draft_ids[16]) continue;
             const float pref_r = (k == 0u) ? 1.0f : std::pow(std::max<float>(1e-4f, a_mass[k - 1u]), 0.72f);
@@ -3806,11 +3827,10 @@ static uint32_t qwen_glim_dflash2_draft_block_impl(
             }
         }
 
-        const uint32_t min_emit_cols = stoch_wide_tree ? 2u : 3u;
         const float min_pf_reach = (best_cols == 2u)
-            ? 0.34f
-            : (stoch_wide_tree ? 0.24f : 0.22f);
-        if (best_cols >= min_emit_cols && best_cols <= 4u && best_reach >= min_pf_reach) {
+            ? (stoch_wide_tree ? 0.32f : 0.30f)
+            : (stoch_wide_tree ? 0.23f : 0.19f);
+        if (best_cols >= 2u && best_cols <= 4u && best_reach >= min_pf_reach) {
             out_draft_ids[18] = static_cast<int32_t>(
                 0x50460000u |
                 (best_dual2x2 ? 0x00001000u : 0u) |
@@ -4566,6 +4586,110 @@ extern "C" __attribute__((visibility("default"))) void qwen_glim_dflash2_stats(u
     out9[8] = g_glim_dflash2.draft_us.load(std::memory_order_relaxed);
 }
 
+static bool qwen_df2_eval_saved_lattice_top3_unlocked(
+    const GlimmerDFlash2VkState::Df2SavedLattice & lat,
+    uint32_t step,
+    int32_t prev,
+    int32_t & id1, float & p1,
+    int32_t & id2, float & p2,
+    int32_t & id3, float & p3) noexcept
+{
+    auto & df = g_glim_dflash2;
+    id1 = -1; id2 = -1; id3 = -1;
+    p1 = 0.0f; p2 = 0.0f; p3 = 0.0f;
+    if (!lat.valid || step >= lat.n_cols || prev < 0 || uint32_t(prev) >= df.n_vocab) return false;
+    const size_t cb_total_bytes = size_t(df.n_vocab) * 256ull * sizeof(uint16_t);
+    alignas(32) uint16_t cb_row_stage[256];
+    alignas(32) float cond[256];
+    const uint32_t * col_top = lat.top16 + step * 32u;
+
+    const float * precomp_row = nullptr;
+    if (lat.has_gpu_pw) {
+        if (step == 0u) {
+            if (prev == lat.last_unmasked_tok) {
+                precomp_row = lat.pw;
+            }
+        } else {
+            const uint32_t * prev_top = lat.top16 + (step - 1u) * 32u;
+            for (uint32_t ps = 0u; ps < 16u; ++ps) {
+                if (prev_top[2u * ps + 1u] == uint32_t(prev)) {
+                    precomp_row = lat.pw + step * 256u + ps * 16u;
+                    break;
+                }
+            }
+        }
+    }
+    if (!precomp_row) {
+        const float * gate = lat.gate + step * 256u;
+        qwen_wc_stream_copy_span(
+            reinterpret_cast<uint8_t *>(cb_row_stage),
+            reinterpret_cast<const uint8_t *>(df.pred_codebook_bf16),
+            size_t(prev) * 256ull * sizeof(uint16_t),
+            256ull * sizeof(uint16_t),
+            cb_total_bytes);
+        qwen_df2_build_cond256(cb_row_stage, gate, cond);
+    }
+
+    float scores[16];
+    int32_t cids[16];
+    uint32_t valid_mask = 0u;
+    int b1 = -1, b2 = -1, b3 = -1;
+    float s1 = -1.0e30f, s2 = -1.0e30f, s3 = -1.0e30f;
+    for (uint32_t k = 0u; k < 16u; ++k) {
+        float unary = 0.0f;
+        std::memcpy(&unary, &col_top[2u * k + 0u], sizeof(float));
+        const uint32_t cid = col_top[2u * k + 1u];
+        if (cid >= df.n_vocab || !std::isfinite(unary)) {
+            scores[k] = -1.0e30f;
+            cids[k]   = -1;
+            continue;
+        }
+        float sc = -1.0e30f;
+        if (precomp_row) {
+            sc = precomp_row[k];
+            if (!std::isfinite(sc)) {
+                scores[k] = -1.0e30f;
+                cids[k]   = -1;
+                continue;
+            }
+        } else {
+            qwen_wc_stream_copy_span(
+                reinterpret_cast<uint8_t *>(cb_row_stage),
+                reinterpret_cast<const uint8_t *>(df.succ_codebook_bf16),
+                size_t(cid) * 256ull * sizeof(uint16_t),
+                256ull * sizeof(uint16_t),
+                cb_total_bytes);
+            sc = unary + qwen_df2_dot256_bf16_f32(cb_row_stage, cond);
+        }
+        valid_mask |= (1u << k);
+        cids[k]   = static_cast<int32_t>(cid);
+        scores[k] = sc;
+        if (sc > s1) {
+            s3 = s2; b3 = b2;
+            s2 = s1; b2 = b1;
+            s1 = sc; b1 = int(k);
+        } else if (sc > s2 && int32_t(cid) != (b1 >= 0 ? cids[b1] : -1)) {
+            s3 = s2; b3 = b2;
+            s2 = sc; b2 = int(k);
+        } else if (sc > s3 && int32_t(cid) != (b1 >= 0 ? cids[b1] : -1) && int32_t(cid) != (b2 >= 0 ? cids[b2] : -1)) {
+            s3 = sc; b3 = int(k);
+        }
+    }
+    if (b1 < 0 || (valid_mask & (1u << uint32_t(b1))) == 0u) return false;
+    float sum_exp = 0.0f;
+    for (uint32_t k = 0u; k < 16u; ++k) {
+        if ((valid_mask & (1u << k)) != 0u) {
+            sum_exp += std::exp(scores[k] - s1);
+        }
+    }
+    if (!(sum_exp > 0.0f)) return false;
+    const float inv_z = 1.0f / sum_exp;
+    id1 = cids[b1]; p1 = inv_z;
+    if (b2 >= 0) { id2 = cids[b2]; p2 = std::exp(s2 - s1) * inv_z; }
+    if (b3 >= 0) { id3 = cids[b3]; p3 = std::exp(s3 - s1) * inv_z; }
+    return true;
+}
+
 static uint32_t qwen_df2_walk_saved_lattice_unlocked(
     const GlimmerDFlash2VkState::Df2SavedLattice & lat,
     uint32_t start_step,
@@ -4574,113 +4698,23 @@ static uint32_t qwen_df2_walk_saved_lattice_unlocked(
     float root_p_min,
     bool allow_tree,
     int32_t * out_tree18,
-    float * out_root_p1) noexcept
+    float * out_root_p1,
+    float * out_full_mass = nullptr) noexcept
 {
     auto & df = g_glim_dflash2;
     if (out_root_p1) *out_root_p1 = 0.0f;
+    if (out_full_mass) *out_full_mass = 0.0f;
     if (!out_tree18 || !lat.valid || start_step >= lat.n_cols || max_tot_draft == 0u ||
         bonus_tok < 0 || uint32_t(bonus_tok) >= df.n_vocab) {
         return 0u;
     }
     std::memset(out_tree18, 0, 18u * sizeof(int32_t));
-    const size_t cb_total_bytes = size_t(df.n_vocab) * 256ull * sizeof(uint16_t);
-    alignas(32) uint16_t cb_row_stage[256];
-    alignas(32) float cond[256];
 
     auto eval_lat_top3 = [&](uint32_t step, int32_t prev,
                              int32_t & id1, float & p1,
                              int32_t & id2, float & p2,
                              int32_t & id3, float & p3) noexcept -> bool {
-        id1 = -1; id2 = -1; id3 = -1;
-        p1 = 0.0f; p2 = 0.0f; p3 = 0.0f;
-        if (step >= lat.n_cols || prev < 0 || uint32_t(prev) >= df.n_vocab) return false;
-        const uint32_t * col_top = lat.top16 + step * 32u;
-
-        const float * precomp_row = nullptr;
-        if (lat.has_gpu_pw) {
-            if (step == 0u) {
-                if (prev == lat.last_unmasked_tok) {
-                    precomp_row = lat.pw;
-                }
-            } else {
-                const uint32_t * prev_top = lat.top16 + (step - 1u) * 32u;
-                for (uint32_t ps = 0u; ps < 16u; ++ps) {
-                    if (prev_top[2u * ps + 1u] == uint32_t(prev)) {
-                        precomp_row = lat.pw + step * 256u + ps * 16u;
-                        break;
-                    }
-                }
-            }
-        }
-        if (!precomp_row) {
-            const float * gate = lat.gate + step * 256u;
-            qwen_wc_stream_copy_span(
-                reinterpret_cast<uint8_t *>(cb_row_stage),
-                reinterpret_cast<const uint8_t *>(df.pred_codebook_bf16),
-                size_t(prev) * 256ull * sizeof(uint16_t),
-                256ull * sizeof(uint16_t),
-                cb_total_bytes);
-            qwen_df2_build_cond256(cb_row_stage, gate, cond);
-        }
-
-        float scores[16];
-        int32_t cids[16];
-        uint32_t valid_mask = 0u;
-        int b1 = -1, b2 = -1, b3 = -1;
-        float s1 = -1.0e30f, s2 = -1.0e30f, s3 = -1.0e30f;
-        for (uint32_t k = 0u; k < 16u; ++k) {
-            float unary = 0.0f;
-            std::memcpy(&unary, &col_top[2u * k + 0u], sizeof(float));
-            const uint32_t cid = col_top[2u * k + 1u];
-            if (cid >= df.n_vocab || !std::isfinite(unary)) {
-                scores[k] = -1.0e30f;
-                cids[k]   = -1;
-                continue;
-            }
-            float sc = -1.0e30f;
-            if (precomp_row) {
-                sc = precomp_row[k];
-                if (!std::isfinite(sc)) {
-                    scores[k] = -1.0e30f;
-                    cids[k]   = -1;
-                    continue;
-                }
-            } else {
-                qwen_wc_stream_copy_span(
-                    reinterpret_cast<uint8_t *>(cb_row_stage),
-                    reinterpret_cast<const uint8_t *>(df.succ_codebook_bf16),
-                    size_t(cid) * 256ull * sizeof(uint16_t),
-                    256ull * sizeof(uint16_t),
-                    cb_total_bytes);
-                sc = unary + qwen_df2_dot256_bf16_f32(cb_row_stage, cond);
-            }
-            valid_mask |= (1u << k);
-            cids[k]   = static_cast<int32_t>(cid);
-            scores[k] = sc;
-            if (sc > s1) {
-                s3 = s2; b3 = b2;
-                s2 = s1; b2 = b1;
-                s1 = sc; b1 = int(k);
-            } else if (sc > s2 && int32_t(cid) != (b1 >= 0 ? cids[b1] : -1)) {
-                s3 = s2; b3 = b2;
-                s2 = sc; b2 = int(k);
-            } else if (sc > s3 && int32_t(cid) != (b1 >= 0 ? cids[b1] : -1) && int32_t(cid) != (b2 >= 0 ? cids[b2] : -1)) {
-                s3 = sc; b3 = int(k);
-            }
-        }
-        if (b1 < 0 || (valid_mask & (1u << uint32_t(b1))) == 0u) return false;
-        float sum_exp = 0.0f;
-        for (uint32_t k = 0u; k < 16u; ++k) {
-            if ((valid_mask & (1u << k)) != 0u) {
-                sum_exp += std::exp(scores[k] - s1);
-            }
-        }
-        if (!(sum_exp > 0.0f)) return false;
-        const float inv_z = 1.0f / sum_exp;
-        id1 = cids[b1]; p1 = inv_z;
-        if (b2 >= 0) { id2 = cids[b2]; p2 = std::exp(s2 - s1) * inv_z; }
-        if (b3 >= 0) { id3 = cids[b3]; p3 = std::exp(s3 - s1) * inv_z; }
-        return true;
+        return qwen_df2_eval_saved_lattice_top3_unlocked(lat, step, prev, id1, p1, id2, p2, id3, p3);
     };
 
     struct ForkCand {
@@ -4832,6 +4866,9 @@ static uint32_t qwen_df2_walk_saved_lattice_unlocked(
             }
         }
     }
+    if (out_full_mass && n_a > 0u) {
+        *out_full_mass = a_mass[n_a - 1u];
+    }
     return n_a + n_b + n_c;
 }
 
@@ -4875,7 +4912,7 @@ extern "C" __attribute__((visibility("default"))) bool qwen_glim_dflash2_try_res
             return false;
         }
         int bonus_rank = -1;
-        for (uint32_t k = 0u; k < 8u; ++k) {
+        for (uint32_t k = 0u; k < 4u; ++k) {
             if (sl.top16[2u * k + 1u] == uint32_t(bonus_tok)) {
                 bonus_rank = static_cast<int>(k);
                 break;
@@ -4884,14 +4921,23 @@ extern "C" __attribute__((visibility("default"))) bool qwen_glim_dflash2_try_res
         if (bonus_rank < 0) return false;
 
         float root_p1 = 0.0f;
-        const float la_pm = std::max<float>(0.48f, p_min + (bonus_rank <= 2 ? 0.01f : 0.04f));
+        float full_m  = 0.0f;
+        const float la_pm = std::max<float>(0.48f, p_min + (bonus_rank <= 1 ? 0.01f : 0.04f));
         const uint32_t tot = qwen_df2_walk_saved_lattice_unlocked(
-            sl, /*start_step=*/1u, bonus_tok, max_tot_draft, la_pm, allow_tree, out_tree18, &root_p1);
+            sl, /*start_step=*/1u, bonus_tok, max_tot_draft, la_pm, allow_tree, out_tree18, &root_p1, &full_m);
         const uint32_t na = (out_tree18[0] > 0) ? static_cast<uint32_t>(out_tree18[0]) : 0u;
-        if (tot > 0u &&
-            ((tot >= 2u && root_p1 >= (bonus_rank <= 2 ? 0.34f : 0.48f)) ||
-             (na >= 2u && root_p1 >= 0.46f) ||
-             (na == 1u && (max_tot_draft == 1u || bonus_rank == 0) && root_p1 >= 0.60f))) {
+        const float min_r_na2  = std::max<float>(0.46f, p_min + (bonus_rank == 0 ? 0.01f : 0.05f));
+        const float min_r_tot3 = std::max<float>(0.40f, p_min - 0.04f + (bonus_rank <= 1 ? 0.0f : 0.05f));
+        if (tot >= 2u && na >= 1u &&
+            ((na >= 2u && root_p1 >= min_r_na2) ||
+             (tot >= 3u && root_p1 >= min_r_tot3) ||
+             (na == 1u && max_tot_draft == 1u && bonus_rank == 0 && root_p1 >= 0.60f))) {
+            df.last_sync_full_mass    = (full_m > 0.0f) ? full_m : root_p1;
+            df.last_sync_root_alt_tok = -1;
+            df.last_sync_root_alt_p   = 0.0f;
+            df.last_sync_alt_step     = 0u;
+            df.last_sync_alt_tok      = -1;
+            df.last_sync_alt_reach    = 0.0f;
             df.idle_la_hits_b.fetch_add(1u, std::memory_order_relaxed);
             df.drafted_tokens.fetch_add(tot, std::memory_order_relaxed);
             return true;
@@ -5079,7 +5125,12 @@ extern "C" __attribute__((visibility("default"))) void qwen_glim_dflash2_run_idl
     }
 }
 
-extern "C" __attribute__((visibility("default"))) void qwen_glim_dflash2_run_idle_head_prefetch(
+static void qwen_glim_dflash2_run_idle_head_prefetch_core(
+    bool do_inject,
+    int32_t inject_pos_base,
+    uint32_t n_inject,
+    const float * head_taps_3x6656,
+    const uint32_t * col_indices,
     int32_t anchor_tok_id,
     int32_t anchor_pos,
     uint32_t packed_n_draft,
@@ -5092,91 +5143,267 @@ extern "C" __attribute__((visibility("default"))) void qwen_glim_dflash2_run_idl
     std::memset(out_pf6, 0, 6u * sizeof(int32_t));
     const uint32_t unp_na = packed_n_draft & 0xFFu;
     if (unp_na == 0u || unp_na > 7u || !sent_draft_ids || anchor_tok_id < 0 || anchor_pos < 1) {
+        if (do_inject && n_inject > 0u) {
+            (void)qwen_glim_dflash2_inject_kv_impl(
+                inject_pos_base, n_inject, head_taps_3x6656, 0u, col_indices, nullptr);
+        }
         return;
     }
     const uint32_t sl_flag  = block_len_flags & kDf2FlagShortlistLmh;
     const bool     is_stoch = ((block_len_flags & kDf2FlagStochWideTree) != 0u);
 
-    float   full_prior = 0.0f;
-    int32_t alt0_tok   = -1;
-    float   alt0_prior = 0.0f;
+    float    full_prior = 0.0f;
+    uint32_t alt_step   = 0u;
+    int32_t  alt_tok    = -1;
+    float    alt_reach  = 0.0f;
     {
         std::lock_guard<std::mutex> lk(g_glim_dflash2.mtx);
+        g_glim_dflash2.idle_la.clear();
         full_prior = std::pow(std::max<float>(1e-4f, g_glim_dflash2.last_sync_full_mass), 0.72f);
-        alt0_tok   = g_glim_dflash2.last_sync_root_alt_tok;
-        alt0_prior = g_glim_dflash2.last_sync_root_alt_p;
+        alt_step   = g_glim_dflash2.last_sync_alt_step;
+        alt_tok    = g_glim_dflash2.last_sync_alt_tok;
+        alt_reach  = g_glim_dflash2.last_sync_alt_reach;
     }
 
-    const bool use_alt0 = (alt0_tok >= 0 && alt0_prior >= 0.28f && alt0_prior > full_prior + 0.03f);
-    int32_t alt_prefix[1] = { alt0_tok };
+    const bool use_alt = (alt_tok >= 0 && alt_step < unp_na && (alt_step + 1u) <= 6u &&
+                          alt_reach >= (is_stoch ? 0.28f : 0.25f) &&
+                          alt_reach > full_prior + 0.03f);
+    int32_t alt_prefix[7]{};
+    if (use_alt) {
+        for (uint32_t j = 0u; j < alt_step; ++j) {
+            alt_prefix[j] = sent_draft_ids[j];
+        }
+        alt_prefix[alt_step] = alt_tok;
+    }
     const DFlash2PassBPrefixArgs bargs{
-        use_alt0 ? 1u : unp_na,
-        use_alt0 ? alt_prefix : sent_draft_ids,
+        use_alt ? (alt_step + 1u) : unp_na,
+        use_alt ? alt_prefix : sent_draft_ids,
         0u
     };
-    const uint32_t got_k = qwen_glim_dflash2_draft_block_impl(
-        anchor_tok_id,
-        anchor_pos,
-        6u | kDf2FlagCapturePassB | sl_flag,
-        p_min,
-        nullptr,
-        nullptr,
-        nullptr,
-        nullptr,
-        nullptr,
-        nullptr,
-        &bargs);
+    const uint32_t cap_slot_flag = use_alt ? kDf2FlagCapturePassC : kDf2FlagCapturePassB;
+
+    uint32_t got_k = 0u;
+    if (do_inject && n_inject >= 1u && n_inject <= 16u && inject_pos_base >= 0) {
+        bool inj_ok = false;
+        const DFlash2FusedInjectArgs fargs{
+            inject_pos_base,
+            n_inject,
+            head_taps_3x6656,
+            0u,
+            col_indices,
+            &inj_ok
+        };
+        got_k = qwen_glim_dflash2_draft_block_impl(
+            anchor_tok_id,
+            anchor_pos,
+            6u | cap_slot_flag | sl_flag,
+            p_min,
+            nullptr,
+            nullptr,
+            nullptr,
+            nullptr,
+            nullptr,
+            &fargs,
+            &bargs);
+        if (!inj_ok) {
+            (void)qwen_glim_dflash2_inject_kv_impl(
+                inject_pos_base, n_inject, head_taps_3x6656, 0u, col_indices, nullptr);
+            if (got_k == 0u) {
+                got_k = qwen_glim_dflash2_draft_block_impl(
+                    anchor_tok_id,
+                    anchor_pos,
+                    6u | cap_slot_flag | sl_flag,
+                    p_min,
+                    nullptr,
+                    nullptr,
+                    nullptr,
+                    nullptr,
+                    nullptr,
+                    nullptr,
+                    &bargs);
+            }
+        }
+    } else {
+        if (do_inject && n_inject > 0u) {
+            (void)qwen_glim_dflash2_inject_kv_impl(
+                inject_pos_base, n_inject, head_taps_3x6656, 0u, col_indices, nullptr);
+        }
+        got_k = qwen_glim_dflash2_draft_block_impl(
+            anchor_tok_id,
+            anchor_pos,
+            6u | cap_slot_flag | sl_flag,
+            p_min,
+            nullptr,
+            nullptr,
+            nullptr,
+            nullptr,
+            nullptr,
+            nullptr,
+            &bargs);
+    }
     if (got_k == 0u) return;
 
     std::lock_guard<std::mutex> lk(g_glim_dflash2.mtx);
-    const auto & pb = g_glim_dflash2.idle_la.pass_b;
+    const auto & pb = use_alt ? g_glim_dflash2.idle_la.pass_c : g_glim_dflash2.idle_la.pass_b;
     if (!pb.valid || pb.n_cols == 0u) return;
 
     int32_t tmp18[18]{};
     float root_p1 = 0.0f;
-    if (use_alt0) {
+    if (use_alt) {
         const uint32_t d_tot = qwen_df2_walk_saved_lattice_unlocked(
-            pb, /*start_step=*/0u, alt0_tok, /*max_tot_draft=*/3u,
-            /*root_p_min=*/0.26f, /*allow_tree=*/false, tmp18, &root_p1);
+            pb, /*start_step=*/0u, alt_tok, /*max_tot_draft=*/3u,
+            /*root_p_min=*/0.24f, /*allow_tree=*/false, tmp18, &root_p1);
         const uint32_t d_na = (tmp18[0] > 0) ? static_cast<uint32_t>(tmp18[0]) : 0u;
-        if (d_tot >= 2u && d_na >= 2u) {
+        if (d_tot >= 2u && d_na >= 2u && (alt_reach * root_p1) >= 0.18f) {
             const uint32_t pf_cols = std::min<uint32_t>(4u, 1u + d_na);
-            out_pf6[0] = static_cast<int32_t>(0x50460000u | (0u << 8u) | (pf_cols & 0xFFu));
-            out_pf6[1] = alt0_tok;
+            out_pf6[0] = static_cast<int32_t>(0x50460000u | ((alt_step & 0x0Fu) << 8u) | (pf_cols & 0xFFu));
+            out_pf6[1] = alt_tok;
             for (uint32_t j = 0u; j < pf_cols - 1u; ++j) {
                 out_pf6[2u + j] = tmp18[1u + j];
             }
         }
+        g_glim_dflash2.idle_la.pass_c.valid = false;
     } else {
         const int32_t last_a = sent_draft_ids[unp_na - 1u];
-        const float min_b_p  = is_stoch ? 0.26f : 0.26f;
         const uint32_t d_tot = qwen_df2_walk_saved_lattice_unlocked(
             pb, /*start_step=*/0u, last_a, /*max_tot_draft=*/4u,
-            /*root_p_min=*/min_b_p, /*allow_tree=*/is_stoch, tmp18, &root_p1);
-        const uint32_t pf_cols = (tmp18[0] > 0) ? std::min<uint32_t>(4u, static_cast<uint32_t>(tmp18[0])) : 0u;
-        const uint32_t pf_sb   = (tmp18[8] >= 0) ? static_cast<uint32_t>(tmp18[8]) : 99u;
-        const uint32_t pf_nb   = (tmp18[9] > 0)  ? static_cast<uint32_t>(tmp18[9]) : 0u;
-        // Dual-Root 2x2 [id1, a_d0] + [id2, b_d0] for stochastic Q4SK steps (`is_stoch == true`, never chopping greedy >=3-col chains!)
-        if (is_stoch && pf_cols >= 2u && pf_sb == 0u && pf_nb >= 2u &&
-            tmp18[1] >= 0 && tmp18[2] >= 0 && tmp18[10] >= 0 && tmp18[11] >= 0 &&
-            tmp18[10] != tmp18[1] && (full_prior * root_p1) >= 0.19f) {
-            out_pf6[0] = static_cast<int32_t>(0x50461000u | ((unp_na & 0x0Fu) << 8u) | 4u);
-            out_pf6[1] = tmp18[1];
-            out_pf6[2] = tmp18[2];
-            out_pf6[3] = tmp18[10];
-            out_pf6[4] = tmp18[11];
-        } else {
-            const uint32_t min_idle_cols = is_stoch ? 2u : 3u;
-            const float min_joint = (pf_cols == 2u)
-                ? 0.34f
-                : (is_stoch ? 0.24f : 0.25f);
-            if (d_tot >= min_idle_cols && pf_cols >= min_idle_cols && (full_prior * root_p1) >= min_joint) {
-                out_pf6[0] = static_cast<int32_t>(0x50460000u | ((unp_na & 0x0Fu) << 8u) | (pf_cols & 0xFFu));
-                for (uint32_t j = 0u; j < pf_cols; ++j) {
-                    out_pf6[1u + j] = tmp18[1u + j];
+            /*root_p_min=*/0.25f, /*allow_tree=*/false, tmp18, &root_p1);
+        const uint32_t pf_cols = (d_tot > 0u && tmp18[0] > 0)
+            ? std::min<uint32_t>(4u, static_cast<uint32_t>(tmp18[0]))
+            : 0u;
+
+        bool    dual2x2_ok = false;
+        int32_t d2_toks[4]{};
+        float   dual_score = 0.0f;
+        if (pb.n_cols >= 2u) {
+            int32_t b1 = -1, b2 = -1, b3 = -1;
+            float bp1 = 0.0f, bp2 = 0.0f, bp3 = 0.0f;
+            if (qwen_df2_eval_saved_lattice_top3_unlocked(pb, 0u, last_a, b1, bp1, b2, bp2, b3, bp3) &&
+                b1 >= 0 && b2 >= 0 && b2 != b1 && bp1 >= 0.22f && bp2 >= 0.12f) {
+                int32_t a_d1 = -1, a_d2 = -1, a_d3 = -1;
+                float a_dp1 = 0.0f, a_dp2 = 0.0f, a_dp3 = 0.0f;
+                int32_t b2_d1 = -1, b2_d2 = -1, b2_d3 = -1;
+                float b2_dp1 = 0.0f, b2_dp2 = 0.0f, b2_dp3 = 0.0f;
+                if (qwen_df2_eval_saved_lattice_top3_unlocked(pb, 1u, b1, a_d1, a_dp1, a_d2, a_dp2, a_d3, a_dp3) &&
+                    a_d1 >= 0 && a_dp1 >= 0.22f &&
+                    qwen_df2_eval_saved_lattice_top3_unlocked(pb, 1u, b2, b2_d1, b2_dp1, b2_d2, b2_dp2, b2_d3, b2_dp3) &&
+                    b2_d1 >= 0 && b2_dp1 >= 0.22f) {
+                    const float comb_reach = full_prior * (bp1 + bp2);
+                    if (comb_reach >= (is_stoch ? 0.27f : 0.22f)) {
+                        dual2x2_ok = true;
+                        d2_toks[0] = b1;
+                        d2_toks[1] = a_d1;
+                        d2_toks[2] = b2;
+                        d2_toks[3] = b2_d1;
+                        dual_score = full_prior * (
+                            bp1 * (1.0f + 0.45f * a_dp1) +
+                            bp2 * (1.0f + 0.45f * b2_dp1));
+                    }
                 }
             }
         }
+
+        const float joint_lin = full_prior * root_p1;
+        const float lin3_score = joint_lin * (1.0f + 0.36f * float(pf_cols > 1u ? (pf_cols - 1u) : 0u));
+        if (pf_cols >= 3u && joint_lin >= (is_stoch ? 0.24f : 0.20f) &&
+            (!dual2x2_ok || (lin3_score + (is_stoch ? 0.01f : 0.05f)) >= dual_score)) {
+            out_pf6[0] = static_cast<int32_t>(0x50462000u | ((unp_na & 0x0Fu) << 8u) | (pf_cols & 0xFFu));
+            for (uint32_t j = 0u; j < pf_cols; ++j) {
+                out_pf6[1u + j] = tmp18[1u + j];
+            }
+        } else if (dual2x2_ok) {
+            out_pf6[0] = static_cast<int32_t>(0x50461000u | 0x00002000u | ((unp_na & 0x0Fu) << 8u) | 4u);
+            out_pf6[1] = d2_toks[0];
+            out_pf6[2] = d2_toks[1];
+            out_pf6[3] = d2_toks[2];
+            out_pf6[4] = d2_toks[3];
+        } else if (pf_cols >= 2u && joint_lin >= (is_stoch ? 0.33f : 0.30f)) {
+            out_pf6[0] = static_cast<int32_t>(0x50462000u | ((unp_na & 0x0Fu) << 8u) | 2u);
+            out_pf6[1] = tmp18[1];
+            out_pf6[2] = tmp18[2];
+        }
+    }
+}
+
+extern "C" __attribute__((visibility("default"))) void qwen_glim_dflash2_run_idle_head_prefetch(
+    int32_t anchor_tok_id,
+    int32_t anchor_pos,
+    uint32_t packed_n_draft,
+    const int32_t * sent_draft_ids,
+    uint32_t block_len_flags,
+    float p_min,
+    int32_t * out_pf6) noexcept
+{
+    qwen_glim_dflash2_run_idle_head_prefetch_core(
+        /*do_inject=*/false, 0, 0u, nullptr, nullptr,
+        anchor_tok_id, anchor_pos, packed_n_draft, sent_draft_ids,
+        block_len_flags, p_min, out_pf6);
+}
+
+extern "C" __attribute__((visibility("default"))) void qwen_glim_dflash2_inject_and_run_idle_head_prefetch(
+    int32_t inject_pos_base,
+    uint32_t n_inject,
+    const float * head_taps_3x6656,
+    const uint32_t * col_indices,
+    int32_t anchor_tok_id,
+    int32_t anchor_pos,
+    uint32_t packed_n_draft,
+    const int32_t * sent_draft_ids,
+    uint32_t block_len_flags,
+    float p_min,
+    int32_t * out_pf6) noexcept
+{
+    qwen_glim_dflash2_run_idle_head_prefetch_core(
+        /*do_inject=*/true, inject_pos_base, n_inject, head_taps_3x6656, col_indices,
+        anchor_tok_id, anchor_pos, packed_n_draft, sent_draft_ids,
+        block_len_flags, p_min, out_pf6);
+}
+
+extern "C" __attribute__((visibility("default"))) void qwen_glim_dflash2_run_idle_pass_c(
+    int32_t anchor_tok_id,
+    int32_t anchor_pos,
+    uint32_t packed_n_draft,
+    const int32_t * sent_draft_ids,
+    uint32_t block_len_flags,
+    float p_min) noexcept
+{
+    const uint32_t unp_na = packed_n_draft & 0xFFu;
+    const uint32_t unp_sb = (packed_n_draft >> 8u) & 0xFFu;
+    const uint32_t unp_nb = (packed_n_draft >> 16u) & 0xFFu;
+    if (unp_na == 0u || unp_na > 6u || !sent_draft_ids || anchor_tok_id < 0 || anchor_pos < 1) {
+        return;
+    }
+    const uint32_t sl_flag = block_len_flags & kDf2FlagShortlistLmh;
+    bool has_pass_b = false;
+    {
+        std::lock_guard<std::mutex> lk(g_glim_dflash2.mtx);
+        has_pass_b = g_glim_dflash2.idle_la.pass_b.valid;
+    }
+    if (!has_pass_b) {
+        // `use_alt` occupied the first idle pass for `pf_pkt`; populate full-accept `pass_b` now!
+        const DFlash2PassBPrefixArgs bargs{ unp_na, sent_draft_ids, 0u };
+        (void)qwen_glim_dflash2_draft_block_impl(
+            anchor_tok_id, anchor_pos, 6u | kDf2FlagCapturePassB | sl_flag,
+            p_min, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, &bargs);
+        return;
+    }
+    int32_t pc_prefix[7]{};
+    uint32_t pc_len = 0u;
+    uint32_t pc_branch = 0u;
+    if (unp_na >= 2u && sent_draft_ids[0] >= 0) {
+        pc_prefix[0] = sent_draft_ids[0];
+        pc_len       = 1u;
+        pc_branch    = 0u;
+    } else if (unp_na == 1u && unp_nb >= 1u && unp_sb == 0u && sent_draft_ids[1] >= 0) {
+        pc_prefix[0] = sent_draft_ids[1];
+        pc_len       = 1u;
+        pc_branch    = 1u;
+    }
+    if (pc_len > 0u) {
+        const DFlash2PassBPrefixArgs cargs{ pc_len, pc_prefix, pc_branch };
+        (void)qwen_glim_dflash2_draft_block_impl(
+            anchor_tok_id, anchor_pos, 6u | kDf2FlagCapturePassC | sl_flag,
+            p_min, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, &cargs);
     }
 }
 

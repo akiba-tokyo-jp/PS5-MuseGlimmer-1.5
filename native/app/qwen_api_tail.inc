@@ -3075,7 +3075,7 @@
                             }
 
                             const bool pf_stream_idle_pf =
-                                !pf_enable_idle_la && pf_sent_na >= 1u &&
+                                pf_sent_na >= 1u &&
                                 (qwen_glim_dflash2_run_idle_head_prefetch != nullptr);
                             if (pf_stream_idle_pf) {
                                 dtail.draft_ids[8] = static_cast<std::int32_t>(glimmer15_dual::kDualPfStreamingTag);
@@ -3599,7 +3599,7 @@
                                         // - Tier 1 (`min_path_mgn >= 1.25f`, >= 94% exact hit rate): run full `inject_and_draft_tree8` (`0.00 ms` dtail send on hit!).
                                         // - Tier 2 (`s_acc >= 1 || min_path_mgn >= 0.35f`): overlap ONLY fast `1.4 ms` 5L KV injection behind `Q4SK->Sample->SACK` RTT,
                                         //   so `spec_path_hit` (~88% of `temp=0.6` steps) skips KV injection without risking a `7.2 ms` wrong-draft GPU stall!
-                                        if (min_path_mgn >= 1.25f && spec_bonus >= 0 &&
+                                        if (min_path_mgn >= 0.88f && spec_bonus >= 0 &&
                                             (!tail_vocab || !llama_vocab_is_eog(tail_vocab, spec_bonus))) {
                                             for (std::uint32_t ci = 0u; ci < spec_n_commit; ++ci) {
                                                 std::memcpy(
@@ -3772,14 +3772,18 @@
                                     const bool in_pf_act_s           = ((in_pf_hdr_s & glimmer15_dual::kDualPfMagicMask) == glimmer15_dual::kDualPfMagicTag);
                                     const bool in_pf_2x2_s           = ((in_pf_hdr_s & glimmer15_dual::kDualPfDualRoot2x2Bit) != 0u);
                                     const std::uint32_t in_pf_acc_s  = in_pf_hdr_s & 0x0Fu;
+                                    const std::uint32_t in_pf_cols_s = (in_pf_hdr_s >> 4u) & 0x7u;
                                     const bool head_pf_just_hit_s    =
                                         in_pf_act_s && (actual_branch == 0u) &&
                                         (n_commit == 1u + in_pf_acc_s) &&
                                         ((ack.bonus_tok == meta.draft_ids[15]) ||
                                          (in_pf_2x2_s && meta.draft_ids[13] >= 0 && ack.bonus_tok == meta.draft_ids[13]));
+                                    const std::uint32_t hit_next_ma_s = in_pf_2x2_s
+                                        ? 1u
+                                        : ((in_pf_cols_s >= 2u) ? (in_pf_cols_s - 1u) : 3u);
                                     const std::uint32_t hit_chain_flg_s = (!meta_disable_head_pf && head_pf_just_hit_s) ? (1u << 24u) : 0u;
                                     const std::uint32_t hit_chain_bt_s  = (!meta_disable_head_pf && head_pf_just_hit_s)
-                                        ? std::max<std::uint32_t>(eff_bt_s, use_sl_s ? 8u : 6u)
+                                        ? std::max<std::uint32_t>(eff_bt_s, (hit_next_ma_s >= 2u && use_sl_s) ? 8u : 6u)
                                         : eff_bt_s;
                                     auto send_stoch_dtail_and_idle_pf = [&](glimmer15_dual::DualDraftBlockTail & dt_out) -> bool {
                                         const std::uint32_t s_na = dt_out.n_draft & 0xFFu;
@@ -4018,18 +4022,18 @@
                             const bool in_pf_active             = ((in_pf_hdr & glimmer15_dual::kDualPfMagicMask) == glimmer15_dual::kDualPfMagicTag);
                             const bool in_pf_2x2                = ((in_pf_hdr & glimmer15_dual::kDualPfDualRoot2x2Bit) != 0u);
                             const std::int32_t in_pf_acc        = static_cast<std::int32_t>(in_pf_hdr & 0x0Fu);
+                            const std::uint32_t in_pf_cols      = (in_pf_hdr >> 4u) & 0x7u;
                             const bool head_pf_just_hit         =
                                 in_pf_active && !tail_rescued_b && !tail_rescued_c &&
                                 (tail_n_acc == in_pf_acc) &&
                                 ((bonus_tok == meta.draft_ids[15]) ||
                                  (in_pf_2x2 && meta.draft_ids[13] >= 0 && bonus_tok == meta.draft_ids[13]));
-                            // Keep synchronous DFlash-2 strictly at `eff_bt` (`B = 4`, `_c4` 2-WG/WGP, `6.40 ms` = ZERO critical-path overhead!)
-                            // on all normal steps (using Tail's ~25.5 ms idle GPU window for 4-col unmasked Pass-B!),
-                            // and ONLY expand to `B = 7` (`multi_c4`, `K = 6`) when `head_pf_just_hit == true` (Head just saved 25.5 ms
-                            // and has 0 ms idle window, keeping back-to-back 70 tok/s chains unbroken even when `sent_ma == 3`!).
+                            const std::uint32_t hit_next_ma     = in_pf_2x2
+                                ? 1u
+                                : ((in_pf_cols >= 2u) ? (in_pf_cols - 1u) : 3u);
                             const std::uint32_t dec_pf_flag     = (!meta_disable_head_pf && head_pf_just_hit) ? (1u << 24u) : 0u;
                             const std::uint32_t eff_bt_df       = (!meta_disable_head_pf && head_pf_just_hit)
-                                ? std::max<std::uint32_t>(eff_bt, meta_use_sl_lmh ? 8u : 6u)
+                                ? std::max<std::uint32_t>(eff_bt, (hit_next_ma >= 2u && meta_use_sl_lmh) ? 8u : 6u)
                                 : eff_bt;
 
                             auto pack_tree18_into_dtail = [&](const std::int32_t * tree18, std::uint32_t * out_na, std::uint32_t * out_tot, bool has_pf24 = false) noexcept {
@@ -4100,13 +4104,20 @@
                                 if (out_tot) *out_tot = valid_na + nb + nc;
                             };
 
-                            // Plan 1 (Tail Idle-Window Contingency Lattice Lookahead):
-                            // Attempt 0.01 ms CPU lookup into Pass B / Pass A computed during the PREVIOUS step's Head 28-layer GPU window!
+                            // Unified Tail Idle-Window Contingency Lattice Lookahead (`Pass-B` + `Pass-C` -> 0.00 ms `dtail_wait`) + `head_pf`:
+                            // Attempt 0.01 ms CPU lookup into unmasked Pass-B / Pass-C computed during the PREVIOUS step's Head 28-layer GPU window!
                             bool idle_la_hit = false;
+                            bool stream_idle_pf_hit = false;
                             std::uint32_t sent_na  = 0u;
                             std::uint32_t sent_tot = 0u;
-                            if (meta_enable_idle_la && can_draft_bonus && qwen_glim_dflash2_try_resolve_idle_lookahead != nullptr) {
+                            const bool allow_unified_idle_la =
+                                !head_pf_just_hit &&
+                                can_draft_bonus &&
+                                (!meta_disable_head_pf || meta_enable_idle_la) &&
+                                (qwen_glim_dflash2_try_resolve_idle_lookahead != nullptr);
+                            if (allow_unified_idle_la) {
                                 std::int32_t la_tree18[18]{};
+                                const float la_eff_pm = in_pf_active ? std::min<float>(0.85f, eff_pm + 0.08f) : eff_pm;
                                 if (qwen_glim_dflash2_try_resolve_idle_lookahead(
                                         cur_pos,
                                         tail_n_acc,
@@ -4115,13 +4126,19 @@
                                         meta.draft_ids,
                                         bonus_tok,
                                         eff_mv,
-                                        eff_pm,
+                                        la_eff_pm,
                                         !meta_no_next_tree && can_tail_tree,
                                         la_tree18)) {
                                     dtail.anchor_tok = bonus_tok;
                                     pack_tree18_into_dtail(la_tree18, &sent_na, &sent_tot);
                                     if (sent_na > 0u) {
                                         idle_la_hit = true;
+                                        stream_idle_pf_hit =
+                                            !meta_disable_head_pf &&
+                                            (qwen_glim_dflash2_inject_and_run_idle_head_prefetch != nullptr);
+                                        if (stream_idle_pf_hit) {
+                                            dtail.draft_ids[8] = static_cast<std::int32_t>(glimmer15_dual::kDualPfStreamingTag);
+                                        }
                                     } else {
                                         dtail.anchor_tok = -1;
                                         dtail.n_draft    = 0u;
@@ -4230,9 +4247,25 @@
                                     }
 
                                     if (idle_la_hit) {
-                                        // Head is ALREADY running its ~28.5 ms 28-layer GPU pass on [bonus_tok, dtail.draft_ids...]!
-                                        // Use Tail's 100% idle window right now to inject committed KV taps + pre-compute Pass B & Pass C!
-                                        if (qwen_glim_dflash2_run_idle_lookahead != nullptr) {
+                                        // Head is ALREADY running its ~25.5 ms 28-layer GPU pass on [bonus_tok, dtail.draft_ids...] with 0.00 ms dtail_wait!
+                                        // Use Tail's 100% idle window right now to fused-inject committed KV taps + stream `pf_pkt` + compute `Pass-C`!
+                                        if (stream_idle_pf_hit) {
+                                            glimmer15_dual::DualPrefetchHintPayload pf_pkt{};
+                                            qwen_glim_dflash2_inject_and_run_idle_head_prefetch(
+                                                cur_pos,
+                                                n_commit,
+                                                tap_f32_buf.data(),
+                                                committed_cols,
+                                                bonus_tok,
+                                                committed_end,
+                                                dtail.n_draft,
+                                                dtail.draft_ids,
+                                                dec_sl_flag,
+                                                eff_pm,
+                                                pf_pkt.words);
+                                            if (!glimmer15_dual::send_all_exact(cfd, &pf_pkt, sizeof(pf_pkt))) break;
+                                            tail_rpc_bytes_tx.fetch_add(sizeof(pf_pkt), std::memory_order_relaxed);
+                                        } else if (qwen_glim_dflash2_run_idle_lookahead != nullptr) {
                                             const bool do_pass_b_hit = (sent_na >= 1u && (1u + sent_tot) >= 2u);
                                             qwen_glim_dflash2_run_idle_lookahead(
                                                 /*need_inject_and_pass_a=*/true,
@@ -4302,7 +4335,6 @@
                             std::size_t idle_pf_tx_bytes = 0u;
                             if (!idle_la_hit) {
                                 const bool stream_idle_pf =
-                                    !meta_enable_idle_la &&
                                     !meta_disable_head_pf &&
                                     !head_pf_just_hit &&
                                     can_draft_bonus &&

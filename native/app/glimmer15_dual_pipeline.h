@@ -203,6 +203,7 @@ static constexpr std::uint32_t kDualWireMetaDisableHeadPf  = (1u << 14u);
 static constexpr std::uint32_t kDualPfMagicMask            = 0xFFFF0000u;
 static constexpr std::uint32_t kDualPfMagicTag             = 0x50460000u; // "PF"
 static constexpr std::uint32_t kDualPfDualRoot2x2Bit       = 0x00001000u; // 2x2 dual-root [b1, a_d0] (seq1) + [b2, b2_d0] (seq2)
+static constexpr std::uint32_t kDualPfHighConfBit          = 0x00002000u; // ultra-confident Pass-B streak-ignition hint
 static constexpr std::uint32_t kDualPfStreamingTag         = 0x5046FF00u; // signals 24B DualPrefetchHintPayload follows dtail!
 
 // Response status codes
@@ -1500,6 +1501,7 @@ class DualPipelineClient {
 
     bool          last_taken_pf_valid_      = false;
     bool          last_taken_pf_dual2x2_    = false;
+    bool          last_taken_pf_high_conf_  = false;
     std::uint32_t last_taken_pf_target_acc_ = 0u;
     std::uint32_t last_taken_pf_cols_       = 0u;
     std::array<std::int32_t, 4> last_taken_pf_toks_{};
@@ -1560,6 +1562,7 @@ class DualPipelineClient {
                     if (ok_pf) {
                         last_taken_pf_valid_      = true;
                         last_taken_pf_dual2x2_    = pf_2x2;
+                        last_taken_pf_high_conf_  = ((pf_hdr & kDualPfHighConfBit) != 0u);
                         last_taken_pf_target_acc_ = pf_acc;
                         last_taken_pf_cols_       = pf_cols;
                     }
@@ -1891,6 +1894,10 @@ public:
         strict_fp16_det_.store(en, std::memory_order_relaxed);
     }
 
+    bool is_strict_fp16_determinism() const noexcept {
+        return strict_fp16_det_.load(std::memory_order_relaxed);
+    }
+
     void set_want_h51(bool en) noexcept {
 #if !defined(_WIN32)
         want_h51_ = en;
@@ -1953,8 +1960,9 @@ public:
     void clear_staged_state_keep_pending_dtail() noexcept {
 #if !defined(_WIN32)
         clear_staged_only_preserve_pf_hint();
-        last_taken_pf_valid_   = false;
-        last_taken_pf_dual2x2_ = false;
+        last_taken_pf_valid_     = false;
+        last_taken_pf_dual2x2_   = false;
+        last_taken_pf_high_conf_ = false;
 #endif
     }
 
@@ -1979,6 +1987,7 @@ public:
         }
         last_taken_pf_valid_      = true;
         last_taken_pf_dual2x2_    = false;
+        last_taken_pf_high_conf_  = true;
         last_taken_pf_target_acc_ = target_acc;
         last_taken_pf_cols_       = cols;
 #else
@@ -1990,28 +1999,34 @@ public:
         std::uint32_t * out_target_acc,
         std::uint32_t * out_cols,
         std::int32_t * out_toks4,
-        bool * out_dual2x2 = nullptr) noexcept
+        bool * out_dual2x2 = nullptr,
+        bool * out_high_conf = nullptr) noexcept
     {
 #if !defined(_WIN32)
-        if (out_dual2x2) *out_dual2x2 = false;
+        if (out_dual2x2)   *out_dual2x2   = false;
+        if (out_high_conf) *out_high_conf = false;
         if (!last_taken_pf_valid_ || last_taken_pf_cols_ < 2u || last_taken_pf_cols_ > 4u ||
             !out_target_acc || !out_cols || !out_toks4) {
-            last_taken_pf_valid_   = false;
-            last_taken_pf_dual2x2_ = false;
+            last_taken_pf_valid_     = false;
+            last_taken_pf_dual2x2_   = false;
+            last_taken_pf_high_conf_ = false;
             return false;
         }
         *out_target_acc = last_taken_pf_target_acc_;
         *out_cols       = last_taken_pf_cols_;
-        if (out_dual2x2) *out_dual2x2 = last_taken_pf_dual2x2_ && (last_taken_pf_cols_ == 4u);
+        if (out_dual2x2)   *out_dual2x2   = last_taken_pf_dual2x2_ && (last_taken_pf_cols_ == 4u);
+        if (out_high_conf) *out_high_conf = last_taken_pf_high_conf_;
         for (std::uint32_t j = 0u; j < last_taken_pf_cols_; ++j) {
             out_toks4[j] = last_taken_pf_toks_[j];
         }
-        last_taken_pf_valid_   = false;
-        last_taken_pf_dual2x2_ = false;
+        last_taken_pf_valid_     = false;
+        last_taken_pf_dual2x2_   = false;
+        last_taken_pf_high_conf_ = false;
         return true;
 #else
         (void)out_target_acc; (void)out_cols; (void)out_toks4;
-        if (out_dual2x2) *out_dual2x2 = false;
+        if (out_dual2x2)   *out_dual2x2   = false;
+        if (out_high_conf) *out_high_conf = false;
         return false;
 #endif
     }
@@ -2211,6 +2226,7 @@ public:
         if (save_pf) {
             last_taken_pf_valid_      = true;
             last_taken_pf_dual2x2_    = sv_pf_2x2;
+            last_taken_pf_high_conf_  = true;
             last_taken_pf_target_acc_ = sv_pf_acc;
             last_taken_pf_cols_       = sv_pf_cols;
             last_taken_pf_toks_       = sv_pf_toks;
@@ -2940,7 +2956,8 @@ public:
         const std::function<void()> & on_tail_inflight = nullptr,
         bool preserve_pending_dtail = false,
         bool preserve_pf_hint = false,
-        std::int32_t cur_pending_tok = -1)
+        std::int32_t cur_pending_tok = -1,
+        bool require_high_conf_pf_hint = false)
     {
 #if !defined(_WIN32)
         if ((!x27_f32 && !prepacked_x27_q16) || n_cols == 0u || n_cols > kDualMaxVerifyCols || !out_row_stride) {
@@ -3029,15 +3046,19 @@ public:
         }
         // Zero-wire-overhead handshake in `meta.draft_ids[14..15]`: inform Tail of the exact `(target_acc, pf_bonus)`
         // Head is about to precompute inside `on_tail_inflight` so Tail skips idle Pass-B on exact Prefetch Hits!
+        const bool allow_multi_seq_pf = use_q4sk || !strict_fp16_det_.load(std::memory_order_relaxed);
         if ((preserve_pf_hint || preserve_pending_dtail) && n_cols >= 2u && (wire_pf_dis == 0u)) {
             std::uint32_t pf_m_acc = 0u, pf_m_cols = 0u;
             bool          pf_m_2x2 = false;
             std::int32_t  pf_m_toks[4]{};
             bool have_pf_m = false;
-            if (preserve_pending_dtail && cur_pending_tok >= 0) {
+            if (preserve_pending_dtail && cur_pending_tok >= 0 && (!is_tree || allow_multi_seq_pf)) {
                 have_pf_m = peek_drained_dtail_for_chain_unlocked(
                     cur_pending_tok, cur_pos, eff_na, draft_ids, &pf_m_acc, &pf_m_cols, pf_m_toks, &pf_m_2x2);
             } else if (preserve_pf_hint && last_taken_pf_valid_ &&
+                       (!require_high_conf_pf_hint || last_taken_pf_high_conf_) &&
+                       (!is_tree || (allow_multi_seq_pf && eff_nc == 0u && (tree_split_b + eff_nb <= eff_na))) &&
+                       (allow_multi_seq_pf || last_taken_pf_target_acc_ == eff_na) &&
                        last_taken_pf_target_acc_ <= eff_na && last_taken_pf_cols_ >= 2u) {
                 pf_m_acc    = last_taken_pf_target_acc_;
                 pf_m_cols   = last_taken_pf_cols_;
@@ -3046,15 +3067,19 @@ public:
                 pf_m_toks[2] = last_taken_pf_toks_[2];
                 have_pf_m   = (pf_m_toks[0] >= 0);
             }
-            if (have_pf_m && pf_m_acc <= eff_na && pf_m_toks[0] >= 0) {
-                const bool send_2x2 = (pf_m_2x2 && !is_tree && pf_m_cols == 4u && pf_m_toks[2] >= 0 && pf_m_toks[2] != pf_m_toks[0]);
-                if (send_2x2) {
-                    meta.draft_ids[13] = pf_m_toks[2];
+                if (have_pf_m && pf_m_acc <= eff_na && pf_m_toks[0] >= 0) {
+                    const bool can_tree_2x2_meta = !is_tree || (eff_nc == 0u && pf_m_acc == eff_na && (tree_split_b + eff_nb <= eff_na));
+                    const bool send_2x2 = (pf_m_2x2 && can_tree_2x2_meta && pf_m_cols == 4u && pf_m_toks[2] >= 0 && pf_m_toks[2] != pf_m_toks[0]);
+                    if (send_2x2) {
+                        meta.draft_ids[13] = pf_m_toks[2];
+                    }
+                    meta.draft_ids[14] = static_cast<std::int32_t>(
+                        kDualPfMagicTag |
+                        (send_2x2 ? kDualPfDualRoot2x2Bit : 0u) |
+                        ((pf_m_cols & 0x7u) << 4u) |
+                        (pf_m_acc & 0x0Fu));
+                    meta.draft_ids[15] = pf_m_toks[0];
                 }
-                meta.draft_ids[14] = static_cast<std::int32_t>(
-                    kDualPfMagicTag | (send_2x2 ? kDualPfDualRoot2x2Bit : 0u) | (pf_m_acc & 0x0Fu));
-                meta.draft_ids[15] = pf_m_toks[0];
-            }
         }
         const bool req_h51 = want_h51_ && send_taps && !use_q4sk && !need_full_logits;
         std::uint16_t flags = kDualDecodeFlagX27Q16 | kDualDecodeFlagTapsQ4;
