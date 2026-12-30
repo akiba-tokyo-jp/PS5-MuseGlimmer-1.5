@@ -3060,7 +3060,7 @@
                                 early_resp.seq_no = req.seq_no;
                                 if (!glimmer15_dual::send_all_exact(cfd, &early_resp, sizeof(early_resp))) break;
                                 tail_rpc_bytes_tx.fetch_add(sizeof(early_resp), std::memory_order_relaxed);
-                                if (!rpc_dual_slot) {
+                                {
                                     const int next_pf_slot = cur_pf_slot ^ 1;
                                     tail_rx_prefetcher.start_prefetch(cfd, next_pf_slot, &pf_rx_slots[next_pf_slot]);
                                 }

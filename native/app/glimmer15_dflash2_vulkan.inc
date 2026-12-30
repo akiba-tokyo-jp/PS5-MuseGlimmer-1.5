@@ -3730,11 +3730,11 @@ static uint32_t qwen_glim_dflash2_draft_block_impl(
             if (ncols == 2u) return 48.0f + sk_ms;
             if (ncols == 3u) return 50.1f + sk_ms;
             if (ncols == 4u) return 51.0f + sk_ms;
-            if (ncols == 5u) return 55.2f + sk_ms;
-            if (ncols == 6u) return 57.5f + sk_ms;
-            if (ncols == 7u) return 60.5f + sk_ms;
-            if (ncols == 8u) return 62.0f + sk_ms;
-            return 71.0f + sk_ms + 1.85f * float(ncols - 9u);
+            if (ncols == 5u) return 56.5f + sk_ms;
+            if (ncols == 6u) return 61.0f + sk_ms;
+            if (ncols == 7u) return 64.0f + sk_ms;
+            if (ncols == 8u) return 65.5f + sk_ms;
+            return 72.5f + sk_ms + 1.90f * float(ncols - 9u);
         };
 
         uint32_t best_m   = 1u;
@@ -5555,7 +5555,7 @@ extern "C" __attribute__((visibility("default"))) bool qwen_glim_dflash2_try_res
             return false;
         }
         int bonus_rank = -1;
-        for (uint32_t k = 0u; k < 6u; ++k) {
+        for (uint32_t k = 0u; k < 4u; ++k) {
             if (sl.top16[2u * k + 1u] == uint32_t(bonus_tok)) {
                 bonus_rank = static_cast<int>(k);
                 break;
@@ -5565,16 +5565,16 @@ extern "C" __attribute__((visibility("default"))) bool qwen_glim_dflash2_try_res
 
         float root_p1 = 0.0f;
         float full_m  = 0.0f;
-        const float la_pm = std::max<float>(0.42f, p_min + (bonus_rank <= 1 ? 0.0f : (bonus_rank <= 3 ? 0.02f : 0.05f)));
+        const float la_pm = std::max<float>(0.46f, p_min + (bonus_rank <= 1 ? 0.0f : 0.03f));
         const uint32_t tot = qwen_df2_walk_saved_lattice_unlocked(
             sl, /*start_step=*/1u, bonus_tok, max_tot_draft, la_pm, allow_tree, out_tree18, &root_p1, &full_m);
         const uint32_t na = (out_tree18[0] > 0) ? static_cast<uint32_t>(out_tree18[0]) : 0u;
-        const float min_r_na2  = std::max<float>(0.40f, p_min + (bonus_rank == 0 ? -0.02f : (bonus_rank <= 2 ? 0.01f : 0.04f)));
-        const float min_r_tot3 = std::max<float>(0.36f, p_min - 0.06f + (bonus_rank <= 1 ? 0.0f : 0.04f));
+        const float min_r_na2  = std::max<float>(0.44f, p_min + (bonus_rank == 0 ? 0.0f : 0.04f));
+        const float min_r_tot3 = std::max<float>(0.38f, p_min - 0.04f + (bonus_rank <= 1 ? 0.0f : 0.04f));
         if (tot >= 2u && na >= 1u &&
             ((na >= 2u && root_p1 >= min_r_na2) ||
              (tot >= 3u && root_p1 >= min_r_tot3) ||
-             (na == 1u && bonus_rank <= 1 && root_p1 >= 0.56f))) {
+             (na == 1u && bonus_rank == 0 && root_p1 >= 0.58f))) {
             df.last_sync_full_mass    = (full_m > 0.0f) ? full_m : root_p1;
             df.last_sync_root_alt_tok = -1;
             df.last_sync_root_alt_p   = 0.0f;

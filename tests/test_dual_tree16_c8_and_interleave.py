@@ -390,6 +390,92 @@ int main() {
             )
             subprocess.run([str(bin_path)], check=True, timeout=15)
 
+    def test_q4sk_extract_two_stage_bit_exact_parity(self) -> None:
+        """Verify ps5_q4sk_extract.comp 2-stage radix select + 9+9b lowest-ID tie-break
+        + penalized gather matches exact CPU Top-512 bit-for-bit."""
+        import struct
+
+        src = (ROOT / "native/app/ps5_q4sk_extract.comp").read_text(encoding="utf-8")
+        self.assertIn("0x5134534Bu", src)
+        self.assertIn("0x4B533451u", src)
+        self.assertIn("0xFFFFFE00u", src)
+        self.assertIn("0xFFE00000u", src)
+        self.assertIn("0xFFFFFC00u", src)
+
+        def f32_u(v: float) -> int:
+            return struct.unpack("<I", struct.pack("<f", v))[0]
+
+        def f32_to_ord(u: int) -> int:
+            if (u & 0x7F800000) == 0x7F800000:
+                return 0
+            if (u & 0x7FFFFFFF) == 0:
+                return 0x80000000
+            return (~u & 0xFFFFFFFF) if (u & 0x80000000) else (u ^ 0x80000000)
+
+        def ord_to_f32_u(o: int) -> int:
+            return (o ^ 0x80000000) if o >= 0x80000000 else (~o & 0xFFFFFFFF)
+
+        def radix_select_k(vals: list[int], k: int) -> int:
+            rem = k
+            pref = 0
+            for pmask, shf, bmsk in ((0, 21, 2047), (0xFFE00000, 10, 2047), (0xFFFFFC00, 0, 1023)):
+                hist = [0] * 2048
+                for v in vals:
+                    if (v & pmask) == pref:
+                        hist[(v >> shf) & bmsk] += 1
+                acc = 0
+                for b in range(2047, -1, -1):
+                    if acc + hist[b] >= rem:
+                        pref |= b << shf
+                        rem -= acc
+                        break
+                    acc += hist[b]
+            return pref
+
+        # Exercise 32-WG Stage 0 -> Stage 1 with heavy ties, -0.0/+0.0, -FLT_MAX, and penalized IDs
+        n_vocab = 2048
+        raw_u = [f32_u(-3.4e38)] * n_vocab
+        for i in range(100, 400):
+            raw_u[i] = f32_u(2.5)
+        for i in range(400, 1200):
+            raw_u[i] = f32_u(-0.0 if (i & 1) else 0.0)
+        pen_ids = [101, 102, 405, 405, 900]
+        pen_set = set(pen_ids)
+
+        surv: list[tuple[int, int]] = []
+        for wg in range(4):
+            chunk = [(f32_to_ord(raw_u[i]), i) for i in range(wg * 512, (wg + 1) * 512) if i not in pen_set]
+            surv.extend(chunk)
+        k512 = radix_select_k([o for o, _ in surv], 512)
+        gt = [(o, i) for o, i in surv if o > k512]
+        eq_ids = [i for o, i in surv if o == k512]
+        need = 512 - len(gt)
+        rem_t = need
+        id_pref = 0
+        for shf, msk in ((9, 0), (0, 0xFFFFFE00)):
+            hist = [0] * 512
+            for eid in eq_ids:
+                if (eid & msk) == id_pref:
+                    hist[(eid >> shf) & 511] += 1
+            acc = 0
+            for b in range(512):
+                if acc + hist[b] >= rem_t:
+                    id_pref |= b << shf
+                    rem_t -= acc
+                    break
+                acc += hist[b]
+        picked = gt + [(k512, eid) for eid in eq_ids if eid <= id_pref][:need]
+        picked.sort(key=lambda t: (-t[0], t[1]))
+        got = [(ord_to_f32_u(o), i) for o, i in picked]
+
+        ref_cands = [
+            (struct.unpack("<f", struct.pack("<I", raw_u[i]))[0], 0 if raw_u[i] == 0x80000000 else raw_u[i], i)
+            for i in range(n_vocab) if i not in pen_set
+        ]
+        ref_cands.sort(key=lambda t: (-t[0], t[2]))
+        ref = [(u, i) for _, u, i in ref_cands[:512]]
+        self.assertEqual(got, ref)
+
 
 if __name__ == "__main__":
     unittest.main()

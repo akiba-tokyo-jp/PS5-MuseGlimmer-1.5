@@ -10427,10 +10427,14 @@ struct PrefixCacheHelper {
             }
             // Prefill Slot 1 chunks immediately (`seq_id = 3`); Slot 0's KV & state remain untouched!
             std::uint32_t p1_off = 0u;
+            std::uint32_t fin_base_1 = 0u, fin_cnt_1 = 0u;
             while (p1_off < L1) {
-                const std::uint32_t cnt = std::min<std::uint32_t>(256u, L1 - p1_off);
+                const std::uint32_t max_c = (p1_off + 512u <= 2048u) ? 512u : 256u;
+                const std::uint32_t cnt = std::min<std::uint32_t>(max_c, L1 - p1_off);
                 const bool is_fin = (p1_off + cnt >= L1);
                 run_head_prefill_chunk(1, p1_off, cnt, is_fin, tap_off_1, tap_cnt_1, pf_x27_1, pf_taps_1);
+                fin_base_1 = p1_off;
+                fin_cnt_1  = cnt;
                 if (!is_fin) {
                     dual_head.dual_slot_prefill_nonfinal_sync(
                         1u, static_cast<std::int32_t>(p1_off), cnt,
@@ -10438,8 +10442,6 @@ struct PrefixCacheHelper {
                 }
                 p1_off += cnt;
             }
-            const std::uint32_t fin_cnt_1  = ((L1 - 1u) % 256u) + 1u;
-            const std::uint32_t fin_base_1 = L1 - fin_cnt_1;
             seq_pf1 = dual_head.dual_slot_send_prefill_final_async(
                 1u, static_cast<std::int32_t>(fin_base_1), fin_cnt_1,
                 pf_x27_1.data(), pf_taps_1.data(), tap_off_1, tap_cnt_1,
@@ -10447,10 +10449,14 @@ struct PrefixCacheHelper {
         } else {
             const auto t_pf0 = ProfileClock::now();
             std::uint32_t p0_off = 0u;
+            std::uint32_t fin_base_0 = 0u, fin_cnt_0 = 0u;
             while (p0_off < L0) {
-                const std::uint32_t cnt = std::min<std::uint32_t>(256u, L0 - p0_off);
+                // Slot 1 has 0 live SWA cells during initial Slot 0 prefill, so 512-tok GL2-optimal tiles always fit!
+                const std::uint32_t cnt = std::min<std::uint32_t>(512u, L0 - p0_off);
                 const bool is_fin = (p0_off + cnt >= L0);
                 run_head_prefill_chunk(0, p0_off, cnt, is_fin, tap_off_0, tap_cnt_0, pf_x27_0, pf_taps_0);
+                fin_base_0 = p0_off;
+                fin_cnt_0  = cnt;
                 if (!is_fin) {
                     dual_head.dual_slot_prefill_nonfinal_sync(
                         0u, static_cast<std::int32_t>(p0_off), cnt,
@@ -10458,17 +10464,16 @@ struct PrefixCacheHelper {
                 }
                 p0_off += cnt;
             }
-            const std::uint32_t fin_cnt_0 = ((L0 - 1u) % 256u) + 1u;
-            const std::uint32_t fin_base_0 = L0 - fin_cnt_0;
             const std::uint32_t seq_pf0 = dual_head.dual_slot_send_prefill_final_async(
                 0u, static_cast<std::int32_t>(fin_base_0), fin_cnt_0,
                 pf_x27_0.data(), pf_taps_0.data(), tap_off_0, tap_cnt_0,
                 pf_use_q4sk[0], want_df_cfg[0], s0.dflash2_block_tokens, s0.dflash2_p_min);
 
-            // OVERLAP: Run Slot 1's first prefill chunk on Head GPU (`seq_id = 3`) WHILE Tail GPU runs Slot 0!
-            const std::uint32_t c1_first = std::min<std::uint32_t>(256u, L1);
+            // OVERLAP: Run Slot 1's first prefill chunk (512-tok!) on Head GPU (`seq_id = 3`) WHILE Tail GPU runs Slot 0!
+            const std::uint32_t c1_first = std::min<std::uint32_t>(512u, L1);
             const bool c1_first_is_fin = (c1_first >= L1);
             run_head_prefill_chunk(1, 0u, c1_first, c1_first_is_fin, tap_off_1, tap_cnt_1, pf_x27_1, pf_taps_1);
+            std::uint32_t fin_base_1 = 0u, fin_cnt_1 = c1_first;
 
             // Complete Slot 0 prefill & emit Slot 0's first SSE token immediately!
             dual_head.dual_slot_recv_prefill_final_complete(
@@ -10477,15 +10482,18 @@ struct PrefixCacheHelper {
             pending_tok[0] = sample_single_row(0, pf_rx_lg[0].data(), 0);
             (void)emit_slot_token(0, pending_tok[0]);
 
-            // Send Slot 1 prefill to Tail (finishing any remaining >256 chunks first)
+            // Send Slot 1 prefill to Tail (512-tok chunks while <= 2048, 256-tok beyond 2048 to preserve SWA slack!)
             if (!c1_first_is_fin) {
                 dual_head.dual_slot_prefill_nonfinal_sync(
                     1u, 0, c1_first, pf_x27_1.data(), pf_taps_1.data(), tap_off_1, tap_cnt_1);
                 std::uint32_t p1_off = c1_first;
                 while (p1_off < L1) {
-                    const std::uint32_t cnt = std::min<std::uint32_t>(256u, L1 - p1_off);
+                    const std::uint32_t max_c = (p1_off + 512u <= 2048u) ? 512u : 256u;
+                    const std::uint32_t cnt = std::min<std::uint32_t>(max_c, L1 - p1_off);
                     const bool is_fin = (p1_off + cnt >= L1);
                     run_head_prefill_chunk(1, p1_off, cnt, is_fin, tap_off_1, tap_cnt_1, pf_x27_1, pf_taps_1);
+                    fin_base_1 = p1_off;
+                    fin_cnt_1  = cnt;
                     if (!is_fin) {
                         dual_head.dual_slot_prefill_nonfinal_sync(
                             1u, static_cast<std::int32_t>(p1_off), cnt,
@@ -10494,8 +10502,6 @@ struct PrefixCacheHelper {
                     p1_off += cnt;
                 }
             }
-            const std::uint32_t fin_cnt_1  = ((L1 - 1u) % 256u) + 1u;
-            const std::uint32_t fin_base_1 = L1 - fin_cnt_1;
             seq_pf1 = dual_head.dual_slot_send_prefill_final_async(
                 1u, static_cast<std::int32_t>(fin_base_1), fin_cnt_1,
                 pf_x27_1.data(), pf_taps_1.data(), tap_off_1, tap_cnt_1,
