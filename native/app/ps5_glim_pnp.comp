@@ -152,7 +152,7 @@ void main() {
             }
             barrier();
 
-            if (p.tap_enable == 2u) {
+            if (p.tap_enable == 2u || p.tap_enable == 6u) {
                 for (uint lblk = grp; lblk < 104u; lblk += 16u) {
                     const float v = s_tap_half[(lblk << 5u) + lane];
                     float amax = abs(v);
@@ -180,8 +180,10 @@ void main() {
                             (uint(q) & 0xFFFFu) | ((uint(q_mate) & 0xFFFFu) << 16u);
                     }
                 }
-            } else {
-                const uint hslot = p.tap_enable - 3u;
+            }
+            if (p.tap_enable >= 3u) {
+                const uint hslot   = (p.tap_enable == 6u) ? 2u : (p.tap_enable - 3u);
+                const uint q4_off16 = (p.tap_enable == 6u) ? 0u : (p.tap_off << 1u);
                 for (uint lblk = grp; lblk < 104u; lblk += 16u) {
                     const float v = s_tap_half[(lblk << 5u) + lane];
                     float amax = abs(v);
@@ -205,7 +207,7 @@ void main() {
                     const uint  qb_next = subgroupShuffleXor(qb, 1u);
 
                     const uint blk      = half_idx * 104u + lblk;
-                    const uint h16_base = (p.tap_off << 1u) + col * 5616u + hslot * 1872u + blk * 9u;
+                    const uint h16_base = q4_off16 + col * 5616u + hslot * 1872u + blk * 9u;
                     if (lane == 0u) {
                         data_tap16[h16_base] = uint16_t(d_pk & 0xFFFFu);
                     }

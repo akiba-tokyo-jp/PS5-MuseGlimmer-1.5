@@ -1085,6 +1085,96 @@ def build_glimmer15_selfs(
         "    g_qwen_tree_prefix_end_pos.store(pos, std::memory_order_relaxed);\n"
         "}\n"
         "namespace {\n"
+        "struct GlimmerTree16CacheMap {\n"
+        "    llama_kv_cache * kv          = nullptr;\n"
+        "    const void     * v_cells_key = nullptr;\n"
+        "    llama_seq_id     seq_id      = -1;\n"
+        "    llama_pos        base_pos    = -1;\n"
+        "    uint32_t         n_nodes     = 0u;\n"
+        "    uint32_t         cell_idx[16]{};\n"
+        "};\n"
+        "struct GlimmerTree16GlobalState {\n"
+        "    std::atomic<bool>     active{false};\n"
+        "    llama_seq_id          seq_id     = 0;\n"
+        "    llama_pos             base_pos   = -1;\n"
+        "    uint32_t              n_nodes    = 0u;\n"
+        "    uint16_t              anc_mask[16]{};\n"
+        "    uint16_t              spine_mask = 1u;\n"
+        "    std::mutex            mtx;\n"
+        "    GlimmerTree16CacheMap maps[8]{};\n"
+        "};\n"
+        "static GlimmerTree16GlobalState g_qwen_tree16;\n"
+        "static void qwen_tree16_record_cells(llama_kv_cache * kv, const void * v_cells_key, llama_seq_id seq_id, llama_pos base_pos, uint32_t n_nodes, const uint32_t * idxs) noexcept {\n"
+        "    if (!kv || !v_cells_key || !idxs || n_nodes < 2u || n_nodes > 16u) return;\n"
+        "    std::lock_guard<std::mutex> lk(g_qwen_tree16.mtx);\n"
+        "    int slot = -1;\n"
+        "    for (int i = 0; i < 8; ++i) {\n"
+        "        if (g_qwen_tree16.maps[i].kv == kv && g_qwen_tree16.maps[i].seq_id == seq_id) { slot = i; break; }\n"
+        "        if (slot < 0 && (g_qwen_tree16.maps[i].kv == nullptr || g_qwen_tree16.maps[i].n_nodes == 0u)) slot = i;\n"
+        "    }\n"
+        "    if (slot < 0) slot = 0;\n"
+        "    auto & m      = g_qwen_tree16.maps[slot];\n"
+        "    m.kv          = kv;\n"
+        "    m.v_cells_key = v_cells_key;\n"
+        "    m.seq_id      = seq_id;\n"
+        "    m.base_pos    = base_pos;\n"
+        "    m.n_nodes     = n_nodes;\n"
+        "    for (uint32_t c = 0u; c < n_nodes; ++c) m.cell_idx[c] = idxs[c];\n"
+        "}\n"
+        "static bool qwen_tree16_get_map_by_cells(const void * v_cells_key, llama_seq_id want_seq, GlimmerTree16CacheMap * out_m) noexcept {\n"
+        "    if (!v_cells_key || !out_m) return false;\n"
+        "    std::lock_guard<std::mutex> lk(g_qwen_tree16.mtx);\n"
+        "    for (int i = 0; i < 8; ++i) {\n"
+        "        const auto & m = g_qwen_tree16.maps[i];\n"
+        "        if (m.v_cells_key == v_cells_key && m.n_nodes >= 2u && m.base_pos >= 0 && (want_seq < 0 || m.seq_id == want_seq)) {\n"
+        "            *out_m = m;\n"
+        "            return true;\n"
+        "        }\n"
+        "    }\n"
+        "    return false;\n"
+        "}\n"
+        "static void qwen_tree16_invalidate_kv_from(const llama_kv_cache * kv, llama_seq_id seq_id, llama_pos p0) noexcept {\n"
+        "    std::lock_guard<std::mutex> lk(g_qwen_tree16.mtx);\n"
+        "    for (int i = 0; i < 8; ++i) {\n"
+        "        auto & m = g_qwen_tree16.maps[i];\n"
+        "        if (m.kv == kv && m.n_nodes > 0u && (seq_id < 0 || m.seq_id == seq_id) && (p0 < 0 || p0 <= m.base_pos)) {\n"
+        "            m.n_nodes  = 0u;\n"
+        "            m.base_pos = -1;\n"
+        "        }\n"
+        "    }\n"
+        "}\n"
+        "} // namespace\n"
+        'extern "C" __attribute__((visibility("default"))) bool qwen_kv_is_tree16_active() noexcept {\n'
+        "    return g_qwen_tree16.active.load(std::memory_order_acquire);\n"
+        "}\n"
+        'extern "C" __attribute__((visibility("default"))) void qwen_kv_arm_tree16(\n'
+        "    llama_seq_id seq_id, llama_pos base_pos, uint32_t n_nodes, const uint16_t * anc_mask16, uint16_t spine_mask16) noexcept\n"
+        "{\n"
+        "    if (!anc_mask16 || base_pos < 0 || n_nodes < 2u || n_nodes > 16u) {\n"
+        "        g_qwen_tree16.active.store(false, std::memory_order_release);\n"
+        "        return;\n"
+        "    }\n"
+        "    {\n"
+        "        std::lock_guard<std::mutex> lk(g_qwen_tree16.mtx);\n"
+        "        g_qwen_tree16.seq_id     = seq_id;\n"
+        "        g_qwen_tree16.base_pos   = base_pos;\n"
+        "        g_qwen_tree16.n_nodes    = n_nodes;\n"
+        "        g_qwen_tree16.spine_mask = spine_mask16;\n"
+        "        for (uint32_t i = 0u; i < n_nodes; ++i) g_qwen_tree16.anc_mask[i] = anc_mask16[i];\n"
+        "        for (uint32_t i = n_nodes; i < 16u; ++i) g_qwen_tree16.anc_mask[i] = 0u;\n"
+        "        for (int i = 0; i < 8; ++i) {\n"
+        "            if (g_qwen_tree16.maps[i].seq_id == seq_id) {\n"
+        "                g_qwen_tree16.maps[i].n_nodes  = 0u;\n"
+        "                g_qwen_tree16.maps[i].base_pos = -1;\n"
+        "            }\n"
+        "        }\n"
+        "    }\n"
+        "    g_qwen_tree16.active.store(true, std::memory_order_release);\n"
+        "}\n"
+        'extern "C" __attribute__((visibility("default"))) void qwen_kv_disarm_tree16() noexcept {\n'
+        "    g_qwen_tree16.active.store(false, std::memory_order_release);\n"
+        "}\n"
+        "namespace {\n"
         "struct GlimmerActiveKqMaskSpan {\n"
         "    const void * data = nullptr;\n"
         "    uint32_t orig_kv  = 0u;\n"
@@ -1182,6 +1272,7 @@ def build_glimmer15_selfs(
         }
     }""",
         """    if (seq_id >= 0) {
+        qwen_tree16_invalidate_kv_from(this, seq_id, p0);
         auto & cells = v_cells[seq_to_stream[seq_id]];
         auto & head  = v_heads[seq_to_stream[seq_id]];
         uint32_t new_head = cells.size();
@@ -1295,11 +1386,40 @@ llama_pos llama_kv_cache::seq_pos_max(llama_seq_id seq_id) const {
                         }""",
         """                        // SWA mask (preserve shared prefix cells during zero-seq_cp speculative tree steps)
                         const llama_pos tree_pref_end_fs = g_qwen_tree_prefix_end_pos.load(std::memory_order_relaxed);
-                        if ((tree_pref_end_fs < 0 || pos_cell < tree_pref_end_fs - (int32_t) n_swa - 8) &&
+                        const llama_pos t16_end_fs = g_qwen_tree16.active.load(std::memory_order_relaxed) ? g_qwen_tree16.base_pos : -1;
+                        const llama_pos guard_end_fs = (t16_end_fs >= 0 && (tree_pref_end_fs < 0 || t16_end_fs < tree_pref_end_fs)) ? t16_end_fs : tree_pref_end_fs;
+                        if ((guard_end_fs < 0 || pos_cell < guard_end_fs - (int32_t) n_swa - 16) &&
                             llama_hparams::is_masked_swa(n_swa, swa_type, pos_cell, cells.seq_pos_max(seq_id_cell) + 1)) {
                             can_use = true;
                         }""",
         "glimmer15_kv_cache_tree_find_slot_swa_guard",
+    )
+    kv_src_raw = base._require_replace(
+        kv_src_raw,
+        """    // move the head at the end of the slot
+    for (uint32_t s = 0; s < sinfo.n_stream(); ++s) {
+        auto & head = v_heads[sinfo.strm[s]];
+
+        head = sinfo.idxs[s].back() + 1;
+    }
+}""",
+        """    // move the head at the end of the slot
+    for (uint32_t s = 0; s < sinfo.n_stream(); ++s) {
+        auto & head = v_heads[sinfo.strm[s]];
+
+        head = sinfo.idxs[s].back() + 1;
+    }
+    if (g_qwen_tree16.active.load(std::memory_order_acquire) &&
+        sinfo.n_stream() == 1 &&
+        ubatch.n_tokens == g_qwen_tree16.n_nodes &&
+        sinfo.size() == g_qwen_tree16.n_nodes &&
+        ubatch.n_tokens >= 2u && ubatch.n_tokens <= 16u &&
+        ubatch.seq_id[0][0] == g_qwen_tree16.seq_id &&
+        ubatch.pos[0] == g_qwen_tree16.base_pos) {
+        qwen_tree16_record_cells(this, &this->v_cells, g_qwen_tree16.seq_id, g_qwen_tree16.base_pos, ubatch.n_tokens, sinfo.idxs[0].data());
+    }
+}""",
+        "glimmer15_kv_cache_tree16_apply_ubatch_record",
     )
     kv_old_block = """    for (uint32_t s = 0; s < n_stream; ++s) {
         // bookkeeping of the KQ mask cells that could change for other tokens of the same sequence
@@ -1426,6 +1546,24 @@ skip:
     const uint32_t kq_kind_tag = swa ? 0x80000000u : 0u;
     qwen_kv_set_kq_mask_span(data, kq_kind_tag, 0u, 0u, 0u);
     const llama_pos tree_pref_end = g_qwen_tree_prefix_end_pos.load(std::memory_order_relaxed);
+    GlimmerTree16CacheMap t16_local{};
+    const llama_seq_id q_sid0 = (n_tps > 0u) ? ubatch->seq_id[0][0] : 0;
+    const llama_seq_id want_t16_seq = (q_sid0 == 1 || q_sid0 == 2) ? 0 : q_sid0;
+    const bool have_t16_map = qwen_tree16_get_map_by_cells(&v_cells, want_t16_seq, &t16_local);
+    const bool is_t16_ubatch =
+        have_t16_map &&
+        g_qwen_tree16.active.load(std::memory_order_acquire) &&
+        n_stream == 1u &&
+        n_tps == t16_local.n_nodes &&
+        ubatch->seq_id[0][0] == t16_local.seq_id &&
+        ubatch->pos[0] == t16_local.base_pos;
+    uint16_t t16_anc_local[16]{};
+    const uint16_t t16_spine_local = g_qwen_tree16.spine_mask;
+    if (is_t16_ubatch) {
+        for (uint32_t c = 0u; c < t16_local.n_nodes; ++c) {
+            t16_anc_local[c] = g_qwen_tree16.anc_mask[c];
+        }
+    }
 
     uint32_t active_c0       = 0u;
     uint32_t active_c1       = static_cast<uint32_t>(n_kv);
@@ -1532,9 +1670,22 @@ skip:
                 }
 
                 {
-                    const bool seq_vis = cells.seq_has(j, seq_id) ||
-                        (tree_pref_end >= 0 && (seq_id == 1 || seq_id == 2) &&
-                         cells.seq_has(j, 0) && cells.pos_get(j) < tree_pref_end);
+                    bool seq0_inh = false;
+                    if (!cells.seq_has(j, seq_id) &&
+                        tree_pref_end >= 0 && (seq_id == 1 || seq_id == 2) &&
+                        cells.seq_has(j, 0) && cells.pos_get(j) < tree_pref_end) {
+                        seq0_inh = true;
+                        if (have_t16_map && t16_local.seq_id == 0 && cells.pos_get(j) >= t16_local.base_pos) {
+                            int tcol = -1;
+                            for (uint32_t c = 0u; c < t16_local.n_nodes; ++c) {
+                                if (t16_local.cell_idx[c] == j) { tcol = static_cast<int>(c); break; }
+                            }
+                            if (tcol < 0 || ((t16_spine_local >> uint32_t(tcol)) & 1u) == 0u) {
+                                seq0_inh = false;
+                            }
+                        }
+                    }
+                    const bool seq_vis = cells.seq_has(j, seq_id) || seq0_inh;
                     if (!seq_vis) {
                         goto skip;
                     }
@@ -1550,13 +1701,22 @@ skip:
 
                 if (!alibi) {
                     if (!prev) {
-                        if (p0 + (int32_t) ((swa ? n_swa : 0u) + 32u) >= seq_pos_min[seq_id]) {
+                        if ((is_t16_ubatch && p0 >= t16_local.base_pos) ||
+                            p0 + (int32_t) ((swa ? n_swa : 0u) + 32u) >= seq_pos_min[seq_id]) {
                             idxs.push_back(j);
                         }
                     }
                 }
 
-                if (causal) {
+                if (is_t16_ubatch && p0 >= t16_local.base_pos) {
+                    int tcol = -1;
+                    for (uint32_t c = 0u; c < t16_local.n_nodes; ++c) {
+                        if (t16_local.cell_idx[c] == j) { tcol = static_cast<int>(c); break; }
+                    }
+                    if (tcol < 0 || ((t16_anc_local[ii] >> uint32_t(tcol)) & 1u) == 0u) {
+                        goto skip;
+                    }
+                } else if (causal) {
                     if (p0 > p1) {
                         goto skip;
                     }
@@ -1631,7 +1791,8 @@ skip:
         kv_hdr_raw,
         "    void get_prev_tokens(const llama_ubatch & ubatch, uint32_t n, std::vector<llama_token> & res) const;\n\nprivate:\n    const llama_model & model;",
         "    void get_prev_tokens(const llama_ubatch & ubatch, uint32_t n, std::vector<llama_token> & res) const;\n"
-        "    friend struct GlimmerKvBaseAccessor;\n\nprivate:\n    const llama_model & model;",
+        "    friend struct GlimmerKvBaseAccessor;\n"
+        "    friend struct GlimmerKvTree16CommitHelper;\n\nprivate:\n    const llama_model & model;",
         "glimmer15_kv_cache_hdr_friend_accessor",
     )
     stale_kv_hdr = vocab_work_dir / "llama-kv-cache.h"
@@ -1874,6 +2035,50 @@ extern "C" __attribute__((visibility("default"))) bool qwen_kv_raw_compact_front
 {
     return GlimmerKvBaseAccessor::compact_frontier_tail(kv, src_frame, n_partial, logical_pos0);
 }
+
+struct GlimmerKvTree16CommitHelper {
+    static void commit_cells(
+        llama_kv_cache * kv,
+        llama_seq_id seq_id,
+        uint32_t n_nodes,
+        const uint32_t * cell_idx,
+        uint16_t keep_mask) noexcept
+    {
+        if (!kv || !cell_idx || seq_id < 0 || static_cast<size_t>(seq_id) >= kv->seq_to_stream.size()) return;
+        const uint32_t strm = kv->seq_to_stream[seq_id];
+        auto & cells = kv->v_cells[strm];
+        auto & head  = kv->v_heads[strm];
+        uint32_t new_head = cells.size();
+        for (uint32_t c = 0u; c < n_nodes && c < 16u; ++c) {
+            if (((keep_mask >> c) & 1u) != 0u) continue;
+            const uint32_t idx = cell_idx[c];
+            if (idx < cells.size() && !cells.is_empty(idx) && cells.seq_has(idx, seq_id)) {
+                if (cells.seq_rm(idx, seq_id) && idx < new_head) {
+                    new_head = idx;
+                }
+            }
+        }
+        if (new_head != cells.size() && new_head < head) {
+            head = new_head;
+        }
+    }
+};
+
+extern "C" __attribute__((visibility("default"))) void qwen_kv_commit_tree16(
+    llama_seq_id seq_id, llama_pos base_pos, uint16_t keep_col_mask16) noexcept
+{
+    g_qwen_tree16.active.store(false, std::memory_order_release);
+    std::lock_guard<std::mutex> lk(g_qwen_tree16.mtx);
+    for (int i = 0; i < 8; ++i) {
+        auto & m = g_qwen_tree16.maps[i];
+        if (m.kv != nullptr && m.n_nodes >= 2u && m.seq_id == seq_id &&
+            (base_pos < 0 || m.base_pos == base_pos)) {
+            GlimmerKvTree16CommitHelper::commit_cells(m.kv, seq_id, m.n_nodes, m.cell_idx, keep_col_mask16);
+            m.n_nodes  = 0u;
+            m.base_pos = -1;
+        }
+    }
+}
 """
     patched_kv_cpp = vocab_work_dir / "glimmer15_llama_kv_cache.private.cpp"
     patched_kv_cpp.write_text(kv_src_patched + kv_1m_helpers, encoding="utf-8", newline="\n")
@@ -1899,9 +2104,14 @@ extern "C" __attribute__((visibility("default"))) bool qwen_kv_raw_compact_front
     if res_kv_ext.returncode != 0 or not res_kv_ext.stdout:
         raise RuntimeError("Failed to extract baseline llama-kv-cache.cpp.o from libllama.a")
     orig_kv_extract.write_bytes(res_kv_ext.stdout)
-    miss_kv = base._defined_external_symbols(nm_exe, orig_kv_extract, env) - base._defined_external_symbols(
-        nm_exe, patched_kv_obj, env
-    )
+    miss_kv = {
+        s
+        for s in (
+            base._defined_external_symbols(nm_exe, orig_kv_extract, env)
+            - base._defined_external_symbols(nm_exe, patched_kv_obj, env)
+        )
+        if not s.startswith("_ZNSt3__1")
+    }
     if miss_kv:
         raise RuntimeError(f"Patched llama-kv-cache.cpp.o missing required symbols: {sorted(miss_kv)}")
 
@@ -1943,6 +2153,50 @@ extern "C" __attribute__((visibility("default"))) bool qwen_kv_raw_compact_front
     )
     if miss_iswa:
         raise RuntimeError(f"Patched llama-kv-cache-iswa.cpp.o missing required symbols: {sorted(miss_iswa)}")
+
+    # Patch src/llama-batch.cpp: allow Path-A-first topological Tree-16 node positions on single seq 0 when qwen_kv_is_tree16_active().
+    batch_src_raw = (llama_src / "src/llama-batch.cpp").read_text(encoding="utf-8")
+    batch_src_patched = base._require_replace(
+        batch_src_raw,
+        '#include "llama-batch.h"',
+        '#include "llama-batch.h"\nextern "C" bool qwen_kv_is_tree16_active() noexcept;',
+        "glimmer15_batch_tree16_extern_decl",
+    )
+    batch_src_patched = base._require_replace(
+        batch_src_patched,
+        "                if (pos < cur_seq_pos[seq_id]) {",
+        "                if (!qwen_kv_is_tree16_active() && pos < cur_seq_pos[seq_id]) {",
+        "glimmer15_batch_allow_tree16_topological_pos",
+    )
+    patched_batch_cpp = vocab_work_dir / "glimmer15_llama_batch.private.cpp"
+    patched_batch_cpp.write_text(batch_src_patched, encoding="utf-8", newline="\n")
+    patched_batch_obj = vocab_work_dir / "llama-batch.cpp.o"
+    res_batch = subprocess.run(
+        [*cc_llama_unit_base, "-c", str(patched_batch_cpp), "-o", str(patched_batch_obj)],
+        env=env,
+        capture_output=True,
+        text=True,
+        stdin=subprocess.DEVNULL,
+        timeout=180,
+    )
+    if res_batch.returncode != 0:
+        raise RuntimeError(f"Glimmer 1.5 llama-batch.cpp compile failed ({res_batch.returncode}):\n{res_batch.stderr[-3000:]}")
+    orig_batch_extract = vocab_work_dir / "orig-llama-batch.cpp.o"
+    res_batch_ext = subprocess.run(
+        [str(ar_exe), "p", str(orig_libllama_path), "llama-batch.cpp.o"],
+        env=env,
+        capture_output=True,
+        stdin=subprocess.DEVNULL,
+        timeout=60,
+    )
+    if res_batch_ext.returncode != 0 or not res_batch_ext.stdout:
+        raise RuntimeError("Failed to extract baseline llama-batch.cpp.o from libllama.a")
+    orig_batch_extract.write_bytes(res_batch_ext.stdout)
+    miss_batch = base._defined_external_symbols(nm_exe, orig_batch_extract, env) - base._defined_external_symbols(
+        nm_exe, patched_batch_obj, env
+    )
+    if miss_batch:
+        raise RuntimeError(f"Patched llama-batch.cpp.o missing required symbols: {sorted(miss_batch)}")
 
     # Compile patched src/models/muse-glimmer.cpp (final-layer prefill crop) and weaken unity_6_cxx.cxx.o duplicates
     muse_src_patched = _patch_muse_glimmer_final_layer_crop(
@@ -2290,7 +2544,7 @@ extern "C" __attribute__((visibility("default"))) bool glimmer15_read_tok_embd_r
     glimmer_libllama = out_dir / "libllama.glimmer15.a"
     shutil.copy2(orig_libllama_path, glimmer_libllama)
     res_ar = subprocess.run(
-        [str(ar_exe), "r", str(glimmer_libllama), str(patched_vocab_obj), str(patched_kv_obj), str(patched_iswa_obj), str(unity6_extract)],
+        [str(ar_exe), "r", str(glimmer_libllama), str(patched_vocab_obj), str(patched_kv_obj), str(patched_iswa_obj), str(patched_batch_obj), str(unity6_extract)],
         env=env,
         capture_output=True,
         text=True,

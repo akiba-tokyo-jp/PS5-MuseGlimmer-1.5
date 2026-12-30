@@ -58,7 +58,7 @@ layout(binding = 6) readonly  buffer LutBuf4 { uvec4 lut4[];     };
 
 #if defined(DATA_A_IQ4_XS)
 shared uint s_iq4nl_pair_f16[256];
-#if defined(GLIM_PK_FP16) && (N_CP <= 3)
+#if defined(GLIM_PK_FP16) && (N_CP <= 4)
 #define GLIM_IQ4_COOP_LDS 1
 shared f16vec2 s_hb_lo[2][N_CP][4][64];
 shared f16vec2 s_hb_hi[2][N_CP][4][64];

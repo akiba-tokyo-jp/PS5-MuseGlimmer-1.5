@@ -39,12 +39,14 @@ void main() {
         return;
     }
 
-    const uint lane     = gl_SubgroupInvocationID;
-    const uint wid      = gl_SubgroupID;
-    const uint layer_id = p.layer_idx & 0xFFu;
-    const uint v_stride = ((p.layer_idx >> 8u) != 0u) ? (p.layer_idx >> 8u) : 1024u;
-    const uint kv_head  = q_head >> 2u;
-    const int  pos_q    = p.pos_base + int(q_col);
+    const uint lane      = gl_SubgroupInvocationID;
+    const uint wid       = gl_SubgroupID;
+    const uint layer_id  = p.layer_idx & 0x3Fu;
+    const bool half_ring = ((p.layer_idx & 0x40u) != 0u);
+    const uint half_base = ((p.layer_idx & 0x80u) != 0u) ? 1280u : 0u;
+    const uint v_stride  = ((p.layer_idx >> 8u) != 0u) ? (p.layer_idx >> 8u) : 1024u;
+    const uint kv_head   = q_head >> 2u;
+    const int  pos_q     = p.pos_base + int(q_col);
 
     const uint q_base = p.q_off + (q_col * 32u + q_head) * 128u;
     const vec2 q_pair = vec2(qk_f32[q_base + lane], qk_f32[q_base + 64u + lane]) * 0.08838834764831845f;
@@ -53,10 +55,10 @@ void main() {
     float l_sum = 0.0f;
     vec2  acc   = vec2(0.0f);
 
-    // 1. 4-Wave64 Split-K SWA-2048 Injected Target Context KV Ring
-    const int start_pos = max(p.min_kv_pos, pos_q - 2047);
+    // 1. 4-Wave64 Split-K SWA-2048 (or 1280-slot half-ring in 2-request interleaved mode) Injected Target Context KV Ring
+    const int start_pos = max(p.min_kv_pos, pos_q - (half_ring ? 1215 : 2047));
     for (int pos = start_pos + int(wid); pos <= p.max_kv_pos; pos += 4) {
-        const uint slot = uint(pos) % 2560u;
+        const uint slot = half_ring ? (half_base + (uint(pos) % 1280u)) : (uint(pos) % 2560u);
         if (kv_u32[13107200u + slot] != (p.req_tag | (uint(pos) & 0xFFFFFu))) {
             continue;
         }

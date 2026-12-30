@@ -186,6 +186,18 @@ struct GlimmerDFlash2VkState {
     uint32_t req_gen = 1u;
     int32_t  kv_min_pos = 1;
     int32_t  kv_max_pos = 0;
+    bool     dual_half_ring_mode = false;
+    uint32_t active_half_slot    = 0u; // 0 -> [0..1280), 1 -> [1280..2560)
+    uint32_t saved_slot_req_gen[2]{ 1u, 2048u };
+    int32_t  saved_slot_min_pos[2]{ 1, 1 };
+    int32_t  saved_slot_max_pos[2]{ 0, 0 };
+
+    uint32_t ops_half_ring_flags() const noexcept {
+        return dual_half_ring_mode ? (0x08u | ((active_half_slot != 0u) ? 0x80u : 0u)) : 0u;
+    }
+    uint32_t attn_half_ring_flags() const noexcept {
+        return dual_half_ring_mode ? (0x40u | ((active_half_slot != 0u) ? 0x80u : 0u)) : 0u;
+    }
 
     static constexpr uint32_t kDf2TotalVocabGroups    = 50512u; // 202,048 / 4
     static constexpr uint32_t kDf2DynamicShortlistCap = kDf2ShortlistMaxGrps - kGlimmerEagleStaticShortlistGroups; // 4,096
@@ -389,16 +401,24 @@ static inline void qwen_glim_prepare_pnpf_direct_tap(
                 (g_glim_head_tap.head_n_layer >= 26u) &&
                 g_glim_head_tap.want_wire_pack.load(std::memory_order_relaxed);
             if (use_gpu_wire_pack) {
-                // Plan D: Pack boundary x27 -> Q16_0 in slot 3 (14,144 B/col) and [tap1, tap13, tap25]
+                // Plan D: Pack boundary x27/x25 -> Q16_0 in slot 3 (14,144 B/col) and [tap1, tap13, tap25]
                 // -> column-interleaved Q4_0 in slot 0 (11,232 B/col) directly inside ps5_glim_pnp.comp!
+                // On 26L Head (`boundary_il == 25`), `tap_enable = 6` writes BOTH Q16_0 slot 3 AND Q4_0 tap25 in 1 pass!
+                const bool dual_bndry_tap25 =
+                    (hslot == 3) && (boundary_il == 25) &&
+                    g_glim_head_tap.want_dflash_taps.load(std::memory_order_relaxed);
                 const size_t dst_off = (hslot == 3) ? (3ull * kHeadTapSlotBytes) : 0ull;
                 const size_t req_sz  = (hslot == 3) ? (size_t(n_cols) * 14144ull) : (size_t(n_cols) * 11232ull);
                 if (dst_off + req_sz <= g_glim_head_tap.capture_buf->size) {
                     *out_tap_sb      = { g_glim_head_tap.capture_buf, 0u, g_glim_head_tap.capture_buf->size };
-                    *out_tap_enable  = (hslot == 3) ? 2u : (3u + uint32_t(hslot));
+                    *out_tap_enable  = dual_bndry_tap25 ? 6u : ((hslot == 3) ? 2u : (3u + uint32_t(hslot)));
                     *out_tap_f32_off = static_cast<uint32_t>(dst_off / sizeof(float));
                     g_glim_head_tap.captured_cols[size_t(hslot)] = n_cols;
                     g_glim_head_tap.captured_mask |= (1u << uint32_t(hslot));
+                    if (dual_bndry_tap25) {
+                        g_glim_head_tap.captured_cols[2] = n_cols;
+                        g_glim_head_tap.captured_mask |= (1u << 2u);
+                    }
                     g_glim_head_tap.wire_packed_decode = true;
                 }
             } else {
@@ -623,21 +643,21 @@ static void qwen_df2_dispatch_iq4_matmul(
     uint32_t d_f32_stride,
     uint32_t n_cols)
 {
-    // Note: _c8 (N_CP=4) and _c12 (N_CP=6) disable GLIM_IQ4_COOP_LDS in ps5_glim_mmv.comp;
-    // swizzled multi_c4 (N_CP=2, GLIM_IQ4_COOP_LDS=1) is ~1.8x faster for n_cols = 7..16!
-    const bool multi_c4 = (n_cols >= 7u && n_cols <= 16u);
-    const bool use_gemm = (n_cols >= 17u);
-    const uint32_t col_blks = multi_c4 ? ((n_cols + 3u) >> 2u) : 1u;
+    // Single-pass Wave64 _c8 (N_CP=4 coop-LDS) for n_cols = 7..8 + 2D GEMM for n_cols >= 9:
+    const bool use_gemm = (n_cols >= 9u);
     vk_pipeline * pipe_ptr = nullptr;
     if (use_gemm) {
-        pipe_ptr = (n_cols <= 96u) ? &g_qwen_gdn_pipes.glim_gemm_m_iq4_xs : &g_qwen_gdn_pipes.glim_gemm_iq4_xs;
+        pipe_ptr = (n_cols <= 16u && g_qwen_gdn_pipes.glim_gemm_d_iq4_xs)
+            ? &g_qwen_gdn_pipes.glim_gemm_d_iq4_xs
+            : ((n_cols <= 64u) ? &g_qwen_gdn_pipes.glim_gemm_m_iq4_xs : &g_qwen_gdn_pipes.glim_gemm_iq4_xs);
     } else {
         pipe_ptr = (n_cols == 1u) ? &g_qwen_gdn_pipes.glim_mmv_iq4_xs_c1
                                   : ((n_cols == 2u) ? &g_qwen_gdn_pipes.glim_mmv_iq4_xs_c2
                                                     : ((n_cols == 3u) ? &g_qwen_gdn_pipes.glim_mmv_iq4_xs_c3
-                                                                      : ((n_cols == 4u || multi_c4) ? &g_qwen_gdn_pipes.glim_mmv_iq4_xs_c4
-                                                                                                    : ((n_cols == 5u) ? &g_qwen_gdn_pipes.glim_mmv_iq4_xs_c5
-                                                                                                                      : &g_qwen_gdn_pipes.glim_mmv_iq4_xs_c6))));
+                                                                      : ((n_cols == 4u) ? &g_qwen_gdn_pipes.glim_mmv_iq4_xs_c4
+                                                                                        : ((n_cols == 5u) ? &g_qwen_gdn_pipes.glim_mmv_iq4_xs_c5
+                                                                                                          : ((n_cols == 6u) ? &g_qwen_gdn_pipes.glim_mmv_iq4_xs_c6
+                                                                                                                            : &g_qwen_gdn_pipes.glim_mmv_iq4_xs_c8)))));
     }
     _Z37ggml_pipeline_request_descriptor_setsP23ggml_backend_vk_contextRNSt3__110shared_ptrI18vk_pipeline_structEEj(
         ctx, *pipe_ptr, 1u);
@@ -652,7 +672,7 @@ static void qwen_df2_dispatch_iq4_matmul(
     };
     ggml_vk_dispatch_pipeline(
         ctx, subctx, *pipe_ptr, { b_w, b_x, b_dst }, pc,
-        { use_gemm ? nrows : (nrows * col_blks), use_gemm ? n_cols : 1u, 1u });
+        { nrows, use_gemm ? n_cols : 1u, 1u });
 }
 
 } // namespace
@@ -793,6 +813,9 @@ extern "C" __attribute__((visibility("default"))) const float * qwen_glim_head_t
         } catch (...) {
             return nullptr;
         }
+    }
+    if (slot == 2u && g_glim_head_tap.head_n_layer == 26u) {
+        slot = 3u; // On 26L Head (layers 0..25), pnpf_25 is captured in boundary slot 3!
     }
     const size_t slot_float_off = size_t(slot) * (kHeadTapSlotBytes / sizeof(float));
     if ((g_glim_head_tap.captured_mask & (1u << slot)) == 0u ||
@@ -1269,8 +1292,10 @@ extern "C" __attribute__((visibility("default"))) bool qwen_glim_dflash2_is_read
 extern "C" __attribute__((visibility("default"))) void qwen_glim_dflash2_reset_kv() noexcept {
     std::lock_guard<std::mutex> lk(g_glim_dflash2.mtx);
     if (!g_glim_dflash2.loaded) return;
-    if (++g_glim_dflash2.req_gen >= 4095u) {
-        g_glim_dflash2.req_gen = 1u;
+    g_glim_dflash2.dual_half_ring_mode = false;
+    g_glim_dflash2.active_half_slot    = 0u;
+    if (++g_glim_dflash2.saved_slot_req_gen[0] >= 2047u) {
+        g_glim_dflash2.saved_slot_req_gen[0] = 1u;
         if (g_glim_dflash2.kv_buf && g_glim_dflash2.kv_buf->ptr) {
             std::memset(
                 static_cast<uint32_t *>(g_glim_dflash2.kv_buf->ptr) + 13107200u,
@@ -1279,11 +1304,70 @@ extern "C" __attribute__((visibility("default"))) void qwen_glim_dflash2_reset_k
             _mm_sfence();
         }
     }
+    if (++g_glim_dflash2.saved_slot_req_gen[1] >= 4094u || g_glim_dflash2.saved_slot_req_gen[1] < 2048u) {
+        g_glim_dflash2.saved_slot_req_gen[1] = 2048u;
+        if (g_glim_dflash2.kv_buf && g_glim_dflash2.kv_buf->ptr) {
+            std::memset(
+                static_cast<uint32_t *>(g_glim_dflash2.kv_buf->ptr) + 13107200u + 1280u,
+                0,
+                1280u * sizeof(uint32_t));
+            _mm_sfence();
+        }
+    }
+    g_glim_dflash2.req_gen = g_glim_dflash2.saved_slot_req_gen[0];
     g_glim_dflash2.kv_min_pos = 1;
     g_glim_dflash2.kv_max_pos = 0;
+    g_glim_dflash2.saved_slot_min_pos[0] = 1;
+    g_glim_dflash2.saved_slot_max_pos[0] = 0;
+    g_glim_dflash2.saved_slot_min_pos[1] = 1;
+    g_glim_dflash2.saved_slot_max_pos[1] = 0;
     g_glim_dflash2.sl_live_bits = g_glim_dflash2.sl_base_bits;
     qwen_df2_reset_dynamic_shortlist_meta_unlocked();
     g_glim_dflash2.idle_la.clear();
+}
+
+extern "C" __attribute__((visibility("default"))) void qwen_glim_dflash2_set_slot_mode(
+    uint32_t slot_idx,
+    bool dual_half_ring,
+    bool reset_slot) noexcept
+{
+    std::lock_guard<std::mutex> lk(g_glim_dflash2.mtx);
+    auto & df = g_glim_dflash2;
+    if (!df.loaded) return;
+    df.saved_slot_req_gen[df.active_half_slot] = df.req_gen;
+    df.saved_slot_min_pos[df.active_half_slot] = df.kv_min_pos;
+    df.saved_slot_max_pos[df.active_half_slot] = df.kv_max_pos;
+
+    const uint32_t dst_slot = dual_half_ring ? (slot_idx & 1u) : 0u;
+    const bool mode_changed = (df.dual_half_ring_mode != dual_half_ring) || (df.active_half_slot != dst_slot);
+    df.dual_half_ring_mode = dual_half_ring;
+    df.active_half_slot    = dst_slot;
+    if (mode_changed) {
+        df.idle_la.clear();
+    }
+    if (reset_slot) {
+        const uint32_t gen_lo = (dst_slot == 0u) ? 1u    : 2048u;
+        const uint32_t gen_hi = (dst_slot == 0u) ? 2047u : 4094u;
+        uint32_t g = df.saved_slot_req_gen[dst_slot] + 1u;
+        if (g < gen_lo || g >= gen_hi) {
+            g = gen_lo;
+            if (df.kv_buf && df.kv_buf->ptr) {
+                uint32_t * tag_u32 = static_cast<uint32_t *>(df.kv_buf->ptr) + 13107200u;
+                if (dual_half_ring) {
+                    std::memset(tag_u32 + dst_slot * 1280u, 0, 1280u * sizeof(uint32_t));
+                } else {
+                    std::memset(tag_u32, 0, 2560u * sizeof(uint32_t));
+                }
+                _mm_sfence();
+            }
+        }
+        df.saved_slot_req_gen[dst_slot] = g;
+        df.saved_slot_min_pos[dst_slot] = 1;
+        df.saved_slot_max_pos[dst_slot] = 0;
+    }
+    df.req_gen    = df.saved_slot_req_gen[dst_slot];
+    df.kv_min_pos = df.saved_slot_min_pos[dst_slot];
+    df.kv_max_pos = df.saved_slot_max_pos[dst_slot];
 }
 
 extern "C" __attribute__((visibility("default"))) void qwen_glim_dflash2_observe_tokens(
@@ -1319,22 +1403,26 @@ extern "C" __attribute__((visibility("default"))) void qwen_glim_dflash2_trim_kv
     auto & df = g_glim_dflash2;
     if (!df.loaded) return;
     df.idle_la.clear();
+    const uint32_t ring_mod  = df.dual_half_ring_mode ? 1280u : 2560u;
+    const uint32_t ring_base = df.dual_half_ring_mode ? (df.active_half_slot * 1280u) : 0u;
     if (new_len <= 0) {
         if (df.kv_max_pos >= df.kv_min_pos && df.kv_buf && df.kv_buf->ptr) {
-            uint32_t * tag_u32 = static_cast<uint32_t *>(df.kv_buf->ptr) + 13107200u;
-            std::memset(tag_u32, 0, 2560u * sizeof(uint32_t));
+            uint32_t * tag_u32 = static_cast<uint32_t *>(df.kv_buf->ptr) + 13107200u + ring_base;
+            std::memset(tag_u32, 0, ring_mod * sizeof(uint32_t));
             _mm_sfence();
         }
         df.kv_min_pos = 1;
         df.kv_max_pos = 0;
+        df.saved_slot_min_pos[df.active_half_slot] = 1;
+        df.saved_slot_max_pos[df.active_half_slot] = 0;
         return;
     }
     if (df.kv_max_pos >= new_len) {
         if (df.kv_buf && df.kv_buf->ptr) {
             uint32_t * tag_u32 = static_cast<uint32_t *>(df.kv_buf->ptr) + 13107200u;
-            const int32_t clr_beg = std::max<int32_t>(new_len, std::max<int32_t>(0, df.kv_max_pos - 2559));
+            const int32_t clr_beg = std::max<int32_t>(new_len, std::max<int32_t>(0, df.kv_max_pos - int32_t(ring_mod - 1u)));
             for (int32_t p = clr_beg; p <= df.kv_max_pos; ++p) {
-                tag_u32[static_cast<uint32_t>(p) % 2560u] = 0u;
+                tag_u32[ring_base + (static_cast<uint32_t>(p) % ring_mod)] = 0u;
             }
             _mm_sfence();
         }
@@ -1343,6 +1431,8 @@ extern "C" __attribute__((visibility("default"))) void qwen_glim_dflash2_trim_kv
             df.kv_min_pos = 1;
             df.kv_max_pos = 0;
         }
+        df.saved_slot_min_pos[df.active_half_slot] = df.kv_min_pos;
+        df.saved_slot_max_pos[df.active_half_slot] = df.kv_max_pos;
     }
 }
 
@@ -2008,7 +2098,7 @@ static bool qwen_glim_dflash2_inject_kv_impl(
                 const uint32_t v_off_l = kDf2WorkLogitsF32 + il * 65536u + 32768u;
                 QwenGlimDflash2OpsPushConstants pc_kv{
                     3u, m, 0u,
-                    (df.can_fuse_kv ? 3u : 1u) | (il << 4u) | req_gen_bits,
+                    (df.can_fuse_kv ? 3u : 1u) | df.ops_half_ring_flags() | (il << 4u) | req_gen_bits,
                     k_off_l, w_u32_off(lbase + 8u), v_off_l,
                     0u, 0u,
                     pos_base + int32_t(off)
@@ -2048,9 +2138,12 @@ static bool qwen_glim_dflash2_inject_kv_impl(
         if (pos_base < df.kv_min_pos) df.kv_min_pos = pos_base;
         if (end_pos > df.kv_max_pos)  df.kv_max_pos = end_pos;
     }
-    if (df.kv_max_pos - df.kv_min_pos >= 2500) {
-        df.kv_min_pos = df.kv_max_pos - 2499;
+    const int32_t max_ring_win = df.dual_half_ring_mode ? 1215 : 2499;
+    if (df.kv_max_pos - df.kv_min_pos > max_ring_win) {
+        df.kv_min_pos = df.kv_max_pos - max_ring_win;
     }
+    df.saved_slot_min_pos[df.active_half_slot] = df.kv_min_pos;
+    df.saved_slot_max_pos[df.active_half_slot] = df.kv_max_pos;
 
     const uint64_t us = static_cast<uint64_t>(
         std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - t0).count());
@@ -2377,12 +2470,13 @@ static uint32_t qwen_glim_dflash2_draft_block_impl(
         return 0u;
     }
     const uint32_t raw_b           = block_len & 0xFFu;
-    const uint32_t cap_draft       = (block_len >> 8u) & 0xFFu;
+    const uint32_t cap_draft       = (block_len >> 8u) & 0x7Fu;
     const bool force_linear_mode   = ((block_len & (1u << 18u)) != 0u);
-    const bool tree8_mode          = ((block_len & (1u << 16u)) != 0u) && !force_linear_mode;
+    const bool tree16_mode         = ((block_len & (1u << 25u)) != 0u) && !force_linear_mode;
+    const bool tree8_mode          = (((block_len & (1u << 16u)) != 0u) || tree16_mode) && !force_linear_mode;
     const bool remote_la_mode      = ((block_len & (1u << 17u)) != 0u);
     const bool emit_prefetch24     = !exact_kv_lattice_mode && !capture_pass_b_mode &&
-                                     tree8_mode && ((block_len & kDf2FlagEmitPrefetch24) != 0u);
+                                     tree8_mode && !tree16_mode && ((block_len & kDf2FlagEmitPrefetch24) != 0u);
     if (raw_b < 2u) {
         return 0u;
     }
@@ -2419,7 +2513,7 @@ static uint32_t qwen_glim_dflash2_draft_block_impl(
             : ((cap_draft >= 1u && cap_draft < (B - 1u)) ? cap_draft : (B - 1u)));
     const uint32_t K = exact_kv_lattice_mode
         ? K_lat
-        : (capture_pass_b_mode ? K_pass_b : ((capture_pass_a_mode || emit_prefetch24) ? (B - 1u) : eff_draft_cap));
+        : (capture_pass_b_mode ? K_pass_b : ((capture_pass_a_mode || emit_prefetch24 || tree16_mode) ? (B - 1u) : eff_draft_cap));
     const auto t0 = std::chrono::steady_clock::now();
 
     float * work_f32 = static_cast<float *>(df.work_buf->ptr);
@@ -2631,7 +2725,7 @@ static uint32_t qwen_glim_dflash2_draft_block_impl(
                 const uint32_t v_off_l = kDf2WorkLogitsF32 + il * 65536u + 32768u;
                 QwenGlimDflash2OpsPushConstants pc_kv{
                     3u, m_inj, 0u,
-                    (df.can_fuse_kv ? 3u : 1u) | (il << 4u) | req_gen_bits,
+                    (df.can_fuse_kv ? 3u : 1u) | df.ops_half_ring_flags() | (il << 4u) | req_gen_bits,
                     k_off_l, w_u32_off(lbase + 8u), v_off_l,
                     0u, 0u,
                     fused_inj->pos_base
@@ -2736,7 +2830,7 @@ static uint32_t qwen_glim_dflash2_draft_block_impl(
             // e) Non-causal SWA-2048 context ring + bidirectional block GQA-4 attention (4 GQA heads/WG -> -75% KV ring reads!)
             {
                 QwenGlimDflash2AttnPushConstants pc_at{
-                    df.can_fuse_qkv ? (il | (6144u << 8u)) : il,
+                    (df.can_fuse_qkv ? (il | (6144u << 8u)) : il) | df.attn_half_ring_flags(),
                     B, anchor_pos, eff_min_kv, eff_max_kv, req_tag,
                     kDf2WorkQRopeF32, kDf2WorkKRopeF32,
                     df.can_fuse_qkv ? (kDf2WorkGateTmpF32 + 5120u) : kDf2WorkVF32,
@@ -2891,29 +2985,21 @@ static uint32_t qwen_glim_dflash2_draft_block_impl(
                 ctx, subctx, g_qwen_gdn_pipes.glim_dflash2_lmh_sl_iq4_xs,
                 { b_out_w, b_work, b_work, b_work },
                 pc_sl, { sl_row_wgs * 16u * sl_col_blks, 1u, 1u });
+        } else if (!out_is_q3) {
+            qwen_df2_dispatch_iq4_matmul(
+                ctx, subctx, b_out_w, 6656u, df.n_vocab,
+                b_work, h_draft_off, 6656u,
+                b_work, kDf2WorkLogitsF32, df.n_vocab, K);
         } else {
-            const bool lmh_c8        = out_is_q3 ? (K >= 6u && K <= 8u) : (K >= 7u && K <= 8u);
-            const bool lmh_c12       = (!out_is_q3 && K >= 9u && K <= 12u);
-            const bool lmh_multi_c4  = (!lmh_c8 && !lmh_c12 && K >= 9u);
+            const bool lmh_c8        = (K >= 6u && K <= 8u);
+            const bool lmh_multi_c4  = (!lmh_c8 && K >= 9u);
             const uint32_t lmh_blks  = lmh_multi_c4 ? ((K + 3u) >> 2u) : 1u;
-            vk_pipeline * p_lmh = nullptr;
-            if (out_is_q3) {
-                p_lmh = (K == 1u) ? &g_qwen_gdn_pipes.glim_mmv_iq3_xxs_c1
-                                  : ((K == 2u) ? &g_qwen_gdn_pipes.glim_mmv_iq3_xxs_c2
-                                               : ((K == 3u) ? &g_qwen_gdn_pipes.glim_mmv_iq3_xxs_c3
-                                                            : ((K == 4u || lmh_multi_c4) ? &g_qwen_gdn_pipes.glim_mmv_iq3_xxs_c4
-                                                                                         : (lmh_c8 ? &g_qwen_gdn_pipes.glim_mmv_iq3_xxs_c8
-                                                                                                   : &g_qwen_gdn_pipes.glim_mmv_iq3_xxs_c5))));
-            } else {
-                p_lmh = (K == 1u) ? &g_qwen_gdn_pipes.glim_mmv_iq4_xs_c1
-                                  : ((K == 2u) ? &g_qwen_gdn_pipes.glim_mmv_iq4_xs_c2
-                                               : ((K == 3u) ? &g_qwen_gdn_pipes.glim_mmv_iq4_xs_c3
-                                                            : ((K == 4u || lmh_multi_c4) ? &g_qwen_gdn_pipes.glim_mmv_iq4_xs_c4
-                                                                                         : ((K == 5u) ? &g_qwen_gdn_pipes.glim_mmv_iq4_xs_c5
-                                                                                                      : ((K == 6u) ? &g_qwen_gdn_pipes.glim_mmv_iq4_xs_c6
-                                                                                                                   : (lmh_c8 ? &g_qwen_gdn_pipes.glim_mmv_iq4_xs_c8
-                                                                                                                             : &g_qwen_gdn_pipes.glim_mmv_iq4_xs_c12))))));
-            }
+            vk_pipeline * p_lmh = (K == 1u) ? &g_qwen_gdn_pipes.glim_mmv_iq3_xxs_c1
+                                            : ((K == 2u) ? &g_qwen_gdn_pipes.glim_mmv_iq3_xxs_c2
+                                                         : ((K == 3u) ? &g_qwen_gdn_pipes.glim_mmv_iq3_xxs_c3
+                                                                      : ((K == 4u || lmh_multi_c4) ? &g_qwen_gdn_pipes.glim_mmv_iq3_xxs_c4
+                                                                                                   : (lmh_c8 ? &g_qwen_gdn_pipes.glim_mmv_iq3_xxs_c8
+                                                                                                             : &g_qwen_gdn_pipes.glim_mmv_iq3_xxs_c5))));
             req_ds(*p_lmh);
             QwenGlimMatVecPushConstants pc_lmh{
                 6656u,
@@ -2924,18 +3010,11 @@ static uint32_t qwen_glim_dflash2_draft_block_impl(
                 kDf2WorkLogitsF32,
                 df.n_vocab
             };
-            if (out_is_q3) {
-                const vk_subbuffer b_lut_q3 = qwen_glim_lut_subbuffer(GGML_TYPE_IQ3_XXS);
-                ggml_vk_dispatch_pipeline(
-                    ctx, subctx, *p_lmh,
-                    { b_out_w, b_work, b_work, b_lut_q3 },
-                    pc_lmh, { df.n_vocab * lmh_blks, 1u, 1u });
-            } else {
-                ggml_vk_dispatch_pipeline(
-                    ctx, subctx, *p_lmh,
-                    { b_out_w, b_work, b_work },
-                    pc_lmh, { df.n_vocab * lmh_blks, 1u, 1u });
-            }
+            const vk_subbuffer b_lut_q3 = qwen_glim_lut_subbuffer(GGML_TYPE_IQ3_XXS);
+            ggml_vk_dispatch_pipeline(
+                ctx, subctx, *p_lmh,
+                { b_out_w, b_work, b_work, b_lut_q3 },
+                pc_lmh, { df.n_vocab * lmh_blks, 1u, 1u });
         }
         {
             QwenGlimDflash2OpsPushConstants pc_sel{
@@ -3018,8 +3097,14 @@ static uint32_t qwen_glim_dflash2_draft_block_impl(
     ctx->descriptor_set_idx = saved_ds_idx;
     ctx->pipeline_descriptor_set_requirements = saved_ds_req;
     if (do_fused_inj) {
+        const int32_t max_ring_win2 = df.dual_half_ring_mode ? 1215 : 2499;
+        if (next_kv_max - next_kv_min > max_ring_win2) {
+            next_kv_min = next_kv_max - max_ring_win2;
+        }
         df.kv_min_pos = next_kv_min;
         df.kv_max_pos = next_kv_max;
+        df.saved_slot_min_pos[df.active_half_slot] = df.kv_min_pos;
+        df.saved_slot_max_pos[df.active_half_slot] = df.kv_max_pos;
         df.inject_calls.fetch_add(1u, std::memory_order_relaxed);
         df.inject_tokens.fetch_add(fused_inj->n_tok, std::memory_order_relaxed);
         if (fused_inj->out_inject_ok) {
@@ -3379,6 +3464,7 @@ static uint32_t qwen_glim_dflash2_draft_block_impl(
         }
 
         if (inout_n_emit) *inout_n_emit = n_emit;
+
         const uint64_t us = static_cast<uint64_t>(
             std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - t0).count());
         df.draft_calls.fetch_add(1u, std::memory_order_relaxed);
@@ -3394,6 +3480,415 @@ static uint32_t qwen_glim_dflash2_draft_block_impl(
     //   and ONLY activate multi-sequence side branches (`Branch B / C`) when their net expected token gain >= 0.22f!
     const bool no_side_tree    = ((block_len & (1u << 15u)) != 0u);
     const bool stoch_wide_tree = ((block_len & kDf2FlagStochWideTree) != 0u);
+
+    if (tree16_mode) {
+        // Plan 1 (Single-seq0 Zero-seq_cp Sequoia Dynamic Tree-16 Builder):
+        // - Expands up to 15 draft tokens (`N = 2..16` verify columns) from the single-pass DFlash-2 block-diffusion lattice
+        // - Optimizes exact Dual-PS5 throughput `E(1 + m) / T_hw(1 + m)` across `_c2.._c6` and single-pass `128x16` `GLIM_GEMM_DEC`
+        // - Emits Path-A-first topological order into `out_draft_ids[0..31]`:
+        //     [0] = n_draft (0..15), [1] = n_a (0..15), [2..16] = draft_ids[0..14], [17..31] = parent_col[1..15]
+        std::memset(out_draft_ids, 0, (emit_prefetch24 ? 37u : 32u) * sizeof(int32_t));
+        const uint32_t max_t16_draft = std::min<uint32_t>(15u, (cap_draft >= 1u) ? cap_draft : 7u);
+        if (max_t16_draft == 0u || K == 0u) {
+            return 0u;
+        }
+
+        struct T16CandNode {
+            int32_t  tok;
+            int32_t  parent_pool_idx; // 0 = root, 1.. = earlier pool entry
+            uint32_t depth;           // 1..K
+            float    reach_p;
+            bool     on_init_spine;
+        };
+        T16CandNode pool[48]{};
+        uint32_t n_pool = 1u; // pool[0] is Root
+        pool[0] = T16CandNode{ anchor_tok_id, -1, 0u, 1.0f, true };
+
+        uint32_t spine_idx[16]{};
+        spine_idx[0] = 0u;
+        uint32_t init_na = 0u;
+        int32_t  step_id2[16]{}, step_id3[16]{};
+        float    step_p2[16]{},  step_p3[16]{}, spine_reach[16]{};
+        for (uint32_t s = 0u; s < 16u; ++s) { step_id2[s] = -1; step_id3[s] = -1; }
+        spine_reach[0] = 1.0f;
+
+        const uint32_t max_spine = std::min<uint32_t>(K, max_t16_draft);
+        int32_t cur_prev = anchor_tok_id;
+        float   cur_r    = 1.0f;
+        for (uint32_t step = 0u; step < max_spine && n_pool < 48u; ++step) {
+            int32_t id1 = -1, id2 = -1, id3 = -1;
+            float p1 = 0.0f, p2 = 0.0f, p3 = 0.0f;
+            if (!eval_step_top3(step, cur_prev, id1, p1, id2, p2, id3, p3) || id1 < 0) {
+                break;
+            }
+            const float alt_mass = ((id2 >= 0 && id2 != id1) ? p2 : 0.0f) +
+                                   ((id3 >= 0 && id3 != id1 && id3 != id2) ? p3 : 0.0f);
+            bool ok_step = false;
+            const float next_r_cand = cur_r * p1;
+            if (step == 0u) {
+                const float r_min = std::min<float>(p_min, stoch_wide_tree ? 0.35f : 0.36f);
+                ok_step = (p1 >= r_min) || (!no_side_tree && p1 >= (stoch_wide_tree ? 0.18f : 0.20f) && (p1 + alt_mass) >= (stoch_wide_tree ? 0.42f : 0.46f));
+            } else if (step == 1u) {
+                ok_step = (p1 >= (stoch_wide_tree ? 0.28f : (p_min * 0.88f)) && next_r_cand >= (stoch_wide_tree ? 0.115f : 0.155f)) ||
+                          (p1 >= (stoch_wide_tree ? 0.56f : 0.58f) && next_r_cand >= (stoch_wide_tree ? 0.115f : 0.120f));
+            } else if (step == 2u) {
+                ok_step = (p1 >= (stoch_wide_tree ? 0.26f : 0.28f) && next_r_cand >= (stoch_wide_tree ? 0.078f : 0.100f));
+            } else if (step == 3u) {
+                ok_step = (p1 >= 0.46f && next_r_cand >= (stoch_wide_tree ? 0.190f : 0.220f));
+            } else {
+                ok_step = (p1 >= 0.50f && next_r_cand >= (stoch_wide_tree ? 0.210f : 0.240f));
+            }
+            if (!ok_step) break;
+
+            const float next_r = cur_r * p1;
+            const uint32_t my_idx = n_pool++;
+            pool[my_idx] = T16CandNode{ id1, static_cast<int32_t>(spine_idx[step]), step + 1u, next_r, true };
+            spine_idx[step + 1u]   = my_idx;
+            spine_reach[step + 1u] = next_r;
+            step_id2[step] = (id2 >= 0 && id2 != id1) ? id2 : -1;
+            step_p2[step]  = (id2 >= 0 && id2 != id1) ? p2  : 0.0f;
+            step_id3[step] = (id3 >= 0 && id3 != id1 && id3 != id2) ? id3 : -1;
+            step_p3[step]  = (id3 >= 0 && id3 != id1 && id3 != id2) ? p3  : 0.0f;
+            ++init_na;
+            cur_prev = id1;
+            cur_r    = next_r;
+        }
+        if (init_na == 0u) {
+            return 0u;
+        }
+
+        const float min_fork_rp = 0.085f;
+        if (!no_side_tree) {
+            auto expand_branch = [&](uint32_t parent_pi, uint32_t step_idx, int32_t btok, float brp, uint32_t max_sub_depth) noexcept {
+                if (btok < 0 || brp < min_fork_rp || n_pool >= 48u) return;
+                const uint32_t b_pi = n_pool++;
+                pool[b_pi] = T16CandNode{ btok, static_cast<int32_t>(parent_pi), step_idx + 1u, brp, false };
+                if (max_sub_depth >= 1u && (step_idx + 1u) < K && brp >= (stoch_wide_tree ? 0.065f : 0.075f) && n_pool < 48u) {
+                    int32_t c1 = -1, c2 = -1, c3 = -1;
+                    float cp1 = 0.0f, cp2 = 0.0f, cp3 = 0.0f;
+                    if (eval_step_top3(step_idx + 1u, btok, c1, cp1, c2, cp2, c3, cp3) && c1 >= 0) {
+                        const float crp1 = brp * cp1;
+                        if (crp1 >= min_fork_rp && cp1 >= 0.28f && n_pool < 48u) {
+                            const uint32_t c1_pi = n_pool++;
+                            pool[c1_pi] = T16CandNode{ c1, static_cast<int32_t>(b_pi), step_idx + 2u, crp1, false };
+                            if (max_sub_depth >= 2u && (step_idx + 2u) < K && crp1 >= 0.085f && n_pool < 48u) {
+                                int32_t g1 = -1, g2 = -1, g3 = -1;
+                                float gp1 = 0.0f, gp2 = 0.0f, gp3 = 0.0f;
+                                if (eval_step_top3(step_idx + 2u, c1, g1, gp1, g2, gp2, g3, gp3) &&
+                                    g1 >= 0 && gp1 >= 0.36f && (crp1 * gp1) >= min_fork_rp) {
+                                    pool[n_pool++] = T16CandNode{ g1, static_cast<int32_t>(c1_pi), step_idx + 3u, crp1 * gp1, false };
+                                }
+                            }
+                        }
+                        if (step_idx == 0u && c2 >= 0 && c2 != c1 && cp2 >= 0.16f && (brp * cp2) >= (min_fork_rp + 0.01f) && n_pool < 48u) {
+                            pool[n_pool++] = T16CandNode{ c2, static_cast<int32_t>(b_pi), step_idx + 2u, brp * cp2, false };
+                        }
+                    }
+                }
+            };
+
+            const uint32_t fork_steps = std::min<uint32_t>(init_na, 4u);
+            for (uint32_t s = 0u; s < fork_steps; ++s) {
+                const float base_rp = spine_reach[s];
+                if (step_id2[s] >= 0 && step_p2[s] >= 0.065f) {
+                    expand_branch(spine_idx[s], s, step_id2[s], base_rp * step_p2[s], (s <= 1u) ? 2u : 1u);
+                }
+                if (s <= 2u && step_id3[s] >= 0 && step_p3[s] >= 0.060f) {
+                    expand_branch(spine_idx[s], s, step_id3[s], base_rp * step_p3[s], (s == 0u) ? 1u : 0u);
+                }
+            }
+        }
+
+        // Greedy best-first selection order: maintain an active frontier so a parent is ALWAYS selected before its children!
+        uint32_t ord_pi[15]{};
+        float    ord_rp[15]{};
+        bool     in_sel[48]{};
+        in_sel[0] = true;
+        const uint32_t lim_sel = std::min<uint32_t>(max_t16_draft, n_pool - 1u);
+        uint32_t n_ord = 0u;
+        for (uint32_t pick = 0u; pick < lim_sel; ++pick) {
+            int   best_pi = -1;
+            float best_rp = -1.0f;
+            for (uint32_t pi = 1u; pi < n_pool; ++pi) {
+                if (in_sel[pi]) continue;
+                const int32_t ppi = pool[pi].parent_pool_idx;
+                if (ppi < 0 || !in_sel[ppi]) continue;
+                const float eff_rp = pool[pi].reach_p + (pool[pi].on_init_spine ? 1e-4f : 0.0f);
+                if (eff_rp > best_rp) {
+                    best_rp = eff_rp;
+                    best_pi = static_cast<int>(pi);
+                }
+            }
+            if (best_pi < 0 || (!pool[best_pi].on_init_spine && pool[best_pi].reach_p < min_fork_rp)) break;
+            in_sel[best_pi] = true;
+            ord_pi[n_ord]   = static_cast<uint32_t>(best_pi);
+            ord_rp[n_ord]   = pool[best_pi].reach_p;
+            ++n_ord;
+        }
+        if (n_ord == 0u) {
+            return 0u;
+        }
+
+        // Hardware-calibrated Dual-PS5 step time model `T_hw(N)` (ms) across Wave64 `_c2.._c8` (N_CP=1..4)
+        // + GQA16_FA 5-token KV-scan tiles (`n_ttiles = ceil(N/5)`) + 128x16 `GLIM_GEMM_DEC` (`N=9..16`):
+        // - At `temp = 0`, Tail runs fused `0 B` `glim_lmh_top2_iq4_xs_c2.._c8`.
+        // - At `temp > 0` (`stoch_wide_tree`), `dec_compact_sample` runs unfused 202K `LMH` + CPU `Q4SK` GDDR6 readback.
+        auto dual_ps5_step_ms = [&](uint32_t ncols) noexcept -> float {
+            if (stoch_wide_tree) {
+                if (ncols <= 1u) return 46.5f;
+                if (ncols == 2u) return 48.2f;
+                if (ncols == 3u) return 50.2f;
+                if (ncols == 4u) return 51.0f;
+                if (ncols == 5u) return 60.8f;
+                if (ncols == 6u) return 67.5f;
+                if (ncols == 7u) return 70.0f;
+                if (ncols == 8u) return 72.0f;
+                return 79.5f + 2.40f * float(ncols - 9u);
+            }
+            if (ncols <= 1u) return 46.0f;
+            if (ncols == 2u) return 48.0f;
+            if (ncols == 3u) return 50.2f;
+            if (ncols == 4u) return 51.0f;
+            if (ncols == 5u) return 58.2f;
+            if (ncols == 6u) return 63.4f;
+            if (ncols == 7u) return 65.0f;
+            if (ncols == 8u) return 66.0f;
+            return 73.5f + 1.90f * float(ncols - 9u);
+        };
+
+        uint32_t best_m   = 1u;
+        float    cum_e    = 1.0f + ord_rp[0];
+        float    best_tps = cum_e / dual_ps5_step_ms(2u);
+        for (uint32_t m = 2u; m <= n_ord; ++m) {
+            const uint32_t cand_pi = ord_pi[m - 1u];
+            const uint32_t nc = 1u + m;
+            if (nc >= 5u && !pool[cand_pi].on_init_spine && ord_rp[m - 1u] < (stoch_wide_tree ? 0.115f : 0.150f)) {
+                break;
+            }
+            cum_e += ord_rp[m - 1u];
+            const float cand_tps = cum_e / dual_ps5_step_ms(nc);
+            const float req_gain = (nc == 5u || nc == 6u || nc == 9u || nc == 11u) ? 1.005f : 1.0f;
+            if (cand_tps >= best_tps * req_gain) {
+                best_tps = cand_tps;
+                best_m   = m;
+            }
+        }
+
+        bool keep_pi[48]{};
+        keep_pi[0] = true;
+        for (uint32_t i = 0u; i < best_m; ++i) {
+            keep_pi[ord_pi[i]] = true;
+        }
+
+        // Choose Path A spine = deepest kept node (tie-broken by init_spine & reach_p) so `cols 1..n_a` is maximal!
+        uint32_t leaf_pi = ord_pi[0];
+        for (uint32_t i = 1u; i < best_m; ++i) {
+            const uint32_t pi = ord_pi[i];
+            if (pool[pi].depth > pool[leaf_pi].depth ||
+                (pool[pi].depth == pool[leaf_pi].depth &&
+                 (pool[pi].reach_p + (pool[pi].on_init_spine ? 1e-3f : 0.0f)) >
+                 (pool[leaf_pi].reach_p + (pool[leaf_pi].on_init_spine ? 1e-3f : 0.0f)))) {
+                leaf_pi = pi;
+            }
+        }
+
+        uint32_t spine_chain[16]{};
+        uint32_t n_a_out = pool[leaf_pi].depth;
+        {
+            uint32_t cur = leaf_pi;
+            for (uint32_t d = n_a_out; d >= 1u; --d) {
+                spine_chain[d] = cur;
+                cur = static_cast<uint32_t>(pool[cur].parent_pool_idx);
+            }
+            spine_chain[0] = 0u;
+        }
+
+        int32_t assigned_col[48];
+        for (uint32_t i = 0u; i < 48u; ++i) assigned_col[i] = -1;
+        assigned_col[0] = 0;
+
+        uint32_t emit_d = 0u;
+        for (uint32_t d = 1u; d <= n_a_out; ++d) {
+            const uint32_t pi = spine_chain[d];
+            assigned_col[pi] = static_cast<int32_t>(d);
+            out_draft_ids[2u + emit_d]  = pool[pi].tok;
+            out_draft_ids[17u + emit_d] = static_cast<int32_t>(d - 1u);
+            ++emit_d;
+        }
+        // Emit remaining kept side-branch nodes in selection (`ord_pi`) order (parent is guaranteed already assigned!)
+        for (uint32_t i = 0u; i < best_m; ++i) {
+            const uint32_t pi = ord_pi[i];
+            if (!keep_pi[pi] || assigned_col[pi] >= 0) continue;
+            const int32_t pcol = assigned_col[pool[pi].parent_pool_idx];
+            if (pcol < 0) continue;
+            assigned_col[pi] = static_cast<int32_t>(1u + emit_d);
+            out_draft_ids[2u + emit_d]  = pool[pi].tok;
+            out_draft_ids[17u + emit_d] = pcol;
+            ++emit_d;
+        }
+
+        out_draft_ids[0] = static_cast<int32_t>(emit_d);
+        out_draft_ids[1] = static_cast<int32_t>(n_a_out);
+
+        df.last_sync_full_mass    = pool[leaf_pi].reach_p;
+        df.last_sync_root_alt_tok = -1;
+        df.last_sync_root_alt_p   = 0.0f;
+        df.last_sync_alt_step     = 0u;
+        df.last_sync_alt_tok      = -1;
+        df.last_sync_alt_reach    = 0.0f;
+
+        auto is_child_already_emitted = [&](uint32_t parent_col_idx, int32_t cand_tok) noexcept -> bool {
+            if (cand_tok < 0) return true;
+            for (uint32_t d = 0u; d < emit_d; ++d) {
+                if (uint32_t(out_draft_ids[17u + d]) == parent_col_idx && out_draft_ids[2u + d] == cand_tok) {
+                    return true;
+                }
+            }
+            return false;
+        };
+
+        // Extract top unselected divergence per Path-A step (`0 .. n_a_out - 1`), covering BOTH init_spine `step_id2`
+        // (even if pruned from `pool` by `min_fork_rp`) AND unselected `pool` children!
+        int32_t sp_alt_tok[16];
+        float   sp_alt_p[16]{};
+        for (uint32_t s = 0u; s < 16u; ++s) sp_alt_tok[s] = -1;
+        const bool spine_matches_init = (spine_chain[n_a_out] == spine_idx[n_a_out]);
+        if (spine_matches_init) {
+            for (uint32_t k = 0u; k < n_a_out; ++k) {
+                if (step_id2[k] >= 0 && !is_child_already_emitted(k, step_id2[k])) {
+                    sp_alt_tok[k] = step_id2[k];
+                    sp_alt_p[k]   = step_p2[k];
+                } else if (step_id3[k] >= 0 && !is_child_already_emitted(k, step_id3[k])) {
+                    sp_alt_tok[k] = step_id3[k];
+                    sp_alt_p[k]   = step_p3[k];
+                }
+            }
+        }
+        for (uint32_t pi = 1u; pi < n_pool; ++pi) {
+            if (keep_pi[pi]) continue;
+            const int32_t pcol = assigned_col[pool[pi].parent_pool_idx];
+            if (pcol >= 0 && uint32_t(pcol) < n_a_out && !is_child_already_emitted(uint32_t(pcol), pool[pi].tok)) {
+                const float cond_p = pool[pi].reach_p / std::max<float>(1e-5f, pool[pool[pi].parent_pool_idx].reach_p);
+                if (cond_p > sp_alt_p[pcol]) {
+                    sp_alt_tok[pcol] = pool[pi].tok;
+                    sp_alt_p[pcol]   = cond_p;
+                }
+            }
+        }
+        if (n_a_out > 0u && sp_alt_tok[0] >= 0) {
+            df.last_sync_root_alt_tok = sp_alt_tok[0];
+            df.last_sync_root_alt_p   = sp_alt_p[0];
+        }
+        for (uint32_t k = 0u; k < n_a_out && k < 6u; ++k) {
+            if (sp_alt_tok[k] < 0 || sp_alt_p[k] < 0.20f) continue;
+            const float pref_r = (k == 0u) ? 1.0f : std::pow(std::max<float>(1e-4f, pool[spine_chain[k]].reach_p), 0.72f);
+            const float div_r  = pref_r * sp_alt_p[k];
+            if (div_r > df.last_sync_alt_reach) {
+                df.last_sync_alt_step  = k;
+                df.last_sync_alt_tok   = sp_alt_tok[k];
+                df.last_sync_alt_reach = div_r;
+            }
+        }
+
+        // Inline 0.00 ms `pf24` Head 28L Speculative Pipeline Prefetch hint (`out_draft_ids[32..36]`) during `head_pf_just_hit` chains!
+        if (emit_prefetch24 && emit_d <= 8u && n_a_out >= 1u && K >= 3u) {
+            auto eval_pf_rollout16 = [&](uint32_t bonus_step, int32_t bonus_t, float prior_reach,
+                                         int32_t out_toks[4], uint32_t & out_cols, float & out_score) noexcept -> bool {
+                out_cols  = 0u;
+                out_score = 0.0f;
+                if (bonus_t < 0 || uint32_t(bonus_t) >= df.n_vocab || (bonus_step + 1u) >= K) return false;
+                out_toks[0] = bonus_t;
+                out_cols    = 1u;
+                float exp_d = 0.0f;
+                float cur_rp = 1.0f;
+                for (uint32_t col = bonus_step + 1u; col < K && out_cols < 4u; ++col) {
+                    int32_t d1 = -1, d2 = -1, d3 = -1;
+                    float dp1 = 0.0f, dp2 = 0.0f, dp3 = 0.0f;
+                    if (!eval_step_top3(col, out_toks[out_cols - 1u], d1, dp1, d2, dp2, d3, dp3)) break;
+                    const uint32_t rel = out_cols - 1u;
+                    const float min_dp = (rel == 0u) ? 0.20f : ((rel == 1u) ? 0.24f : 0.28f);
+                    if (d1 < 0 || dp1 < min_dp) break;
+                    out_toks[out_cols++] = d1;
+                    cur_rp *= dp1;
+                    exp_d  += cur_rp;
+                }
+                if (out_cols < 2u) return false;
+                if (out_cols == 2u && prior_reach < (stoch_wide_tree ? 0.33f : 0.30f)) return false;
+                out_score = prior_reach * (1.0f + 0.45f * exp_d);
+                return true;
+            };
+            uint32_t best_acc = 0u, best_cols = 0u;
+            bool     best_2x2 = false;
+            float    best_sc  = 0.0f, best_rch = 0.0f;
+            int32_t  best_tk[4]{};
+            if ((n_a_out + 1u) < K) {
+                const int32_t last_sp_tok = pool[spine_chain[n_a_out]].tok;
+                int32_t b1 = -1, b2 = -1, b3 = -1;
+                float bp1 = 0.0f, bp2 = 0.0f, bp3 = 0.0f;
+                if (eval_step_top3(n_a_out, last_sp_tok, b1, bp1, b2, bp2, b3, bp3) && b1 >= 0 && bp1 >= 0.22f) {
+                    const float base_r = std::pow(std::max<float>(1e-4f, pool[leaf_pi].reach_p), 0.72f);
+                    const float full_rch = base_r * bp1;
+                    int32_t c_tk[4]{};
+                    uint32_t c_cols = 0u;
+                    float c_sc = 0.0f;
+                    if (bp1 >= 0.26f && eval_pf_rollout16(n_a_out, b1, full_rch, c_tk, c_cols, c_sc)) {
+                        best_acc = n_a_out; best_cols = c_cols; best_2x2 = false;
+                        best_sc = c_sc + ((c_cols >= 3u && !stoch_wide_tree) ? 0.06f : 0.03f);
+                        best_rch = full_rch;
+                        for (uint32_t j = 0u; j < c_cols; ++j) best_tk[j] = c_tk[j];
+                    }
+                    if (b2 >= 0 && b2 != b1 && uint32_t(b2) < df.n_vocab && bp2 >= 0.12f) {
+                        int32_t ad1 = -1, ad2 = -1, ad3 = -1, bd1 = -1, bd2 = -1, bd3 = -1;
+                        float adp1 = 0.0f, adp2 = 0.0f, adp3 = 0.0f, bdp1 = 0.0f, bdp2 = 0.0f, bdp3 = 0.0f;
+                        if (eval_step_top3(n_a_out + 1u, b1, ad1, adp1, ad2, adp2, ad3, adp3) && ad1 >= 0 && adp1 >= 0.22f &&
+                            eval_step_top3(n_a_out + 1u, b2, bd1, bdp1, bd2, bdp2, bd3, bdp3) && bd1 >= 0 && bdp1 >= 0.22f) {
+                            const float comb_r = base_r * (bp1 + bp2);
+                            const float d_sc   = base_r * (bp1 * (1.0f + 0.45f * adp1) + bp2 * (1.0f + 0.45f * bdp1)) + 0.02f;
+                            if (comb_r >= (stoch_wide_tree ? 0.28f : 0.23f) && d_sc > best_sc + 0.015f) {
+                                best_acc = n_a_out; best_cols = 4u; best_2x2 = true;
+                                best_sc = d_sc; best_rch = comb_r;
+                                best_tk[0] = b1; best_tk[1] = ad1; best_tk[2] = b2; best_tk[3] = bd1;
+                            }
+                        }
+                    }
+                }
+            }
+            for (uint32_t k = 0u; k < n_a_out && (k + 1u) < K; ++k) {
+                const int32_t alt_t = sp_alt_tok[k];
+                const float   alt_p = sp_alt_p[k];
+                if (alt_t < 0 || alt_p < 0.21f) continue;
+                const float pref_r = (k == 0u) ? 1.0f : std::pow(std::max<float>(1e-4f, pool[spine_chain[k]].reach_p), 0.72f);
+                const float div_rch = pref_r * alt_p;
+                if (div_rch < (stoch_wide_tree ? 0.23f : 0.20f)) continue;
+                int32_t c_tk[4]{};
+                uint32_t c_cols = 0u;
+                float c_sc = 0.0f;
+                if (eval_pf_rollout16(k, alt_t, div_rch, c_tk, c_cols, c_sc) && c_sc > best_sc) {
+                    best_acc = k; best_cols = c_cols; best_2x2 = false;
+                    best_sc = c_sc; best_rch = div_rch;
+                    for (uint32_t j = 0u; j < c_cols; ++j) best_tk[j] = c_tk[j];
+                }
+            }
+            const float min_pf_rch = (best_cols == 2u)
+                ? (stoch_wide_tree ? 0.32f : 0.30f)
+                : (stoch_wide_tree ? 0.23f : 0.19f);
+            if (best_cols >= 2u && best_cols <= 4u && best_rch >= min_pf_rch) {
+                out_draft_ids[32] = static_cast<int32_t>(
+                    0x50460000u | (best_2x2 ? 0x00001000u : 0u) | ((best_acc & 0x0Fu) << 8u) | (best_cols & 0xFFu));
+                for (uint32_t j = 0u; j < best_cols; ++j) {
+                    out_draft_ids[33u + j] = best_tk[j];
+                }
+            }
+        }
+
+        const uint64_t us = static_cast<uint64_t>(
+            std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - t0).count());
+        df.draft_calls.fetch_add(1u, std::memory_order_relaxed);
+        df.drafted_tokens.fetch_add(emit_d, std::memory_order_relaxed);
+        df.draft_us.fetch_add(us, std::memory_order_relaxed);
+        return emit_d;
+    }
+
     const uint32_t max_tot_draft = tree8_mode
         ? std::min<uint32_t>(7u, (B <= 4u) ? std::min<uint32_t>(3u, (cap_draft >= 1u) ? cap_draft : 3u)
                                            : ((cap_draft >= 1u) ? cap_draft : std::min<uint32_t>(5u, B - 1u)))
@@ -3559,6 +4054,7 @@ static uint32_t qwen_glim_dflash2_draft_block_impl(
         } else {
             for (uint32_t i = 0u; i < n_a; ++i) out_draft_ids[i] = a_buf[i];
         }
+
         const uint64_t us = static_cast<uint64_t>(
             std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - t0).count());
         df.draft_calls.fetch_add(1u, std::memory_order_relaxed);
@@ -3942,6 +4438,72 @@ extern "C" __attribute__((visibility("default"))) uint32_t qwen_glim_dflash2_dra
         p_min,
         out_tree18,
         out_cands9);
+}
+
+extern "C" __attribute__((visibility("default"))) uint32_t qwen_glim_dflash2_draft_tree16(
+    int32_t anchor_tok_id,
+    int32_t anchor_pos,
+    uint32_t block_len_and_cap,
+    float p_min,
+    int32_t * out_tree32) noexcept
+{
+    return qwen_glim_dflash2_draft_block_impl(
+        anchor_tok_id,
+        anchor_pos,
+        block_len_and_cap | (1u << 25u),
+        p_min,
+        out_tree32,
+        nullptr);
+}
+
+extern "C" __attribute__((visibility("default"))) uint32_t qwen_glim_dflash2_inject_and_draft_tree16(
+    int32_t inject_pos_base,
+    uint32_t n_inject,
+    const float * head_taps_3x6656,
+    uint32_t tail_col_offset,
+    const uint32_t * col_indices,
+    int32_t anchor_tok_id,
+    int32_t anchor_pos,
+    uint32_t block_len_and_cap,
+    float p_min,
+    int32_t * out_tree32) noexcept
+{
+    if (n_inject >= 1u && n_inject <= 16u && inject_pos_base >= 0) {
+        bool inj_ok = false;
+        const DFlash2FusedInjectArgs fargs{
+            inject_pos_base,
+            n_inject,
+            head_taps_3x6656,
+            tail_col_offset,
+            col_indices,
+            &inj_ok
+        };
+        const uint32_t nd = qwen_glim_dflash2_draft_block_impl(
+            anchor_tok_id,
+            anchor_pos,
+            block_len_and_cap | (1u << 25u),
+            p_min,
+            out_tree32,
+            nullptr,
+            nullptr,
+            nullptr,
+            nullptr,
+            &fargs);
+        if (inj_ok) {
+            return nd;
+        }
+    }
+    if (n_inject > 0u) {
+        (void)qwen_glim_dflash2_inject_kv_impl(
+            inject_pos_base, n_inject, head_taps_3x6656, tail_col_offset, col_indices, nullptr);
+    }
+    return qwen_glim_dflash2_draft_block_impl(
+        anchor_tok_id,
+        anchor_pos,
+        block_len_and_cap | (1u << 25u),
+        p_min,
+        out_tree32,
+        nullptr);
 }
 
 // =============================================================================
@@ -4977,6 +5539,24 @@ extern "C" __attribute__((visibility("default"))) bool qwen_glim_dflash2_try_res
     return false;
 }
 
+static inline uint32_t qwen_df2_extract_packed_spine_na(uint32_t packed_n_draft, const int32_t * sent_draft_ids) noexcept {
+    if ((packed_n_draft & 0x80000000u) == 0u) {
+        return packed_n_draft & 0xFFu;
+    }
+    const uint32_t nd = packed_n_draft & 0x0Fu;
+    if (nd == 0u) return 0u;
+    const uint32_t plo = sent_draft_ids ? static_cast<uint32_t>(sent_draft_ids[15]) : 0u;
+    uint32_t na = 1u;
+    for (uint32_t c = 2u; c <= nd; ++c) {
+        const uint32_t p = (c <= 9u)
+            ? ((plo >> (4u * (c - 2u))) & 0x0Fu)
+            : ((packed_n_draft >> (4u + 4u * (c - 10u))) & 0x0Fu);
+        if (p != c - 1u) break;
+        ++na;
+    }
+    return na;
+}
+
 extern "C" __attribute__((visibility("default"))) void qwen_glim_dflash2_run_idle_lookahead(
     bool need_inject_and_pass_a,
     int32_t inject_pos_base,
@@ -4995,10 +5575,10 @@ extern "C" __attribute__((visibility("default"))) void qwen_glim_dflash2_run_idl
     // unmasked contingency lookahead passes (`pass_b` = full Branch-A accept, `pass_c` = partial `acc==1` OR Branch-B rescue)
     // inside Tail's 100% idle window while Head computes Layers 0..27!
     const uint32_t sl_flag = block_len_flags & kDf2FlagShortlistLmh;
-    const uint32_t raw_bt  = std::clamp<uint32_t>(block_len_flags & 0xFFu, 5u, 6u);
-    const uint32_t unp_na  = sent_na & 0xFFu;
-    const uint32_t unp_sb  = (sent_na >> 8u) & 0xFFu;
-    const uint32_t unp_nb  = (sent_na >> 16u) & 0xFFu;
+    const uint32_t unp_na  = qwen_df2_extract_packed_spine_na(sent_na, sent_a);
+    const uint32_t raw_bt  = std::clamp<uint32_t>(std::max<uint32_t>(block_len_flags & 0xFFu, unp_na + 2u), 5u, 8u);
+    const uint32_t unp_sb  = ((sent_na & 0x80000000u) != 0u) ? 0u : ((sent_na >> 8u) & 0xFFu);
+    const uint32_t unp_nb  = ((sent_na & 0x80000000u) != 0u) ? 0u : ((sent_na >> 16u) & 0xFFu);
 
     auto maybe_run_pass_c = [&]() noexcept {
         if (!allow_pass_b || sent_a == nullptr) return;
@@ -5100,6 +5680,7 @@ extern "C" __attribute__((visibility("default"))) void qwen_glim_dflash2_run_idl
                 dummy18,
                 nullptr);
         }
+
         const uint64_t us = static_cast<uint64_t>(
             std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - t0).count());
         g_glim_dflash2.idle_la_runs.fetch_add(1u, std::memory_order_relaxed);
@@ -5141,8 +5722,8 @@ static void qwen_glim_dflash2_run_idle_head_prefetch_core(
 {
     if (!out_pf6) return;
     std::memset(out_pf6, 0, 6u * sizeof(int32_t));
-    const uint32_t unp_na = packed_n_draft & 0xFFu;
-    if (unp_na == 0u || unp_na > 7u || !sent_draft_ids || anchor_tok_id < 0 || anchor_pos < 1) {
+    const uint32_t unp_na = qwen_df2_extract_packed_spine_na(packed_n_draft, sent_draft_ids);
+    if (unp_na == 0u || unp_na > 6u || !sent_draft_ids || anchor_tok_id < 0 || anchor_pos < 1) {
         if (do_inject && n_inject > 0u) {
             (void)qwen_glim_dflash2_inject_kv_impl(
                 inject_pos_base, n_inject, head_taps_3x6656, 0u, col_indices, nullptr);
@@ -5181,6 +5762,7 @@ static void qwen_glim_dflash2_run_idle_head_prefetch_core(
         0u
     };
     const uint32_t cap_slot_flag = use_alt ? kDf2FlagCapturePassC : kDf2FlagCapturePassB;
+    const uint32_t pass_b_bt     = std::clamp<uint32_t>((use_alt ? (alt_step + 1u) : unp_na) + 2u, 6u, 8u);
 
     uint32_t got_k = 0u;
     if (do_inject && n_inject >= 1u && n_inject <= 16u && inject_pos_base >= 0) {
@@ -5196,7 +5778,7 @@ static void qwen_glim_dflash2_run_idle_head_prefetch_core(
         got_k = qwen_glim_dflash2_draft_block_impl(
             anchor_tok_id,
             anchor_pos,
-            6u | cap_slot_flag | sl_flag,
+            pass_b_bt | cap_slot_flag | sl_flag,
             p_min,
             nullptr,
             nullptr,
@@ -5212,7 +5794,7 @@ static void qwen_glim_dflash2_run_idle_head_prefetch_core(
                 got_k = qwen_glim_dflash2_draft_block_impl(
                     anchor_tok_id,
                     anchor_pos,
-                    6u | cap_slot_flag | sl_flag,
+                    pass_b_bt | cap_slot_flag | sl_flag,
                     p_min,
                     nullptr,
                     nullptr,
@@ -5231,7 +5813,7 @@ static void qwen_glim_dflash2_run_idle_head_prefetch_core(
         got_k = qwen_glim_dflash2_draft_block_impl(
             anchor_tok_id,
             anchor_pos,
-            6u | cap_slot_flag | sl_flag,
+            pass_b_bt | cap_slot_flag | sl_flag,
             p_min,
             nullptr,
             nullptr,
@@ -5367,9 +5949,9 @@ extern "C" __attribute__((visibility("default"))) void qwen_glim_dflash2_run_idl
     uint32_t block_len_flags,
     float p_min) noexcept
 {
-    const uint32_t unp_na = packed_n_draft & 0xFFu;
-    const uint32_t unp_sb = (packed_n_draft >> 8u) & 0xFFu;
-    const uint32_t unp_nb = (packed_n_draft >> 16u) & 0xFFu;
+    const uint32_t unp_na = qwen_df2_extract_packed_spine_na(packed_n_draft, sent_draft_ids);
+    const uint32_t unp_sb = ((packed_n_draft & 0x80000000u) != 0u) ? 0u : ((packed_n_draft >> 8u) & 0xFFu);
+    const uint32_t unp_nb = ((packed_n_draft & 0x80000000u) != 0u) ? 0u : ((packed_n_draft >> 16u) & 0xFFu);
     if (unp_na == 0u || unp_na > 6u || !sent_draft_ids || anchor_tok_id < 0 || anchor_pos < 1) {
         return;
     }

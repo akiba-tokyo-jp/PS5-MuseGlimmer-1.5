@@ -50,7 +50,7 @@ class Glimmer15Phase5FusionAndSpeculativeTest(unittest.TestCase):
             self.assertTrue(hdr.is_file())
             hdr_txt = hdr.read_text(encoding="utf-8")
             spv_files = sorted((out_dir / "ps5_gdn_shaders").glob("qwen_ps5_glim_*.spv"))
-            self.assertEqual(len(spv_files), 116)
+            self.assertEqual(len(spv_files), 118)
             for req_sym in (
                 "qwen_ps5_glim_gqa16_fa_spv",
                 "qwen_ps5_glim_gqa16_prefill_fa_spv",
@@ -776,8 +776,8 @@ class Glimmer15Phase5FusionAndSpeculativeTest(unittest.TestCase):
         self.assertIn("{128u, 16u, 1u}", hooks_text)
         self.assertIn("{64u, 32u, 1u}", hooks_text)
         self.assertIn("{8u, 1u, 1u}", hooks_text)
-        self.assertIn("can_single_c8  = (!is_iq4_mmv && n_cols >= 6u && n_cols <= 8u && t_a->type != GGML_TYPE_IQ2_S)", hooks_text)
-        self.assertIn("is_iq4_mmv ? (n_cols >= 7u && n_cols <= 16u)", hooks_text)
+        self.assertIn("(!strict_mmv_det && n_cols >= 7u && n_cols <= 8u)", hooks_text)
+        self.assertIn("(strict_mmv_det && n_cols >= 7u && n_cols <= 16u)", hooks_text)
         self.assertIn("qwen_vk_set_strict_fp16_determinism", hooks_text)
         self.assertIn("qwen_glim_dflash2_export_kv_snapshot", df2_text)
         self.assertIn("qwen_glim_dflash2_import_kv_snapshot", df2_text)

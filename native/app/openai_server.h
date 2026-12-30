@@ -157,6 +157,12 @@ using ExecuteFn = std::function<void(
     const std::shared_ptr<ApiJob> & job,
     const std::function<void(const std::string &)> & on_piece)>;
 
+using ExecutePairFn = std::function<bool(
+    const std::shared_ptr<ApiJob> & job0,
+    const std::function<void(const std::string &)> & on_piece0,
+    const std::shared_ptr<ApiJob> & job1,
+    const std::function<void(const std::string &)> & on_piece1)>;
+
 inline void add_cors(httplib::Response & res) {
     res.set_header("Access-Control-Allow-Origin", "*");
     res.set_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS");
@@ -506,7 +512,8 @@ inline void serve_openai_api(
     const std::function<bool()> & is_faulted = {},
     std::atomic<bool> * stop_requested = nullptr,
     const std::function<void()> & on_idle = {},
-    const std::string & default_reasoning_effort = "") {
+    const std::string & default_reasoning_effort = "",
+    const ExecutePairFn & execute_pair = {}) {
 
     const auto check_faulted = [&]() -> bool {
         return is_faulted ? is_faulted() : false;
@@ -1295,9 +1302,20 @@ inline void serve_openai_api(
     }
     if (on_stage) on_stage("openai_api_http_listening");
 
+    auto is_pair_eligible_req = [](const ApiRequest & r) noexcept -> bool {
+        return !r.ps5_reset_session &&
+               !r.ps5_strict_determinism &&
+               !r.ps5_return_token_trace &&
+               (r.ps5_test_pos_base == 0u) &&
+               r.gbnf_grammar.empty() &&
+               r.lazy_tool_gbnf_grammar.empty() &&
+               !r.prior_rut_detected;
+    };
+
     // Single-owner producer loop: all Vulkan/model work stays strictly on this thread.
     for (;;) {
         std::shared_ptr<ApiJob> job;
+        std::shared_ptr<ApiJob> job2;
         bool run_idle = false;
         {
             std::unique_lock<std::mutex> lk(q_mutex);
@@ -1313,9 +1331,20 @@ inline void serve_openai_api(
             } else {
                 job = std::move(queue.front());
                 queue.pop_front();
+                if (execute_pair && is_pair_eligible_req(job->req)) {
+                    if (queue.empty()) {
+                        q_cv.wait_for(lk, std::chrono::milliseconds(3), [&] {
+                            return !queue.empty() || (stop_requested && stop_requested->load(std::memory_order_relaxed));
+                        });
+                    }
+                    if (!queue.empty() && is_pair_eligible_req(queue.front()->req)) {
+                        job2 = std::move(queue.front());
+                        queue.pop_front();
+                    }
+                }
                 active_job = job;
                 active_started_steady = std::chrono::steady_clock::now();
-                last_request_snapshot = {{"id", job->req.id}, {"state", "Generating"}};
+                last_request_snapshot = {{"id", job->req.id}, {"state", job2 ? "Generating (2-Req Interleaved)" : "Generating"}};
             }
         }
         if (run_idle) {
@@ -1325,199 +1354,253 @@ inline void serve_openai_api(
             continue;
         }
 
-        auto push_sse = [&](const std::string & s) {
-            std::lock_guard<std::mutex> lk(job->mutex);
-            job->sse_chunks.push_back(s);
-            job->cv.notify_all();
-        };
+        struct JobOutputController {
+            std::shared_ptr<ApiJob> job;
+            std::size_t max_stop_len = 0;
+            std::string pending;
+            std::string utf8_carry;
+            bool stop_hit = false;
+            std::size_t atem_emitted_reasoning = 0;
+            std::size_t atem_emitted_content = 0;
 
-        std::size_t max_stop_len = 0;
-        for (const auto & st : job->req.stop) max_stop_len = std::max(max_stop_len, st.size());
-        std::string pending;
-        std::string utf8_carry;
-        bool stop_hit = false;
-        std::size_t atem_emitted_reasoning = 0;
-        std::size_t atem_emitted_content = 0;
-
-        if (job->req.stream && job->req.is_chat) {
-            push_sse(make_sse_chunk(job->req, Json({{"role", "assistant"}, {"content", ""}}), nullptr));
-        }
-
-        auto emit_atem_stream_deltas = [&](bool final_flush) {
-#if QWEN_HAS_GLIMMER15_ATEM
-            std::string_view view(job->output_text);
-            if (!final_flush && !view.empty()) {
-                // Hold back any incomplete '<|...>' or '<atem:...>' control tag at the tail
-                const std::size_t lt = view.rfind('<');
-                if (lt != std::string_view::npos && (view.size() - lt) < 48u &&
-                    view.find('>', lt) == std::string_view::npos) {
-                    view = view.substr(0, lt);
+            explicit JobOutputController(const std::shared_ptr<ApiJob> & j) : job(j) {
+                for (const auto & st : job->req.stop) max_stop_len = std::max(max_stop_len, st.size());
+                if (job->req.stream && job->req.is_chat) {
+                    push_sse(make_sse_chunk(job->req, Json({{"role", "assistant"}, {"content", ""}}), nullptr));
                 }
-                // Hold back any incomplete recipient header (" to=self<|message|>", "<|start|>assistant to=...<|message|>")
-                // so recipient routing bytes never leak into delta.content before "<|message|>" arrives.
-                if (!view.empty()) {
-                    const std::size_t last_eom = view.rfind("<|eom|>");
-                    const std::size_t seg_start = (last_eom == std::string_view::npos) ? 0u : (last_eom + 7u);
-                    const std::string_view tail_seg = view.substr(seg_start);
-                    const bool expects_header = (seg_start > 0u) || !job->req.atem_direct_user_prefill;
-                    if (expects_header && tail_seg.find("<|message|>") == std::string_view::npos) {
-                        view = view.substr(0, seg_start);
+            }
+
+            void push_sse(const std::string & s) {
+                std::lock_guard<std::mutex> lk(job->mutex);
+                job->sse_chunks.push_back(s);
+                job->cv.notify_all();
+            }
+
+            void emit_atem_stream_deltas(bool final_flush) {
+#if QWEN_HAS_GLIMMER15_ATEM
+                std::string_view view(job->output_text);
+                if (!final_flush && !view.empty()) {
+                    const std::size_t lt = view.rfind('<');
+                    if (lt != std::string_view::npos && (view.size() - lt) < 48u &&
+                        view.find('>', lt) == std::string_view::npos) {
+                        view = view.substr(0, lt);
+                    }
+                    if (!view.empty()) {
+                        const std::size_t last_eom = view.rfind("<|eom|>");
+                        const std::size_t seg_start = (last_eom == std::string_view::npos) ? 0u : (last_eom + 7u);
+                        const std::string_view tail_seg = view.substr(seg_start);
+                        const bool expects_header = (seg_start > 0u) || !job->req.atem_direct_user_prefill;
+                        if (expects_header && tail_seg.find("<|message|>") == std::string_view::npos) {
+                            view = view.substr(0, seg_start);
+                        }
+                    }
+                }
+                if (view.empty()) return;
+                const auto parsed = glimmer15::parse_atem_assistant_output(
+                    view, job->req.tools, job->req.seq_num * 16ull + 1ull);
+                if (parsed.reasoning_content.size() > atem_emitted_reasoning) {
+                    const std::size_t safe_end = final_flush
+                        ? parsed.reasoning_content.size()
+                        : atem_emitted_reasoning + valid_utf8_prefix_len(
+                              parsed.reasoning_content.substr(atem_emitted_reasoning));
+                    if (safe_end > atem_emitted_reasoning) {
+                        push_sse(make_sse_chunk(
+                            job->req,
+                            Json({{"reasoning_content",
+                                   parsed.reasoning_content.substr(atem_emitted_reasoning, safe_end - atem_emitted_reasoning)}}),
+                            nullptr));
+                        atem_emitted_reasoning = safe_end;
+                    }
+                }
+                if (parsed.content.size() > atem_emitted_content) {
+                    const std::size_t safe_end = final_flush
+                        ? parsed.content.size()
+                        : atem_emitted_content + valid_utf8_prefix_len(
+                              parsed.content.substr(atem_emitted_content));
+                    if (safe_end > atem_emitted_content) {
+                        push_sse(make_sse_chunk(
+                            job->req,
+                            Json({{"content",
+                                   parsed.content.substr(atem_emitted_content, safe_end - atem_emitted_content)}}),
+                            nullptr));
+                        atem_emitted_content = safe_end;
+                    }
+                }
+                if (final_flush && parsed.has_tool_calls) {
+                    Json tc_deltas = Json::array();
+                    for (std::size_t idx = 0; idx < parsed.tool_calls.size(); ++idx) {
+                        Json item = parsed.tool_calls[idx];
+                        item["index"] = idx;
+                        tc_deltas.push_back(std::move(item));
+                    }
+                    push_sse(make_sse_chunk(job->req, Json({{"tool_calls", std::move(tc_deltas)}}), nullptr));
+                    job->finish_reason = "tool_calls";
+                }
+#else
+                (void)final_flush;
+#endif
+            }
+
+            void flush_utf8(const std::string & raw_bytes, bool final_flush) {
+                utf8_carry += raw_bytes;
+                if (utf8_carry.empty()) {
+                    if (final_flush && job->req.stream && job->req.is_chat && job->req.uses_atem_protocol) {
+                        emit_atem_stream_deltas(true);
+                    }
+                    return;
+                }
+                const std::size_t ready_len = final_flush ? utf8_carry.size() : valid_utf8_prefix_len(utf8_carry);
+                if (ready_len == 0) return;
+                const std::string ready = utf8_carry.substr(0, ready_len);
+                utf8_carry.erase(0, ready_len);
+                job->output_text += ready;
+                if (job->req.stream) {
+                    if (job->req.is_chat && job->req.uses_atem_protocol) {
+                        emit_atem_stream_deltas(final_flush);
+                    } else {
+                        push_sse(make_sse_chunk(job->req, Json({{"content", ready}}), nullptr));
                     }
                 }
             }
-            if (view.empty()) return;
-            const auto parsed = glimmer15::parse_atem_assistant_output(
-                view, job->req.tools, job->req.seq_num * 16ull + 1ull);
-            if (parsed.reasoning_content.size() > atem_emitted_reasoning) {
-                const std::size_t safe_end = final_flush
-                    ? parsed.reasoning_content.size()
-                    : atem_emitted_reasoning + valid_utf8_prefix_len(
-                          parsed.reasoning_content.substr(atem_emitted_reasoning));
-                if (safe_end > atem_emitted_reasoning) {
-                    push_sse(make_sse_chunk(
-                        job->req,
-                        Json({{"reasoning_content",
-                               parsed.reasoning_content.substr(atem_emitted_reasoning, safe_end - atem_emitted_reasoning)}}),
-                        nullptr));
-                    atem_emitted_reasoning = safe_end;
-                }
-            }
-            if (parsed.content.size() > atem_emitted_content) {
-                const std::size_t safe_end = final_flush
-                    ? parsed.content.size()
-                    : atem_emitted_content + valid_utf8_prefix_len(
-                          parsed.content.substr(atem_emitted_content));
-                if (safe_end > atem_emitted_content) {
-                    push_sse(make_sse_chunk(
-                        job->req,
-                        Json({{"content",
-                               parsed.content.substr(atem_emitted_content, safe_end - atem_emitted_content)}}),
-                        nullptr));
-                    atem_emitted_content = safe_end;
-                }
-            }
-            if (final_flush && parsed.has_tool_calls) {
-                Json tc_deltas = Json::array();
-                for (std::size_t idx = 0; idx < parsed.tool_calls.size(); ++idx) {
-                    Json item = parsed.tool_calls[idx];
-                    item["index"] = idx;
-                    tc_deltas.push_back(std::move(item));
-                }
-                push_sse(make_sse_chunk(job->req, Json({{"tool_calls", std::move(tc_deltas)}}), nullptr));
-                job->finish_reason = "tool_calls";
-            }
-#else
-            (void)final_flush;
-#endif
-        };
 
-        auto flush_utf8 = [&](const std::string & raw_bytes, bool final_flush) {
-            utf8_carry += raw_bytes;
-            if (utf8_carry.empty()) {
-                if (final_flush && job->req.stream && job->req.is_chat && job->req.uses_atem_protocol) {
+            void emit_piece(const std::string & piece) {
+                if (piece.empty() || stop_hit) return;
+                if (max_stop_len == 0) {
+                    flush_utf8(piece, false);
+                    return;
+                }
+                pending += piece;
+                std::size_t earliest = std::string::npos;
+                for (const auto & st : job->req.stop) {
+                    const auto pos = pending.find(st);
+                    if (pos != std::string::npos && pos < earliest) earliest = pos;
+                }
+                if (earliest != std::string::npos) {
+                    const std::string emit = pending.substr(0, earliest);
+                    pending.clear();
+                    stop_hit = true;
+                    job->cancelled.store(true);
+                    flush_utf8(emit, true);
+                    return;
+                }
+                const std::size_t keep = max_stop_len > 1 ? max_stop_len - 1 : 0;
+                if (pending.size() > keep) {
+                    const std::string emit = pending.substr(0, pending.size() - keep);
+                    pending.erase(0, emit.size());
+                    flush_utf8(emit, false);
+                }
+            }
+
+            void finalize_success_or_error(std::atomic<std::uint64_t> & completed_cnt,
+                                           std::atomic<std::uint64_t> & failed_cnt) {
+                if (!stop_hit && !pending.empty()) {
+                    flush_utf8(pending, true);
+                    pending.clear();
+                } else if (!utf8_carry.empty()) {
+                    flush_utf8("", true);
+                } else if (job->req.stream && job->req.is_chat && job->req.uses_atem_protocol) {
                     emit_atem_stream_deltas(true);
                 }
-                return;
-            }
-            const std::size_t ready_len = final_flush ? utf8_carry.size() : valid_utf8_prefix_len(utf8_carry);
-            if (ready_len == 0) return;
-            const std::string ready = utf8_carry.substr(0, ready_len);
-            utf8_carry.erase(0, ready_len);
-            job->output_text += ready;
-            if (job->req.stream) {
-                if (job->req.is_chat && job->req.uses_atem_protocol) {
-                    emit_atem_stream_deltas(final_flush);
-                } else {
-                    push_sse(make_sse_chunk(job->req, Json({{"content", ready}}), nullptr));
-                }
-            }
-        };
-
-        auto emit_piece = [&](const std::string & piece) {
-            if (piece.empty() || stop_hit) return;
-            if (max_stop_len == 0) {
-                flush_utf8(piece, false);
-                return;
-            }
-            pending += piece;
-            std::size_t earliest = std::string::npos;
-            for (const auto & st : job->req.stop) {
-                const auto pos = pending.find(st);
-                if (pos != std::string::npos && pos < earliest) earliest = pos;
-            }
-            if (earliest != std::string::npos) {
-                const std::string emit = pending.substr(0, earliest);
-                pending.clear();
-                stop_hit = true;
-                job->cancelled.store(true);
-                flush_utf8(emit, true);
-                return;
-            }
-            const std::size_t keep = max_stop_len > 1 ? max_stop_len - 1 : 0;
-            if (pending.size() > keep) {
-                const std::string emit = pending.substr(0, pending.size() - keep);
-                pending.erase(0, emit.size());
-                flush_utf8(emit, false);
-            }
-        };
-
-        try {
-            execute(job, emit_piece);
-            if (!stop_hit && !pending.empty()) {
-                flush_utf8(pending, true);
-                pending.clear();
-            } else if (!utf8_carry.empty()) {
-                flush_utf8("", true);
-            } else if (job->req.stream && job->req.is_chat && job->req.uses_atem_protocol) {
-                emit_atem_stream_deltas(true);
-            }
-            if (stop_hit && job->finish_reason != "tool_calls") job->finish_reason = "stop";
-            if (job->ok) {
-                ++completed_requests;
-                if (job->req.stream) {
-                    push_sse(make_sse_chunk(job->req, Json::object(), job->finish_reason));
-                    if (job->req.include_usage) {
-                        const auto usage = make_usage(job->metrics);
-                        push_sse(make_sse_chunk(job->req, nullptr, nullptr, &usage));
+                if (stop_hit && job->finish_reason != "tool_calls") job->finish_reason = "stop";
+                if (job->ok) {
+                    ++completed_cnt;
+                    if (job->req.stream) {
+                        push_sse(make_sse_chunk(job->req, Json::object(), job->finish_reason));
+                        if (job->req.include_usage) {
+                            const auto usage = make_usage(job->metrics);
+                            push_sse(make_sse_chunk(job->req, nullptr, nullptr, &usage));
+                        }
+                        push_sse("data: [DONE]\n\n");
                     }
-                    push_sse("data: [DONE]\n\n");
+                } else {
+                    ++failed_cnt;
+                    if (job->req.stream) {
+                        Json err = {{"error", {{"message", job->error_message}, {"type", job->error_type}}}};
+                        push_sse("data: " + safe_json_dump(err) + "\n\n");
+                        push_sse("data: [DONE]\n\n");
+                    }
                 }
-            } else {
-                ++failed_requests;
+            }
+
+            void fail_exception(const char * what_msg, std::atomic<std::uint64_t> & failed_cnt) {
+                ++failed_cnt;
+                job->ok = false;
+                job->http_status = 500;
+                job->error_message = what_msg ? what_msg : "server_error";
+                job->error_type = "server_error";
                 if (job->req.stream) {
-                    Json err = {{"error", {{"message", job->error_message}, {"type", job->error_type}}}};
+                    Json err = {{"error", {{"message", job->error_message}, {"type", "server_error"}}}};
                     push_sse("data: " + safe_json_dump(err) + "\n\n");
                     push_sse("data: [DONE]\n\n");
                 }
             }
-        } catch (const std::exception & e) {
-            ++failed_requests;
-            job->ok = false;
-            job->http_status = 500;
-            job->error_message = e.what();
-            job->error_type = "server_error";
-            if (job->req.stream) {
-                Json err = {{"error", {{"message", job->error_message}, {"type", "server_error"}}}};
-                push_sse("data: " + safe_json_dump(err) + "\n\n");
-                push_sse("data: [DONE]\n\n");
+
+            void notify_done() {
+                std::lock_guard<std::mutex> lk(job->mutex);
+                job->done = true;
+                job->cv.notify_all();
             }
+        };
+
+        auto run_single_job = [&](JobOutputController & ctrl) {
+            try {
+                execute(ctrl.job, [&](const std::string & p) { ctrl.emit_piece(p); });
+                ctrl.finalize_success_or_error(completed_requests, failed_requests);
+            } catch (const std::exception & e) {
+                ctrl.fail_exception(e.what(), failed_requests);
+            }
+            ctrl.notify_done();
+        };
+
+        JobOutputController ctrl0(job);
+        if (job2 && execute_pair) {
+            JobOutputController ctrl1(job2);
+            bool pair_handled = false;
+            try {
+                pair_handled = execute_pair(
+                    job,
+                    [&](const std::string & p) { ctrl0.emit_piece(p); },
+                    job2,
+                    [&](const std::string & p) { ctrl1.emit_piece(p); });
+                if (pair_handled) {
+                    ctrl0.finalize_success_or_error(completed_requests, failed_requests);
+                    ctrl1.finalize_success_or_error(completed_requests, failed_requests);
+                    ctrl0.notify_done();
+                    ctrl1.notify_done();
+                }
+            } catch (const std::exception & e) {
+                pair_handled = true;
+                ctrl0.fail_exception(e.what(), failed_requests);
+                ctrl1.fail_exception(e.what(), failed_requests);
+                ctrl0.notify_done();
+                ctrl1.notify_done();
+            }
+            if (!pair_handled) {
+                run_single_job(ctrl0);
+                {
+                    std::lock_guard<std::mutex> lk(q_mutex);
+                    active_job = job2;
+                    active_started_steady = std::chrono::steady_clock::now();
+                    last_request_snapshot = {{"id", job2->req.id}, {"state", "Generating"}};
+                }
+                run_single_job(ctrl1);
+                job = job2;
+            }
+        } else {
+            run_single_job(ctrl0);
         }
 
         {
-            std::lock_guard<std::mutex> lk(job->mutex);
-            job->done = true;
-            job->cv.notify_all();
-        }
-        {
             std::lock_guard<std::mutex> lk(q_mutex);
-            if (job->ok) {
-                Json m_snap = make_timings(job->metrics);
-                m_snap["prompt_tokens"] = job->metrics.prompt_tokens;
-                m_snap["generated_tokens"] = job->metrics.generated_tokens;
+            const auto & snap_job = (job2 && job2->ok) ? job2 : job;
+            if (snap_job && snap_job->ok) {
+                Json m_snap = make_timings(snap_job->metrics);
+                m_snap["prompt_tokens"] = snap_job->metrics.prompt_tokens;
+                m_snap["generated_tokens"] = snap_job->metrics.generated_tokens;
                 last_request_snapshot = {
-                    {"id", job->req.id},
+                    {"id", snap_job->req.id},
                     {"state", "Idle"},
-                    {"elapsed_ms", job->metrics.total_ms},
+                    {"elapsed_ms", snap_job->metrics.total_ms},
                     {"metrics", std::move(m_snap)}
                 };
             }

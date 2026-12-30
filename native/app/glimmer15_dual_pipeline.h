@@ -137,10 +137,10 @@ static constexpr std::uint32_t kDualQ4amBytes     = kDualQ4amFloats * sizeof(flo
 static constexpr std::uint32_t kDualQ4t2Floats    = 6u;
 static constexpr std::uint32_t kDualQ4t2Bytes     = kDualQ4t2Floats * sizeof(float); // 24 B (-99.4% return payload!)
 static constexpr std::uint32_t kDualQ4skMaxUnpen  = 512u;
-static constexpr std::uint32_t kDualMaxPenIds     = 264u; // <= 256 penalty window + <= 8 batch draft tokens
-static constexpr std::uint32_t kDualQ4skMaxPairs  = kDualQ4skMaxUnpen + kDualMaxPenIds; // 776 pairs
-static constexpr std::uint32_t kDualQ4skFloats    = 4u + 2u * kDualQ4skMaxPairs; // 1,556 floats
-static constexpr std::uint32_t kDualQ4skBytes     = kDualQ4skFloats * sizeof(float); // 6,224 B (-99.23% vs 808.2 KiB!)
+static constexpr std::uint32_t kDualMaxPenIds     = 272u; // <= 256 penalty window + <= 16 tree tokens
+static constexpr std::uint32_t kDualQ4skMaxPairs  = kDualQ4skMaxUnpen + kDualMaxPenIds; // 784 pairs
+static constexpr std::uint32_t kDualQ4skFloats    = 4u + 2u * kDualQ4skMaxPairs; // 1,572 floats
+static constexpr std::uint32_t kDualQ4skBytes     = kDualQ4skFloats * sizeof(float); // 6,288 B (-99.22% vs 808.2 KiB!)
 static constexpr std::uint32_t kDualStochAckMagic      = 0x4B434153u; // "SACK"
 static constexpr std::uint32_t kDualStochFetchColMagic = 0x4C4F4346u; // "FCOL" (in-band GBNF full-logits column fetch)
 static constexpr std::uint32_t kDualX27Q16Blocks  = kDualEmbdDim / 32u;              // 208 Q16_0 blocks
@@ -205,6 +205,8 @@ static constexpr std::uint32_t kDualPfMagicTag             = 0x50460000u; // "PF
 static constexpr std::uint32_t kDualPfDualRoot2x2Bit       = 0x00001000u; // 2x2 dual-root [b1, a_d0] (seq1) + [b2, b2_d0] (seq2)
 static constexpr std::uint32_t kDualPfHighConfBit          = 0x00002000u; // ultra-confident Pass-B streak-ignition hint
 static constexpr std::uint32_t kDualPfStreamingTag         = 0x5046FF00u; // signals 24B DualPrefetchHintPayload follows dtail!
+static constexpr std::uint32_t kDualTree16WireBit          = 0x80000000u; // General 16-node parent-pointer tree encoding in n_draft + draft_ids[15]
+static constexpr std::uint32_t kDualTree16StreamPfBit      = 0x40000000u; // 24B DualPrefetchHintPayload follows Tree-16 dtail!
 
 // Response status codes
 static constexpr std::uint16_t kDualStatusOk   = 0u;
@@ -233,6 +235,9 @@ static constexpr std::uint16_t kDualDecodeFlagCompactSample = (1u << 6);
 static constexpr std::uint16_t kDualDecodeFlagDeferCommit   = (1u << 7);
 static constexpr std::uint16_t kDualDecodeFlagStrictFp16    = (1u << 8);
 static constexpr std::uint16_t kDualDecodeFlagWantH51       = (1u << 9);
+// 2-Request Dual Micro-Batch Pipeline Interleaving RPC Flags (shared across KvOp / PrefillChunk / DecodeVerify):
+static constexpr std::uint16_t kDualRpcFlagDualSlotMode     = (1u << 14); // Partition Tail KV (seq 0 vs seq 3) + DFlash-2 1,280-slot half-rings
+static constexpr std::uint16_t kDualRpcFlagSlot1            = (1u << 15); // 0 = Slot 0 (seq 0, ring [0..1280)), 1 = Slot 1 (seq 3, ring [1280..2560))
 static constexpr std::uint32_t kDualSingleTapQ4Bytes        = (kDualEmbdDim / 32u) * 18u; // 3,744 B/col
 
 #pragma pack(push, 1)
@@ -273,8 +278,11 @@ struct DualDecodeMetaPayload {
     std::uint32_t block_tokens;
     float         p_min;
     std::int32_t  draft_ids[kDualMaxVerifyCols]; // draft_ids[0 .. M-2]
+    std::uint32_t tree16_hdr;        // 0 or (kDualTree16WireBit | (n_draft & 0xFu) | (parent_col[10..15] << 4))
+    std::uint32_t tree16_parents_lo; // parent_col[2..9] (8 x 4-bit parent column indices)
+    std::int32_t  pf_meta[3];        // [0]=in_pf_hdr, [1]=pf_tok0, [2]=pf_2x2_b2
 };
-static_assert(sizeof(DualDecodeMetaPayload) == 72, "DualDecodeMetaPayload must be 72 bytes");
+static_assert(sizeof(DualDecodeMetaPayload) == 92, "DualDecodeMetaPayload must be 92 bytes");
 
 struct DualDraftBlockTail {
     std::int32_t  anchor_tok;
@@ -289,15 +297,17 @@ struct DualPrefetchHintPayload {
 static_assert(sizeof(DualPrefetchHintPayload) == 24, "DualPrefetchHintPayload must be 24 bytes");
 
 struct DualStochCommitAck {
-    std::uint32_t magic;          // kDualStochAckMagic ("SACK")
-    std::uint16_t n_committed_kv; // 1 .. kDualMaxVerifyCols
-    std::uint8_t  branch;         // 0 = linear/Branch A, 1 = Branch B, 2 = Branch C
-    std::uint8_t  want_next_df;   // 1 = run DFlash-2 on bonus_tok & send 72B dtail, 0 = skip dtail
-    std::int32_t  bonus_tok;      // Head's sampled next_pending (-1 if none)
-    std::uint32_t n_obs_toks;     // 0 .. 8 emitted tokens to observe into sl_live_bits
-    std::int32_t  obs_toks[8];    // actual emitted tokens on this step
+    std::uint32_t magic;              // kDualStochAckMagic ("SACK")
+    std::uint16_t n_committed_kv;     // 1 .. kDualMaxVerifyCols
+    std::uint8_t  branch;             // 0 = Path A spine, 1 = Branch rescue
+    std::uint8_t  want_next_df;       // 1 = run DFlash-2 on bonus_tok & send 72B dtail, 0 = skip dtail
+    std::uint16_t committed_col_mask; // 16-bit bitmask of kept Tree-16 columns (bit 0 = root)
+    std::uint16_t reserved_pad;
+    std::int32_t  bonus_tok;          // Head's sampled next_pending (-1 if none)
+    std::uint32_t n_obs_toks;         // 0 .. 16 emitted tokens to observe into sl_live_bits
+    std::int32_t  obs_toks[16];       // actual emitted tokens on this step
 };
-static_assert(sizeof(DualStochCommitAck) == 48, "DualStochCommitAck must be 48 bytes");
+static_assert(sizeof(DualStochCommitAck) == 84, "DualStochCommitAck must be 84 bytes");
 
 struct DualTailStatusPayload {
     std::uint32_t n_ctx;
@@ -356,6 +366,241 @@ struct DualLookahead5ReqPayloadHdr {
 };
 static_assert(sizeof(DualLookahead5ReqPayloadHdr) == 64, "DualLookahead5ReqPayloadHdr must be 64 bytes");
 #pragma pack(pop)
+
+// =============================================================================
+// General 16-Node Parent-Pointer Tree Codec & Verifier (`Tree-16`, 0 extra wire bytes in DualDraftBlockTail!)
+// =============================================================================
+struct DualTree16Spec {
+    std::uint32_t n_draft = 0u;     // 0..15 (verify n_cols = 1 + n_draft in 1..16)
+    std::uint32_t n_a     = 0u;     // 0..n_draft (Path A primary spine occupies draft_ids[0..n_a-1], cols 1..n_a)
+    std::int32_t  draft_ids[15]{};  // draft tokens for verify columns 1 .. n_draft
+    std::uint8_t  parent_col[16]{}; // parent verify col for cols 0..n_draft (parent_col[0]=0, parent_col[c] < c)
+    std::uint8_t  depth[16]{};      // depth[0]=0, depth[c] = depth[parent_col[c]] + 1
+    std::uint16_t anc_mask[16]{};   // anc_mask[0]=1, anc_mask[c] = anc_mask[parent_col[c]] | (1u << c)
+    std::uint16_t spine_mask = 1u;  // (1u << (1u + n_a)) - 1u
+
+    void clear() noexcept {
+        n_draft    = 0u;
+        n_a        = 0u;
+        spine_mask = 1u;
+        anc_mask[0]   = 1u;
+        parent_col[0] = 0u;
+        depth[0]      = 0u;
+    }
+
+    bool recompute_topology() noexcept {
+        parent_col[0] = 0u;
+        depth[0]      = 0u;
+        anc_mask[0]   = 1u;
+        if (n_draft == 0u) {
+            n_a        = 0u;
+            spine_mask = 1u;
+            return true;
+        }
+        if (n_draft > 15u) return false;
+        parent_col[1] = 0u;
+        for (std::uint32_t c = 1u; c <= n_draft; ++c) {
+            if (draft_ids[c - 1u] < 0 || parent_col[c] >= c) return false;
+            depth[c]    = static_cast<std::uint8_t>(depth[parent_col[c]] + 1u);
+            anc_mask[c] = static_cast<std::uint16_t>(anc_mask[parent_col[c]] | (1u << c));
+        }
+        std::uint32_t sp = 1u;
+        while (sp < n_draft && parent_col[sp + 1u] == sp) {
+            ++sp;
+        }
+        n_a        = sp;
+        spine_mask = static_cast<std::uint16_t>((1u << (1u + n_a)) - 1u);
+        return true;
+    }
+
+    void init_from_linear(const std::int32_t * ids, std::uint32_t len) noexcept {
+        clear();
+        const std::uint32_t m = std::min<std::uint32_t>(len, 15u);
+        if (!ids || m == 0u) return;
+        n_draft = m;
+        for (std::uint32_t i = 0u; i < m; ++i) {
+            draft_ids[i]       = ids[i];
+            parent_col[1u + i] = static_cast<std::uint8_t>(i);
+        }
+        (void)recompute_topology();
+    }
+
+    bool init_from_tree32(const std::int32_t * tree32, std::uint32_t max_draft_cap = 15u) noexcept {
+        clear();
+        if (!tree32 || tree32[0] <= 0) return false;
+        const std::uint32_t raw_nd = std::min<std::uint32_t>(15u, static_cast<std::uint32_t>(tree32[0]));
+        const std::uint32_t lim_nd = std::min<std::uint32_t>(raw_nd, std::min<std::uint32_t>(15u, max_draft_cap));
+        if (lim_nd == 0u) return false;
+        std::int32_t remap_col[16];
+        for (std::uint32_t i = 0u; i < 16u; ++i) remap_col[i] = -1;
+        remap_col[0] = 0;
+        std::uint32_t kept = 0u;
+        for (std::uint32_t c = 1u; c <= raw_nd && kept < lim_nd; ++c) {
+            const std::int32_t tok  = tree32[2u + (c - 1u)];
+            const std::int32_t pcol = (c == 1u) ? 0 : tree32[17u + (c - 1u)];
+            if (tok < 0 || pcol < 0 || static_cast<std::uint32_t>(pcol) >= c || remap_col[pcol] < 0) continue;
+            const std::uint32_t dst_c = 1u + kept;
+            remap_col[c]       = static_cast<std::int32_t>(dst_c);
+            draft_ids[kept]    = tok;
+            parent_col[dst_c]  = static_cast<std::uint8_t>(remap_col[pcol]);
+            ++kept;
+        }
+        if (kept == 0u) return false;
+        n_draft = kept;
+        return recompute_topology();
+    }
+
+    void pack_into_dtail(
+        std::int32_t anchor_tok,
+        bool stream_pf,
+        DualDraftBlockTail & dtail,
+        const std::int32_t * inline_pf5 = nullptr) const noexcept
+    {
+        std::memset(&dtail, 0, sizeof(dtail));
+        if (n_draft == 0u || anchor_tok < 0) {
+            dtail.anchor_tok = -1;
+            dtail.n_draft    = 0u;
+            return;
+        }
+        dtail.anchor_tok = anchor_tok;
+        for (std::uint32_t i = 0u; i < n_draft && i < 15u; ++i) {
+            dtail.draft_ids[i] = draft_ids[i];
+        }
+        if (!stream_pf && inline_pf5 != nullptr && n_draft <= 8u &&
+            (static_cast<std::uint32_t>(inline_pf5[0]) & kDualPfMagicMask) == kDualPfMagicTag) {
+            for (std::uint32_t j = 0u; j < 5u; ++j) {
+                dtail.draft_ids[8u + j] = inline_pf5[j];
+            }
+        }
+        std::uint32_t plo = 0u;
+        std::uint32_t phi = 0u;
+        for (std::uint32_t c = 2u; c <= n_draft && c <= 9u; ++c) {
+            plo |= (std::uint32_t(parent_col[c] & 0x0Fu) << (4u * (c - 2u)));
+        }
+        for (std::uint32_t c = 10u; c <= n_draft && c <= 15u; ++c) {
+            phi |= (std::uint32_t(parent_col[c] & 0x0Fu) << (4u * (c - 10u)));
+        }
+        dtail.draft_ids[15] = static_cast<std::int32_t>(plo);
+        dtail.n_draft =
+            kDualTree16WireBit |
+            (stream_pf ? kDualTree16StreamPfBit : 0u) |
+            (n_draft & 0x0Fu) |
+            (phi << 4u);
+    }
+
+    bool unpack_from_dtail(const DualDraftBlockTail & dtail, bool * out_stream_pf = nullptr) noexcept {
+        clear();
+        if (out_stream_pf) *out_stream_pf = false;
+        if ((dtail.n_draft & kDualTree16WireBit) == 0u) {
+            if (out_stream_pf) {
+                *out_stream_pf = (static_cast<std::uint32_t>(dtail.draft_ids[8]) == kDualPfStreamingTag);
+            }
+            const std::uint32_t na = dtail.n_draft & 0xFFu;
+            const std::uint32_t sb = (dtail.n_draft >> 8u) & 0xFFu;
+            const std::uint32_t nb = (dtail.n_draft >> 16u) & 0xFFu;
+            const std::uint32_t sc = (dtail.n_draft >> 24u) & 0xFu;
+            const std::uint32_t nc = (dtail.n_draft >> 28u) & 0xFu;
+            if (na == 0u || na >= kDualMaxVerifyCols || dtail.anchor_tok < 0) return false;
+            std::uint32_t cur = 0u;
+            for (std::uint32_t j = 0u; j < na; ++j) {
+                if (dtail.draft_ids[j] < 0) return false;
+                draft_ids[cur]       = dtail.draft_ids[j];
+                parent_col[1u + cur] = static_cast<std::uint8_t>(j);
+                ++cur;
+            }
+            if (nb >= 1u && nb <= 2u && sb < na && (cur + 1u) <= 15u && dtail.draft_ids[na] >= 0) {
+                const std::uint32_t b0_col = 1u + cur;
+                draft_ids[cur]      = dtail.draft_ids[na];
+                parent_col[b0_col]  = static_cast<std::uint8_t>(sb);
+                ++cur;
+                if (nb >= 2u && (cur + 1u) <= 15u && dtail.draft_ids[na + 1u] >= 0) {
+                    draft_ids[cur]       = dtail.draft_ids[na + 1u];
+                    parent_col[1u + cur] = static_cast<std::uint8_t>(b0_col);
+                    ++cur;
+                }
+                if (nc >= 1u && sc < na && (cur + 1u) <= 15u && dtail.draft_ids[na + ((nb >= 2u && dtail.draft_ids[na + 1u] >= 0) ? 2u : 1u)] >= 0) {
+                    const std::uint32_t c_idx = na + ((nb >= 2u && dtail.draft_ids[na + 1u] >= 0) ? 2u : 1u);
+                    draft_ids[cur]       = dtail.draft_ids[c_idx];
+                    parent_col[1u + cur] = static_cast<std::uint8_t>(sc);
+                    ++cur;
+                }
+            }
+            n_draft = cur;
+            return recompute_topology();
+        }
+        if (out_stream_pf) {
+            *out_stream_pf = ((dtail.n_draft & kDualTree16StreamPfBit) != 0u);
+        }
+        const std::uint32_t nd = dtail.n_draft & 0x0Fu;
+        if (nd == 0u || nd > 15u || dtail.anchor_tok < 0) return false;
+        const std::uint32_t plo = static_cast<std::uint32_t>(dtail.draft_ids[15]);
+        const std::uint32_t phi = (dtail.n_draft >> 4u) & 0x00FFFFFFu;
+        parent_col[1] = 0u;
+        for (std::uint32_t i = 0u; i < nd; ++i) {
+            draft_ids[i] = dtail.draft_ids[i];
+        }
+        for (std::uint32_t c = 2u; c <= nd && c <= 9u; ++c) {
+            parent_col[c] = static_cast<std::uint8_t>((plo >> (4u * (c - 2u))) & 0x0Fu);
+        }
+        for (std::uint32_t c = 10u; c <= nd && c <= 15u; ++c) {
+            parent_col[c] = static_cast<std::uint8_t>((phi >> (4u * (c - 10u))) & 0x0Fu);
+        }
+        n_draft = nd;
+        return recompute_topology();
+    }
+
+    void pack_into_meta(DualDecodeMetaPayload & meta) const noexcept {
+        meta.tree16_hdr        = 0u;
+        meta.tree16_parents_lo = 0u;
+        if (n_draft == 0u) return;
+        for (std::uint32_t i = 0u; i < n_draft && i < 15u; ++i) {
+            meta.draft_ids[i] = draft_ids[i];
+        }
+        std::uint32_t plo = 0u;
+        std::uint32_t phi = 0u;
+        for (std::uint32_t c = 2u; c <= n_draft && c <= 9u; ++c) {
+            plo |= (std::uint32_t(parent_col[c] & 0x0Fu) << (4u * (c - 2u)));
+        }
+        for (std::uint32_t c = 10u; c <= n_draft && c <= 15u; ++c) {
+            phi |= (std::uint32_t(parent_col[c] & 0x0Fu) << (4u * (c - 10u)));
+        }
+        meta.tree16_parents_lo = plo;
+        meta.tree16_hdr        = kDualTree16WireBit | (n_draft & 0x0Fu) | (phi << 4u);
+    }
+
+    bool unpack_from_meta(const DualDecodeMetaPayload & meta, std::uint32_t expected_n_cols) noexcept {
+        clear();
+        if ((meta.tree16_hdr & kDualTree16WireBit) == 0u) return false;
+        const std::uint32_t nd = meta.tree16_hdr & 0x0Fu;
+        if (nd == 0u || nd > 15u || expected_n_cols != 1u + nd) return false;
+        const std::uint32_t plo = meta.tree16_parents_lo;
+        const std::uint32_t phi = (meta.tree16_hdr >> 4u) & 0x00FFFFFFu;
+        parent_col[1] = 0u;
+        for (std::uint32_t i = 0u; i < nd; ++i) {
+            draft_ids[i] = meta.draft_ids[i];
+        }
+        for (std::uint32_t c = 2u; c <= nd && c <= 9u; ++c) {
+            parent_col[c] = static_cast<std::uint8_t>((plo >> (4u * (c - 2u))) & 0x0Fu);
+        }
+        for (std::uint32_t c = 10u; c <= nd && c <= 15u; ++c) {
+            parent_col[c] = static_cast<std::uint8_t>((phi >> (4u * (c - 10u))) & 0x0Fu);
+        }
+        n_draft = nd;
+        return recompute_topology();
+    }
+
+    bool graft_root_candidate(std::int32_t cand_tok, std::uint32_t max_draft_cap) noexcept {
+        if (cand_tok < 0 || n_draft == 0u || n_draft >= 15u || n_draft >= max_draft_cap) return false;
+        for (std::uint32_t c = 1u; c <= n_draft; ++c) {
+            if (parent_col[c] == 0u && draft_ids[c - 1u] == cand_tok) return false;
+        }
+        const std::uint32_t new_c = 1u + n_draft;
+        draft_ids[n_draft] = cand_tok;
+        parent_col[new_c]  = 0u;
+        ++n_draft;
+        return recompute_topology();
+    }
+};
 
 // =============================================================================
 // Portable IEEE FP16 <-> FP32 + Zen 2 AVX2/F16C Q8_0 Tap Codec (19,968 floats)
@@ -1491,6 +1736,7 @@ class DualPipelineClient {
     std::uint32_t staged_nc_         = 0u;
     std::int32_t  staged_c0_         = -1;
     std::array<std::int32_t, kDualMaxVerifyCols> staged_ids_{};
+    DualTree16Spec staged_tree16_{};
 
     // Speculative 2-step-ahead Head 28-layer prefetch continuation unpacked from `dtail.draft_ids[8..12]`
     bool          staged_pf_valid_      = false;
@@ -1565,6 +1811,15 @@ class DualPipelineClient {
                         last_taken_pf_high_conf_  = ((pf_hdr & kDualPfHighConfBit) != 0u);
                         last_taken_pf_target_acc_ = pf_acc;
                         last_taken_pf_cols_       = pf_cols;
+                        if (staged_valid_ && pf_acc <= staged_na_) {
+                            staged_pf_valid_      = true;
+                            staged_pf_dual2x2_    = pf_2x2;
+                            staged_pf_target_acc_ = pf_acc;
+                            staged_pf_cols_       = pf_cols;
+                            for (std::uint32_t j = 0u; j < pf_cols; ++j) {
+                                staged_pf_toks_[j] = pkt.words[1u + j];
+                            }
+                        }
                     }
                 }
             }
@@ -1577,6 +1832,54 @@ class DualPipelineClient {
         staged_pf_dual2x2_    = false;
         staged_pf_target_acc_ = 0u;
         staged_pf_cols_       = 0u;
+        staged_tree16_.clear();
+        bool stream_pf = false;
+        if ((dtail.n_draft & kDualTree16WireBit) != 0u) {
+            if (staged_tree16_.unpack_from_dtail(dtail, &stream_pf)) {
+                staged_valid_      = true;
+                staged_from_la_    = from_idle_la;
+                staged_anchor_tok_ = dtail.anchor_tok;
+                staged_anchor_pos_ = anchor_pos;
+                staged_na_         = staged_tree16_.n_a;
+                for (std::uint32_t j = 0u; j < staged_na_; ++j) {
+                    staged_ids_[j] = staged_tree16_.draft_ids[j];
+                }
+                staged_split_b_ = 0u;
+                staged_nb_      = 0u;
+                staged_b0_      = -1;
+                staged_b1_      = -1;
+                staged_split_c_ = 0u;
+                staged_nc_      = 0u;
+                staged_c0_      = -1;
+                if (stream_pf) {
+                    pf_hint_pending_ = true;
+                    pf_hint_max_na_  = staged_na_;
+                    pf_hint_discard_.store(false, std::memory_order_release);
+                } else if (staged_tree16_.n_draft <= 8u) {
+                    const std::uint32_t pf_hdr = static_cast<std::uint32_t>(dtail.draft_ids[8]);
+                    if ((pf_hdr & kDualPfMagicMask) == kDualPfMagicTag) {
+                        const std::uint32_t pf_acc  = (pf_hdr >> 8u) & 0x0Fu;
+                        const std::uint32_t pf_cols = pf_hdr & 0xFFu;
+                        const bool          pf_2x2  = ((pf_hdr & kDualPfDualRoot2x2Bit) != 0u) && (pf_cols == 4u);
+                        if (pf_acc <= staged_na_ && pf_cols >= 2u && pf_cols <= 4u) {
+                            bool ok_pf = true;
+                            for (std::uint32_t j = 0u; j < pf_cols; ++j) {
+                                if (dtail.draft_ids[9u + j] < 0) { ok_pf = false; break; }
+                                staged_pf_toks_[j] = dtail.draft_ids[9u + j];
+                            }
+                            if (ok_pf && pf_2x2 && staged_pf_toks_[2] == staged_pf_toks_[0]) ok_pf = false;
+                            if (ok_pf) {
+                                staged_pf_valid_      = true;
+                                staged_pf_dual2x2_    = pf_2x2;
+                                staged_pf_target_acc_ = pf_acc;
+                                staged_pf_cols_       = pf_cols;
+                            }
+                        }
+                    }
+                }
+            }
+            return;
+        }
         const std::uint32_t na      = dtail.n_draft & 0xFFu;
         const std::uint32_t split_b = (dtail.n_draft >> 8u) & 0xFFu;
         const std::uint32_t nb      = (dtail.n_draft >> 16u) & 0xFFu;
@@ -1647,6 +1950,7 @@ class DualPipelineClient {
                     }
                 }
             }
+            (void)staged_tree16_.unpack_from_dtail(dtail);
         }
     }
 
@@ -1681,7 +1985,10 @@ class DualPipelineClient {
         const auto tw_us = static_cast<std::uint64_t>(
             std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - tw0).count());
         bytes_rx.fetch_add(sizeof(dtail) + h51_bytes, std::memory_order_relaxed);
-        const bool has_stream_pf = (static_cast<std::uint32_t>(dtail.draft_ids[8]) == kDualPfStreamingTag);
+        const bool has_stream_pf =
+            ((dtail.n_draft & kDualTree16WireBit) != 0u)
+                ? ((dtail.n_draft & kDualTree16StreamPfBit) != 0u)
+                : (static_cast<std::uint32_t>(dtail.draft_ids[8]) == kDualPfStreamingTag);
         if (!discard) {
             dtail_wait_steps.fetch_add(1u, std::memory_order_relaxed);
             total_dtail_wait_us.fetch_add(tw_us, std::memory_order_relaxed);
@@ -1807,6 +2114,8 @@ public:
     std::atomic<std::uint64_t> head_pf_chain_hits{0};
     std::atomic<std::uint64_t> head_pf_branch2_hits{0};
     std::atomic<std::uint64_t> head_pf_suffix_runs{0};
+    std::atomic<std::uint64_t> interleaved_pairs{0};
+    std::atomic<std::uint64_t> interleaved_steps{0};
     std::atomic<bool>          strict_fp16_det_{false};
 
     DualPipelineClient() = default;
@@ -1954,6 +2263,7 @@ public:
         staged_pf_dual2x2_    = false;
         staged_pf_target_acc_ = 0u;
         staged_pf_cols_       = 0u;
+        staged_tree16_.clear();
 #endif
     }
 
@@ -2141,6 +2451,87 @@ public:
         return r == static_cast<ssize_t>(sizeof(peek_buf));
 #else
         return false;
+#endif
+    }
+
+    std::uint32_t take_staged_tree16_draft(
+        std::int32_t expected_anchor_tok,
+        std::int32_t expected_anchor_pos,
+        std::uint32_t max_total_draft,
+        bool allow_tree,
+        DualTree16Spec * out_t16) noexcept
+    {
+#if !defined(_WIN32)
+        if (out_t16) out_t16->clear();
+        {
+            std::lock_guard<std::mutex> lk(sock_mtx_);
+            if (dtail_pending_) {
+                (void)drain_pending_dtail_locked(/*drain_pf_hint_now=*/false);
+            }
+            if (pf_hint_pending_ && staged_valid_ &&
+                staged_anchor_tok_ == expected_anchor_tok &&
+                staged_anchor_pos_ == expected_anchor_pos) {
+                pf_hint_max_na_ = std::min<std::uint32_t>(pf_hint_max_na_, std::min<std::uint32_t>(staged_na_, max_total_draft));
+            }
+        }
+        if (!staged_valid_ || staged_na_ == 0u || !out_t16 || max_total_draft == 0u ||
+            staged_anchor_tok_ != expected_anchor_tok ||
+            staged_anchor_pos_ != expected_anchor_pos) {
+            clear_staged_draft();
+            return 0u;
+        }
+        DualTree16Spec res{};
+        if (!allow_tree || staged_tree16_.n_draft == 0u) {
+            const std::uint32_t na = std::min<std::uint32_t>(staged_na_, std::min<std::uint32_t>(15u, max_total_draft));
+            res.init_from_linear(staged_ids_.data(), na);
+        } else {
+            const std::uint32_t lim = std::min<std::uint32_t>(staged_tree16_.n_draft, std::min<std::uint32_t>(15u, max_total_draft));
+            const std::uint32_t keep_na = std::min<std::uint32_t>(staged_tree16_.n_a, lim);
+            std::int32_t remap[16];
+            for (std::uint32_t i = 0u; i < 16u; ++i) remap[i] = -1;
+            remap[0] = 0;
+            std::uint32_t cur = 0u;
+            for (std::uint32_t c = 1u; c <= keep_na; ++c) {
+                remap[c] = static_cast<std::int32_t>(c);
+                res.draft_ids[cur]       = staged_tree16_.draft_ids[c - 1u];
+                res.parent_col[1u + cur] = static_cast<std::uint8_t>(c - 1u);
+                ++cur;
+            }
+            for (std::uint32_t c = staged_tree16_.n_a + 1u; c <= staged_tree16_.n_draft && cur < lim; ++c) {
+                const std::uint8_t p = staged_tree16_.parent_col[c];
+                if (p < 16u && remap[p] >= 0) {
+                    remap[c]                 = static_cast<std::int32_t>(1u + cur);
+                    res.draft_ids[cur]       = staged_tree16_.draft_ids[c - 1u];
+                    res.parent_col[1u + cur] = static_cast<std::uint8_t>(remap[p]);
+                    ++cur;
+                }
+            }
+            res.n_draft = cur;
+            if (!res.recompute_topology()) {
+                res.init_from_linear(staged_ids_.data(), keep_na);
+            }
+        }
+        const bool save_pf = staged_pf_valid_ && (staged_pf_target_acc_ <= res.n_a) &&
+                             (staged_pf_cols_ >= 2u && staged_pf_cols_ <= 4u);
+        const bool          sv_pf_2x2  = staged_pf_dual2x2_ && (staged_pf_cols_ == 4u);
+        const std::uint32_t sv_pf_acc  = staged_pf_target_acc_;
+        const std::uint32_t sv_pf_cols = staged_pf_cols_;
+        const auto          sv_pf_toks = staged_pf_toks_;
+        clear_staged_state_keep_pending_dtail();
+        if (save_pf) {
+            last_taken_pf_valid_      = true;
+            last_taken_pf_dual2x2_    = sv_pf_2x2;
+            last_taken_pf_high_conf_  = true;
+            last_taken_pf_target_acc_ = sv_pf_acc;
+            last_taken_pf_cols_       = sv_pf_cols;
+            last_taken_pf_toks_       = sv_pf_toks;
+        }
+        *out_t16 = res;
+        return res.n_draft;
+#else
+        (void)expected_anchor_tok; (void)expected_anchor_pos; (void)max_total_draft; (void)allow_tree;
+        if (out_t16) out_t16->clear();
+        return 0u;
 #endif
     }
 
@@ -2957,7 +3348,8 @@ public:
         bool preserve_pending_dtail = false,
         bool preserve_pf_hint = false,
         std::int32_t cur_pending_tok = -1,
-        bool require_high_conf_pf_hint = false)
+        bool require_high_conf_pf_hint = false,
+        const DualTree16Spec * tree16_spec = nullptr)
     {
 #if !defined(_WIN32)
         if ((!x27_f32 && !prepacked_x27_q16) || n_cols == 0u || n_cols > kDualMaxVerifyCols || !out_row_stride) {
@@ -2989,19 +3381,21 @@ public:
         const std::uint32_t ov_bt        = block_and_cap_override & 0x1Fu;
         const std::uint32_t wire_bt_flg  = block_and_cap_override & 0xE0u;
         const std::uint32_t wire_pf_dis  = block_and_cap_override & kDualWireMetaDisableHeadPf;
-        const std::uint32_t ov_cap       = (block_and_cap_override >> 8u) & 0x0Fu;
+        const std::uint32_t ov_cap       = (block_and_cap_override >> 8u) & 0x3Fu;
         const std::uint32_t eff_bt = (ov_bt >= 2u && ov_bt <= 16u) ? ov_bt : cfg_.dflash2_block_tokens;
         const std::uint32_t eff_mv = (ov_cap >= 1u && ov_cap <= 15u)
             ? ov_cap
-            : std::min<std::uint32_t>(7u, std::max<std::uint32_t>(1u, eff_bt - 1u));
+            : std::min<std::uint32_t>(11u, std::max<std::uint32_t>(1u, eff_bt - 1u));
         const float eff_pmin = (p_min_override >= 0.0f && p_min_override <= 0.95f) ? p_min_override : cfg_.dflash2_p_min;
 
-        const bool is_tree = (tree_nb >= 1u && tree_nb <= 2u && tree_nc <= 1u &&
+        const bool use_tree16 = (tree16_spec != nullptr && tree16_spec->n_draft >= 1u &&
+                                 tree16_spec->n_draft <= 15u && n_cols == 1u + tree16_spec->n_draft);
+        const bool is_tree = !use_tree16 && (tree_nb >= 1u && tree_nb <= 2u && tree_nc <= 1u &&
                               tree_na > 0u && tree_split_b < tree_na &&
                               (tree_nc == 0u || (tree_split_c < tree_na && tree_c0 >= 0)) &&
                               n_cols == 1u + tree_na + tree_nb + tree_nc &&
                               tree_b0 >= 0 && (tree_nb < 2u || tree_b1 >= 0));
-        const std::uint32_t eff_na = is_tree ? tree_na : (n_cols - 1u);
+        const std::uint32_t eff_na = use_tree16 ? tree16_spec->n_a : (is_tree ? tree_na : (n_cols - 1u));
         const std::uint32_t eff_nb = is_tree ? tree_nb : 0u;
         const std::uint32_t eff_nc = is_tree ? tree_nc : 0u;
 
@@ -3017,16 +3411,20 @@ public:
             (((is_tree && eff_nc > 0u ? tree_split_c : 0u) & 0xFu) << 26u) |
             ((eff_nc & 0x3u) << 30u);
         meta.p_min = eff_pmin;
-        for (std::uint32_t j = 0u; j < eff_na; ++j) {
-            meta.draft_ids[j] = draft_ids ? draft_ids[j] : -1;
-        }
-        if (is_tree) {
-            meta.draft_ids[eff_na] = tree_b0;
-            if (eff_nb >= 2u) {
-                meta.draft_ids[eff_na + 1u] = tree_b1;
+        if (use_tree16) {
+            tree16_spec->pack_into_meta(meta);
+        } else {
+            for (std::uint32_t j = 0u; j < eff_na; ++j) {
+                meta.draft_ids[j] = draft_ids ? draft_ids[j] : -1;
             }
-            if (eff_nc >= 1u) {
-                meta.draft_ids[eff_na + eff_nb] = tree_c0;
+            if (is_tree) {
+                meta.draft_ids[eff_na] = tree_b0;
+                if (eff_nb >= 2u) {
+                    meta.draft_ids[eff_na + 1u] = tree_b1;
+                }
+                if (eff_nc >= 1u) {
+                    meta.draft_ids[eff_na + eff_nb] = tree_c0;
+                }
             }
         }
 
@@ -3052,13 +3450,14 @@ public:
             bool          pf_m_2x2 = false;
             std::int32_t  pf_m_toks[4]{};
             bool have_pf_m = false;
+            const std::int32_t * spine_ids = use_tree16 ? tree16_spec->draft_ids : draft_ids;
             if (preserve_pending_dtail && cur_pending_tok >= 0 && (!is_tree || allow_multi_seq_pf)) {
                 have_pf_m = peek_drained_dtail_for_chain_unlocked(
-                    cur_pending_tok, cur_pos, eff_na, draft_ids, &pf_m_acc, &pf_m_cols, pf_m_toks, &pf_m_2x2);
+                    cur_pending_tok, cur_pos, eff_na, spine_ids, &pf_m_acc, &pf_m_cols, pf_m_toks, &pf_m_2x2);
             } else if (preserve_pf_hint && last_taken_pf_valid_ &&
                        (!require_high_conf_pf_hint || last_taken_pf_high_conf_) &&
                        (!is_tree || (allow_multi_seq_pf && eff_nc == 0u && (tree_split_b + eff_nb <= eff_na))) &&
-                       (allow_multi_seq_pf || last_taken_pf_target_acc_ == eff_na) &&
+                       (allow_multi_seq_pf || (!use_tree16 && last_taken_pf_target_acc_ == eff_na) || (use_tree16 && tree16_spec->n_draft == eff_na && last_taken_pf_target_acc_ == eff_na)) &&
                        last_taken_pf_target_acc_ <= eff_na && last_taken_pf_cols_ >= 2u) {
                 pf_m_acc    = last_taken_pf_target_acc_;
                 pf_m_cols   = last_taken_pf_cols_;
@@ -3067,26 +3466,29 @@ public:
                 pf_m_toks[2] = last_taken_pf_toks_[2];
                 have_pf_m   = (pf_m_toks[0] >= 0);
             }
-                if (have_pf_m && pf_m_acc <= eff_na && pf_m_toks[0] >= 0) {
-                    const bool can_tree_2x2_meta = !is_tree || (eff_nc == 0u && pf_m_acc == eff_na && (tree_split_b + eff_nb <= eff_na));
-                    const bool send_2x2 = (pf_m_2x2 && can_tree_2x2_meta && pf_m_cols == 4u && pf_m_toks[2] >= 0 && pf_m_toks[2] != pf_m_toks[0]);
-                    if (send_2x2) {
-                        meta.draft_ids[13] = pf_m_toks[2];
-                    }
-                    meta.draft_ids[14] = static_cast<std::int32_t>(
-                        kDualPfMagicTag |
-                        (send_2x2 ? kDualPfDualRoot2x2Bit : 0u) |
-                        ((pf_m_cols & 0x7u) << 4u) |
-                        (pf_m_acc & 0x0Fu));
-                    meta.draft_ids[15] = pf_m_toks[0];
+            if (have_pf_m && pf_m_acc <= eff_na && pf_m_toks[0] >= 0) {
+                const bool can_tree_2x2_meta = use_tree16 || !is_tree || (eff_nc == 0u && pf_m_acc == eff_na && (tree_split_b + eff_nb <= eff_na));
+                const bool send_2x2 = (pf_m_2x2 && can_tree_2x2_meta && pf_m_cols == 4u && pf_m_toks[2] >= 0 && pf_m_toks[2] != pf_m_toks[0]);
+                meta.pf_meta[0] = static_cast<std::int32_t>(
+                    kDualPfMagicTag |
+                    (send_2x2 ? kDualPfDualRoot2x2Bit : 0u) |
+                    ((pf_m_cols & 0x7u) << 4u) |
+                    (pf_m_acc & 0x0Fu));
+                meta.pf_meta[1] = pf_m_toks[0];
+                meta.pf_meta[2] = send_2x2 ? pf_m_toks[2] : -1;
+                if (!use_tree16) {
+                    if (send_2x2) meta.draft_ids[13] = pf_m_toks[2];
+                    meta.draft_ids[14] = meta.pf_meta[0];
+                    meta.draft_ids[15] = meta.pf_meta[1];
                 }
+            }
         }
         const bool req_h51 = want_h51_ && send_taps && !use_q4sk && !need_full_logits;
         std::uint16_t flags = kDualDecodeFlagX27Q16 | kDualDecodeFlagTapsQ4;
-        if (need_full_logits) flags |= kDualDecodeFlagFullLogits;
-        if (send_taps)        flags |= kDualDecodeFlagWantDflash;
-        if (use_compact)      flags |= kDualDecodeFlagCompactTop2;
-        if (is_tree)          flags |= kDualDecodeFlagTreeVerify;
+        if (need_full_logits)        flags |= kDualDecodeFlagFullLogits;
+        if (send_taps)               flags |= kDualDecodeFlagWantDflash;
+        if (use_compact)             flags |= kDualDecodeFlagCompactTop2;
+        if (is_tree || use_tree16)   flags |= kDualDecodeFlagTreeVerify;
         if (use_q4sk)         flags |= kDualDecodeFlagCompactSample;
         if (use_defer)        flags |= kDualDecodeFlagDeferCommit;
         if (strict_fp16_det_.load(std::memory_order_relaxed)) flags |= kDualDecodeFlagStrictFp16;
@@ -3237,7 +3639,8 @@ public:
         bool want_next_df,
         std::int32_t bonus_tok,
         const std::int32_t * obs_toks,
-        std::uint32_t n_obs_toks)
+        std::uint32_t n_obs_toks,
+        std::uint16_t committed_col_mask = 0u)
     {
 #if !defined(_WIN32)
         std::lock_guard<std::mutex> lk(sock_mtx_);
@@ -3247,12 +3650,13 @@ public:
             throw std::runtime_error("Dual-PS5 Tail socket closed before stochastic commit ack");
         }
         DualStochCommitAck ack{};
-        ack.magic          = kDualStochAckMagic;
-        ack.n_committed_kv = static_cast<std::uint16_t>(n_committed_kv);
-        ack.branch         = branch;
-        ack.want_next_df   = (want_next_df && bonus_tok >= 0) ? 1u : 0u;
-        ack.bonus_tok      = bonus_tok;
-        const std::uint32_t n_obs = std::min<std::uint32_t>(n_obs_toks, 8u);
+        ack.magic              = kDualStochAckMagic;
+        ack.n_committed_kv     = static_cast<std::uint16_t>(n_committed_kv);
+        ack.branch             = branch;
+        ack.want_next_df       = (want_next_df && bonus_tok >= 0) ? 1u : 0u;
+        ack.committed_col_mask = committed_col_mask;
+        ack.bonus_tok          = bonus_tok;
+        const std::uint32_t n_obs = std::min<std::uint32_t>(n_obs_toks, 16u);
         ack.n_obs_toks     = n_obs;
         for (std::uint32_t i = 0u; i < n_obs; ++i) {
             ack.obs_toks[i] = obs_toks ? obs_toks[i] : -1;
@@ -3272,7 +3676,7 @@ public:
         }
 #else
         (void)cur_pos; (void)n_committed_kv; (void)branch; (void)want_next_df;
-        (void)bonus_tok; (void)obs_toks; (void)n_obs_toks;
+        (void)bonus_tok; (void)obs_toks; (void)n_obs_toks; (void)committed_col_mask;
 #endif
     }
 
@@ -3335,6 +3739,578 @@ public:
 #else
         (void)col_idx; (void)n_vocab;
         return nullptr;
+#endif
+    }
+
+    // =========================================================================
+    // 2-Request Dual Micro-Batch Pipeline Interleaving Async RPC Primitives
+    // Overlaps PS5 #1 (Head, Slot B) 100% concurrently with PS5 #2 (Tail, Slot A)!
+    // =========================================================================
+    struct DualSlotStagedDraft {
+        bool                                         valid      = false;
+        std::int32_t                                 anchor_tok = -1;
+        std::int32_t                                 anchor_pos = -1;
+        std::uint32_t                                n_a        = 0u;
+        std::array<std::int32_t, kDualMaxVerifyCols> ids{};
+        DualTree16Spec                               tree16{};
+
+        void clear() noexcept {
+            valid      = false;
+            anchor_tok = -1;
+            anchor_pos = -1;
+            n_a        = 0u;
+            tree16.clear();
+        }
+
+        void unpack_from_dtail(const DualDraftBlockTail & dtail, std::int32_t pos) noexcept {
+            clear();
+            if (dtail.anchor_tok < 0) return;
+            if ((dtail.n_draft & kDualTree16WireBit) != 0u) {
+                bool stream_pf = false;
+                if (tree16.unpack_from_dtail(dtail, &stream_pf) && tree16.n_a > 0u) {
+                    valid      = true;
+                    anchor_tok = dtail.anchor_tok;
+                    anchor_pos = pos;
+                    n_a        = tree16.n_a;
+                    for (std::uint32_t j = 0u; j < n_a; ++j) {
+                        ids[j] = tree16.draft_ids[j];
+                    }
+                }
+                return;
+            }
+            const std::uint32_t na = dtail.n_draft & 0xFFu;
+            if (na > 0u && na < kDualMaxVerifyCols) {
+                valid      = true;
+                anchor_tok = dtail.anchor_tok;
+                anchor_pos = pos;
+                n_a        = na;
+                for (std::uint32_t j = 0u; j < na; ++j) {
+                    ids[j] = dtail.draft_ids[j];
+                }
+                (void)tree16.unpack_from_dtail(dtail);
+            }
+        }
+
+        std::uint32_t take_tree16(
+            std::int32_t expected_anchor_tok,
+            std::int32_t expected_anchor_pos,
+            std::uint32_t max_total_draft,
+            bool allow_tree,
+            DualTree16Spec * out_t16) noexcept
+        {
+            if (out_t16) out_t16->clear();
+            if (!valid || n_a == 0u || !out_t16 || max_total_draft == 0u ||
+                anchor_tok != expected_anchor_tok ||
+                anchor_pos != expected_anchor_pos) {
+                clear();
+                return 0u;
+            }
+            DualTree16Spec res{};
+            if (!allow_tree || tree16.n_draft == 0u) {
+                const std::uint32_t keep = std::min<std::uint32_t>(n_a, std::min<std::uint32_t>(15u, max_total_draft));
+                res.init_from_linear(ids.data(), keep);
+            } else {
+                const std::uint32_t lim     = std::min<std::uint32_t>(tree16.n_draft, std::min<std::uint32_t>(15u, max_total_draft));
+                const std::uint32_t keep_na = std::min<std::uint32_t>(tree16.n_a, lim);
+                std::int32_t remap[16];
+                for (std::uint32_t i = 0u; i < 16u; ++i) remap[i] = -1;
+                remap[0] = 0;
+                std::uint32_t cur = 0u;
+                for (std::uint32_t c = 1u; c <= keep_na; ++c) {
+                    remap[c]                 = static_cast<std::int32_t>(c);
+                    res.draft_ids[cur]       = tree16.draft_ids[c - 1u];
+                    res.parent_col[1u + cur] = static_cast<std::uint8_t>(c - 1u);
+                    ++cur;
+                }
+                for (std::uint32_t c = tree16.n_a + 1u; c <= tree16.n_draft && cur < lim; ++c) {
+                    const std::uint8_t p = tree16.parent_col[c];
+                    if (p < 16u && remap[p] >= 0) {
+                        remap[c]                 = static_cast<std::int32_t>(1u + cur);
+                        res.draft_ids[cur]       = tree16.draft_ids[c - 1u];
+                        res.parent_col[1u + cur] = static_cast<std::uint8_t>(remap[p]);
+                        ++cur;
+                    }
+                }
+                res.n_draft = cur;
+                if (!res.recompute_topology()) {
+                    res.init_from_linear(ids.data(), keep_na);
+                }
+            }
+            clear();
+            *out_t16 = res;
+            return res.n_draft;
+        }
+    };
+
+    struct DualSlotInflightDecode {
+        bool                                  active     = false;
+        std::uint32_t                         seq_no     = 0u;
+        std::uint32_t                         slot_idx   = 0u;
+        std::uint32_t                         n_cols     = 0u;
+        std::uint32_t                         row_floats = 0u;
+        bool                                  use_q4sk   = false;
+        bool                                  use_defer  = false;
+        std::chrono::steady_clock::time_point t_sent{};
+    };
+
+    bool dual_slot_reset_all() noexcept {
+#if !defined(_WIN32)
+        try {
+            flush_prefill_pipeline();
+        } catch (...) {
+            return false;
+        }
+        clear_staged_draft();
+        std::lock_guard<std::mutex> lk(sock_mtx_);
+        for (int attempt = 0; attempt < 2; ++attempt) {
+            if (!drain_pending_dtail_locked()) close_locked();
+            if (!ensure_connected_locked()) return false;
+            DualRpcReqHeader req{};
+            req.magic  = kDualReqMagic;
+            req.cmd    = kDualCmdKvOp;
+            req.flags  = kDualRpcFlagDualSlotMode;
+            req.seq_no = ++seq_no_;
+            req.arg0   = kDualKvClear;
+            req.arg1   = 1;
+            DualRpcRespHeader resp{};
+            if (send_all_exact(fd_, &req, sizeof(req)) &&
+                recv_all_exact(fd_, &resp, sizeof(resp)) &&
+                resp.magic == kDualRespMagic &&
+                resp.cmd == kDualCmdKvOp &&
+                resp.seq_no == req.seq_no &&
+                resp.payload_bytes == 0u) {
+                bytes_tx.fetch_add(sizeof(req), std::memory_order_relaxed);
+                bytes_rx.fetch_add(sizeof(resp), std::memory_order_relaxed);
+                return resp.status == kDualStatusOk;
+            }
+            close_locked();
+        }
+        return false;
+#else
+        return false;
+#endif
+    }
+
+    void dual_slot_prefill_nonfinal_sync(
+        std::uint32_t slot_idx,
+        std::int32_t pos_base,
+        std::uint32_t count,
+        const std::uint8_t * x27_q16,
+        const std::uint8_t * taps_q4,
+        std::uint32_t tap_col_offset,
+        std::uint32_t tap_count)
+    {
+#if !defined(_WIN32)
+        std::lock_guard<std::mutex> lk(sock_mtx_);
+        if (!drain_pending_dtail_locked()) close_locked();
+        if (!ensure_connected_locked()) {
+            throw std::runtime_error("Dual-PS5 Tail disconnected before 2-slot non-final prefill");
+        }
+        const std::size_t x27_bytes = std::size_t(count) * kDualX27Q16Bytes;
+        const std::size_t tap_bytes = std::size_t(tap_count) * kDualTapQ4Bytes;
+        std::uint16_t flags = kDualPrefillFlagX27Q16 | kDualPrefillFlagTapsQ4 | kDualRpcFlagDualSlotMode;
+        if (slot_idx != 0u) flags |= kDualRpcFlagSlot1;
+        if (strict_fp16_det_.load(std::memory_order_relaxed)) flags |= kDualPrefillFlagStrictFp16;
+
+        DualRpcReqHeader req{};
+        req.magic         = kDualReqMagic;
+        req.cmd           = kDualCmdPrefillChunk;
+        req.flags         = flags;
+        req.seq_no        = ++seq_no_;
+        req.payload_bytes = static_cast<std::uint32_t>(x27_bytes + tap_bytes);
+        req.arg0          = pos_base;
+        req.arg1          = static_cast<std::int32_t>(count);
+        req.arg2          = (tap_col_offset & 0xFFFu) | ((tap_count & 0xFFFu) << 12u) | ((cfg_.dflash2_block_tokens & 0x1Fu) << 24u);
+        req.arg3          = 0u;
+
+        struct iovec iov[3]{};
+        int niov = 0;
+        iov[niov++] = { &req, sizeof(req) };
+        iov[niov++] = { const_cast<std::uint8_t *>(x27_q16), x27_bytes };
+        if (tap_bytes > 0u) {
+            iov[niov++] = { const_cast<std::uint8_t *>(taps_q4), tap_bytes };
+        }
+        DualRpcRespHeader resp{};
+        if (!send_iov_exact(fd_, iov, niov) ||
+            !recv_all_exact(fd_, &resp, sizeof(resp)) ||
+            resp.magic != kDualRespMagic ||
+            resp.cmd != kDualCmdPrefillChunk ||
+            resp.seq_no != req.seq_no ||
+            resp.status != kDualStatusOk ||
+            resp.payload_bytes != 0u) {
+            close_locked();
+            throw std::runtime_error("Dual-PS5 2-slot non-final prefill chunk RPC failed");
+        }
+        bytes_tx.fetch_add(sizeof(req) + x27_bytes + tap_bytes, std::memory_order_relaxed);
+        bytes_rx.fetch_add(sizeof(resp), std::memory_order_relaxed);
+        prefill_chunks_sent.fetch_add(1u, std::memory_order_relaxed);
+#else
+        (void)slot_idx; (void)pos_base; (void)count; (void)x27_q16; (void)taps_q4; (void)tap_col_offset; (void)tap_count;
+#endif
+    }
+
+    std::uint32_t dual_slot_send_prefill_final_async(
+        std::uint32_t slot_idx,
+        std::int32_t pos_base,
+        std::uint32_t count,
+        const std::uint8_t * x27_q16,
+        const std::uint8_t * taps_q4,
+        std::uint32_t tap_col_offset,
+        std::uint32_t tap_count,
+        bool use_compact_sample,
+        bool want_init_dflash,
+        std::uint32_t block_tokens_override,
+        float p_min_override)
+    {
+#if !defined(_WIN32)
+        std::lock_guard<std::mutex> lk(sock_mtx_);
+        if (!drain_pending_dtail_locked()) close_locked();
+        if (!ensure_connected_locked()) {
+            throw std::runtime_error("Dual-PS5 Tail disconnected before 2-slot final prefill");
+        }
+        const std::size_t x27_bytes = std::size_t(count) * kDualX27Q16Bytes;
+        const std::size_t tap_bytes = std::size_t(tap_count) * kDualTapQ4Bytes;
+        std::uint16_t flags = kDualPrefillFlagFinalChunk | kDualPrefillFlagX27Q16 | kDualPrefillFlagTapsQ4 | kDualRpcFlagDualSlotMode;
+        if (slot_idx != 0u)   flags |= kDualRpcFlagSlot1;
+        if (use_compact_sample) flags |= kDualPrefillFlagCompactSample;
+        if (strict_fp16_det_.load(std::memory_order_relaxed)) flags |= kDualPrefillFlagStrictFp16;
+        if (want_init_dflash && cfg_.dflash2_enabled) {
+            flags |= kDualPrefillFlagWantDflash | kDualPrefillFlagTreeDraft;
+        }
+        const std::uint32_t eff_bt =
+            (block_tokens_override >= 2u && block_tokens_override <= 16u)
+                ? block_tokens_override
+                : cfg_.dflash2_block_tokens;
+        std::uint32_t p_min_bits = 0u;
+        if (p_min_override >= 0.0f && p_min_override <= 0.95f) {
+            std::memcpy(&p_min_bits, &p_min_override, sizeof(float));
+        }
+
+        DualRpcReqHeader req{};
+        req.magic         = kDualReqMagic;
+        req.cmd           = kDualCmdPrefillChunk;
+        req.flags         = flags;
+        req.seq_no        = ++seq_no_;
+        req.payload_bytes = static_cast<std::uint32_t>(x27_bytes + tap_bytes);
+        req.arg0          = pos_base;
+        req.arg1          = static_cast<std::int32_t>(count);
+        req.arg2          = (tap_col_offset & 0xFFFu) | ((tap_count & 0xFFFu) << 12u) | ((eff_bt & 0x1Fu) << 24u);
+        req.arg3          = p_min_bits;
+
+        struct iovec iov[3]{};
+        int niov = 0;
+        iov[niov++] = { &req, sizeof(req) };
+        iov[niov++] = { const_cast<std::uint8_t *>(x27_q16), x27_bytes };
+        if (tap_bytes > 0u) {
+            iov[niov++] = { const_cast<std::uint8_t *>(taps_q4), tap_bytes };
+        }
+        if (!send_iov_exact(fd_, iov, niov)) {
+            close_locked();
+            throw std::runtime_error("Dual-PS5 2-slot final prefill async send failed");
+        }
+        bytes_tx.fetch_add(sizeof(req) + x27_bytes + tap_bytes, std::memory_order_relaxed);
+        prefill_chunks_sent.fetch_add(1u, std::memory_order_relaxed);
+        prefill_pipelined_chunks.fetch_add(1u, std::memory_order_relaxed);
+        return req.seq_no;
+#else
+        (void)slot_idx; (void)pos_base; (void)count; (void)x27_q16; (void)taps_q4;
+        (void)tap_col_offset; (void)tap_count; (void)use_compact_sample;
+        (void)want_init_dflash; (void)block_tokens_override; (void)p_min_override;
+        return 0u;
+#endif
+    }
+
+    void dual_slot_recv_prefill_final_complete(
+        std::uint32_t expected_seq_no,
+        std::int32_t prompt_end_pos,
+        bool use_compact_sample,
+        float * dst_logits,
+        DualSlotStagedDraft * out_staged)
+    {
+#if !defined(_WIN32)
+        std::lock_guard<std::mutex> lk(sock_mtx_);
+        if (fd_ < 0) {
+            throw std::runtime_error("Dual-PS5 Tail socket closed during 2-slot final prefill completion");
+        }
+        const std::size_t lg_bytes = use_compact_sample ? kDualQ4skBytes : kDualQ4amBytes;
+        DualRpcRespHeader resp{};
+        DualDraftBlockTail dtail{};
+        if (!recv_all_exact(fd_, &resp, sizeof(resp)) ||
+            resp.magic != kDualRespMagic ||
+            resp.cmd != kDualCmdPrefillChunk ||
+            resp.seq_no != expected_seq_no ||
+            resp.status != kDualStatusOk ||
+            resp.payload_bytes != lg_bytes + sizeof(dtail) ||
+            !recv_all_exact(fd_, dst_logits, lg_bytes) ||
+            !recv_all_exact(fd_, &dtail, sizeof(dtail))) {
+            close_locked();
+            throw std::runtime_error("Dual-PS5 2-slot final prefill completion readback failed");
+        }
+        bytes_rx.fetch_add(sizeof(resp) + lg_bytes + sizeof(dtail), std::memory_order_relaxed);
+        if (out_staged) {
+            if (dtail.anchor_tok >= 0) {
+                out_staged->unpack_from_dtail(dtail, prompt_end_pos);
+            } else {
+                out_staged->clear();
+            }
+        }
+#else
+        (void)expected_seq_no; (void)prompt_end_pos; (void)use_compact_sample; (void)dst_logits; (void)out_staged;
+#endif
+    }
+
+    DualSlotInflightDecode dual_slot_send_decode_async(
+        std::uint32_t slot_idx,
+        std::int32_t cur_pos,
+        std::uint32_t n_cols,
+        const DualTree16Spec * tree16,
+        const std::int32_t * linear_draft_ids,
+        const std::uint8_t * prepacked_x27_q16,
+        const std::uint8_t * prepacked_taps_q4,
+        bool want_dflash,
+        bool use_stoch,
+        const std::int32_t * pen_ids,
+        std::uint32_t n_pen_ids,
+        std::uint32_t block_and_cap_override,
+        float p_min_override)
+    {
+        DualSlotInflightDecode inf{};
+#if !defined(_WIN32)
+        if (!prepacked_x27_q16 || n_cols == 0u || n_cols > kDualMaxVerifyCols) {
+            throw std::invalid_argument("Invalid Dual-PS5 2-slot decode_verify dimensions");
+        }
+        std::lock_guard<std::mutex> lk(sock_mtx_);
+        if (fd_ < 0) {
+            throw std::runtime_error("Dual-PS5 Tail socket closed before 2-slot decode send");
+        }
+        const bool send_taps   = want_dflash && cfg_.dflash2_enabled && (prepacked_taps_q4 != nullptr);
+        const bool use_q4sk    = use_stoch;
+        const bool use_defer   = use_q4sk && send_taps;
+        const bool use_compact = !use_q4sk;
+        const bool use_t16     = (tree16 != nullptr) && (tree16->n_draft >= 2u) && (1u + tree16->n_draft == n_cols);
+
+        const std::size_t x27_bytes = std::size_t(n_cols) * kDualX27Q16Bytes;
+        const std::size_t tap_bytes = send_taps ? (std::size_t(n_cols) * kDualTapQ4Bytes) : 0u;
+        const std::uint32_t eff_n_pen =
+            (use_q4sk && pen_ids != nullptr) ? std::min<std::uint32_t>(n_pen_ids, kDualMaxPenIds) : 0u;
+        const std::uint32_t pen_hdr[2] = { eff_n_pen, 0u };
+        const std::size_t pen_bytes = use_q4sk
+            ? (sizeof(pen_hdr) + std::size_t(eff_n_pen) * sizeof(std::int32_t))
+            : 0u;
+
+        const std::uint32_t raw_bt = block_and_cap_override & 0x1Fu;
+        const std::uint32_t eff_bt = (raw_bt >= 2u && raw_bt <= 16u) ? raw_bt : cfg_.dflash2_block_tokens;
+        const std::uint32_t raw_mv = (block_and_cap_override >> 8u) & 0x3Fu;
+        const std::uint32_t eff_mv = (raw_mv >= 1u && raw_mv <= 15u) ? raw_mv : std::max<std::uint32_t>(1u, eff_bt - 1u);
+
+        DualDecodeMetaPayload meta{};
+        for (std::uint32_t i = 0u; i < kDualMaxVerifyCols; ++i) meta.draft_ids[i] = -1;
+        meta.p_min = (p_min_override >= 0.0f && p_min_override <= 0.95f) ? p_min_override : cfg_.dflash2_p_min;
+        meta.block_tokens = (eff_bt & 0x1Fu) | ((eff_mv & 0x3Fu) << 8u) | kDualWireMetaDisableHeadPf;
+        if (use_t16) {
+            tree16->pack_into_meta(meta);
+        } else if (linear_draft_ids != nullptr) {
+            for (std::uint32_t j = 0u; j + 1u < n_cols; ++j) {
+                meta.draft_ids[j] = linear_draft_ids[j];
+            }
+        }
+
+        std::uint16_t flags = kDualDecodeFlagX27Q16 | kDualDecodeFlagTapsQ4 | kDualRpcFlagDualSlotMode;
+        if (slot_idx != 0u) flags |= kDualRpcFlagSlot1;
+        if (send_taps)      flags |= kDualDecodeFlagWantDflash;
+        if (use_compact)    flags |= kDualDecodeFlagCompactTop2;
+        if (use_t16)        flags |= kDualDecodeFlagTreeVerify;
+        if (use_q4sk)       flags |= kDualDecodeFlagCompactSample;
+        if (use_defer)      flags |= kDualDecodeFlagDeferCommit;
+        if (strict_fp16_det_.load(std::memory_order_relaxed)) flags |= kDualDecodeFlagStrictFp16;
+
+        DualRpcReqHeader req{};
+        req.magic         = kDualReqMagic;
+        req.cmd           = kDualCmdDecodeVerify;
+        req.flags         = flags;
+        req.seq_no        = ++seq_no_;
+        req.payload_bytes = static_cast<std::uint32_t>(sizeof(meta) + x27_bytes + tap_bytes + pen_bytes);
+        req.arg0          = cur_pos;
+        req.arg1          = static_cast<std::int32_t>(n_cols);
+
+        struct iovec iov[6]{};
+        int niov = 0;
+        iov[niov++] = { &req, sizeof(req) };
+        iov[niov++] = { &meta, sizeof(meta) };
+        iov[niov++] = { const_cast<std::uint8_t *>(prepacked_x27_q16), x27_bytes };
+        if (tap_bytes > 0u) {
+            iov[niov++] = { const_cast<std::uint8_t *>(prepacked_taps_q4), tap_bytes };
+        }
+        if (use_q4sk) {
+            iov[niov++] = { const_cast<std::uint32_t *>(pen_hdr), sizeof(pen_hdr) };
+            if (eff_n_pen > 0u) {
+                iov[niov++] = { const_cast<std::int32_t *>(pen_ids), std::size_t(eff_n_pen) * sizeof(std::int32_t) };
+            }
+        }
+
+        const auto t0 = std::chrono::steady_clock::now();
+        if (!send_iov_exact(fd_, iov, niov)) {
+            close_locked();
+            throw std::runtime_error("Dual-PS5 2-slot decode_verify async send failed");
+        }
+        bytes_tx.fetch_add(sizeof(req) + sizeof(meta) + x27_bytes + tap_bytes + pen_bytes, std::memory_order_relaxed);
+        if (send_taps) {
+            dflash2_steps.fetch_add(1u, std::memory_order_relaxed);
+        }
+
+        inf.active     = true;
+        inf.seq_no     = req.seq_no;
+        inf.slot_idx   = slot_idx;
+        inf.n_cols     = n_cols;
+        inf.row_floats = use_q4sk ? kDualQ4skFloats : kDualQ4t2Floats;
+        inf.use_q4sk   = use_q4sk;
+        inf.use_defer  = use_defer;
+        inf.t_sent     = t0;
+        return inf;
+#else
+        (void)slot_idx; (void)cur_pos; (void)n_cols; (void)tree16; (void)linear_draft_ids;
+        (void)prepacked_x27_q16; (void)prepacked_taps_q4; (void)want_dflash; (void)use_stoch;
+        (void)pen_ids; (void)n_pen_ids; (void)block_and_cap_override; (void)p_min_override;
+        return inf;
+#endif
+    }
+
+    const float * dual_slot_recv_decode_logits(
+        const DualSlotInflightDecode & inf,
+        std::vector<float> & dst_buf)
+    {
+#if !defined(_WIN32)
+        std::lock_guard<std::mutex> lk(sock_mtx_);
+        if (!inf.active || fd_ < 0) {
+            throw std::runtime_error("Dual-PS5 Tail socket closed before 2-slot decode receive");
+        }
+        DualRpcRespHeader resp{};
+        if (!recv_all_exact(fd_, &resp, sizeof(resp)) ||
+            resp.magic != kDualRespMagic ||
+            resp.cmd != kDualCmdDecodeVerify ||
+            resp.seq_no != inf.seq_no ||
+            resp.status != kDualStatusOk) {
+            close_locked();
+            throw std::runtime_error("Dual-PS5 2-slot decode_verify response header failed");
+        }
+        const std::size_t logits_bytes     = std::size_t(inf.n_cols) * inf.row_floats * sizeof(float);
+        const std::size_t expected_payload = logits_bytes + (inf.use_defer ? 0u : sizeof(DualDraftBlockTail));
+        if (resp.payload_bytes != expected_payload) {
+            close_locked();
+            throw std::runtime_error("Dual-PS5 2-slot decode_verify payload size mismatch");
+        }
+        if (dst_buf.size() < std::size_t(inf.n_cols) * inf.row_floats) {
+            dst_buf.resize(std::size_t(inf.n_cols) * inf.row_floats);
+        }
+        if (!recv_all_exact(fd_, dst_buf.data(), logits_bytes)) {
+            close_locked();
+            throw std::runtime_error("Dual-PS5 2-slot decode_verify logits readback failed");
+        }
+        const std::uint64_t us = static_cast<std::uint64_t>(
+            std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - inf.t_sent).count());
+        bytes_rx.fetch_add(sizeof(resp) + logits_bytes, std::memory_order_relaxed);
+        decode_steps.fetch_add(1u, std::memory_order_relaxed);
+        last_decode_rpc_us.store(us, std::memory_order_relaxed);
+        total_decode_rpc_us.fetch_add(us, std::memory_order_relaxed);
+        stoch_ack_pending_ = inf.use_defer;
+        return dst_buf.data();
+#else
+        (void)inf; (void)dst_buf;
+        return nullptr;
+#endif
+    }
+
+    void dual_slot_recv_greedy_dtail(
+        std::int32_t committed_end_pos,
+        DualSlotStagedDraft * out_staged)
+    {
+#if !defined(_WIN32)
+        std::lock_guard<std::mutex> lk(sock_mtx_);
+        if (fd_ < 0) {
+            throw std::runtime_error("Dual-PS5 Tail socket closed before 2-slot dtail receive");
+        }
+        const auto tw0 = std::chrono::steady_clock::now();
+        DualDraftBlockTail dtail{};
+        if (!recv_all_exact(fd_, &dtail, sizeof(dtail))) {
+            close_locked();
+            throw std::runtime_error("Dual-PS5 2-slot greedy dtail readback failed");
+        }
+        const auto tw_us = static_cast<std::uint64_t>(
+            std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - tw0).count());
+        bytes_rx.fetch_add(sizeof(dtail), std::memory_order_relaxed);
+        dtail_wait_steps.fetch_add(1u, std::memory_order_relaxed);
+        total_dtail_wait_us.fetch_add(tw_us, std::memory_order_relaxed);
+        if (out_staged) {
+            if (dtail.anchor_tok >= 0) {
+                out_staged->unpack_from_dtail(dtail, committed_end_pos);
+            } else {
+                out_staged->clear();
+            }
+        }
+#else
+        (void)committed_end_pos; (void)out_staged;
+#endif
+    }
+
+    void dual_slot_finish_stoch_defer_commit(
+        std::int32_t cur_pos,
+        std::uint32_t n_committed_kv,
+        std::uint8_t branch,
+        bool want_next_df,
+        std::int32_t bonus_tok,
+        const std::int32_t * obs_toks,
+        std::uint32_t n_obs_toks,
+        std::uint16_t committed_col_mask,
+        DualSlotStagedDraft * out_staged)
+    {
+#if !defined(_WIN32)
+        std::lock_guard<std::mutex> lk(sock_mtx_);
+        stoch_ack_pending_ = false;
+        if (fd_ < 0) {
+            throw std::runtime_error("Dual-PS5 Tail socket closed before 2-slot stochastic commit ack");
+        }
+        DualStochCommitAck ack{};
+        ack.magic              = kDualStochAckMagic;
+        ack.n_committed_kv     = static_cast<std::uint16_t>(n_committed_kv);
+        ack.branch             = branch;
+        ack.want_next_df       = (want_next_df && bonus_tok >= 0) ? 1u : 0u;
+        ack.committed_col_mask = committed_col_mask;
+        ack.bonus_tok          = bonus_tok;
+        const std::uint32_t n_obs = std::min<std::uint32_t>(n_obs_toks, 16u);
+        ack.n_obs_toks         = n_obs;
+        for (std::uint32_t i = 0u; i < n_obs; ++i) {
+            ack.obs_toks[i] = obs_toks ? obs_toks[i] : -1;
+        }
+        if (!send_all_exact(fd_, &ack, sizeof(ack))) {
+            close_locked();
+            throw std::runtime_error("Dual-PS5 2-slot failed to send DualStochCommitAck");
+        }
+        bytes_tx.fetch_add(sizeof(ack), std::memory_order_relaxed);
+        if (ack.want_next_df != 0u) {
+            const auto tw0 = std::chrono::steady_clock::now();
+            DualDraftBlockTail dtail{};
+            if (!recv_all_exact(fd_, &dtail, sizeof(dtail))) {
+                close_locked();
+                throw std::runtime_error("Dual-PS5 2-slot stochastic dtail readback failed");
+            }
+            const auto tw_us = static_cast<std::uint64_t>(
+                std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - tw0).count());
+            bytes_rx.fetch_add(sizeof(dtail), std::memory_order_relaxed);
+            dtail_wait_steps.fetch_add(1u, std::memory_order_relaxed);
+            total_dtail_wait_us.fetch_add(tw_us, std::memory_order_relaxed);
+            if (out_staged) {
+                if (dtail.anchor_tok >= 0) {
+                    out_staged->unpack_from_dtail(dtail, cur_pos + static_cast<std::int32_t>(n_committed_kv));
+                } else {
+                    out_staged->clear();
+                }
+            }
+        } else if (out_staged) {
+            out_staged->clear();
+        }
+#else
+        (void)cur_pos; (void)n_committed_kv; (void)branch; (void)want_next_df;
+        (void)bonus_tok; (void)obs_toks; (void)n_obs_toks; (void)committed_col_mask; (void)out_staged;
 #endif
     }
 };

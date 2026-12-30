@@ -288,11 +288,11 @@ public:
                               hdr[1] == 0x34514D41u &&
                               hdr[2] == static_cast<std::uint32_t>(n_vocab) &&
                               hdr[3] == 0xA55AA55Au);
-        const bool is_q4sk = (n_vocab >= 1556 &&
+        const bool is_q4sk = (n_vocab >= 1572 &&
                               hdr[0] == 0x5134534Bu &&
                               hdr[1] == 0x4B533451u &&
                               hdr[2] == static_cast<std::uint32_t>(n_vocab) &&
-                              hdr[3] >= 1u && hdr[3] <= 776u);
+                              hdr[3] >= 1u && hdr[3] <= 784u);
         if (is_q4sk) {
             const std::uint32_t count_k = hdr[3];
             cands.reserve(count_k);

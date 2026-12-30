@@ -266,7 +266,9 @@ void main() {
         if (is_inject) {
             const uint layer_idx = (p.flags >> 4u) & 7u;
             const uint req_tag   = (p.flags >> 8u) << 20u;
-            const uint slot      = uint(pos) % 2560u;
+            const bool half_ring = ((p.flags & 0x08u) != 0u);
+            const uint half_base = ((p.flags & 0x80u) != 0u) ? 1280u : 0u;
+            const uint slot      = half_ring ? (half_base + (uint(pos) % 1280u)) : (uint(pos) % 2560u);
             const uint kv_idx    = ((layer_idx * 2560u + slot) * 8u + head_idx) * 64u + lane;
             const uint vb = strided_qkv
                 ? (p.src0_off + col * 2048u + 1024u + head_idx * 128u)

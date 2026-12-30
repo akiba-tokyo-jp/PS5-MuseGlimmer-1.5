@@ -487,7 +487,9 @@ struct QwenGdnFusedPipelines {
     vk_pipeline glim_gemm_d_iq4_xs;
     vk_pipeline glim_qkvg_gemm_iq4_xs;
     vk_pipeline glim_qkvg_gemm_m_iq4_xs;
+    vk_pipeline glim_qkvg_gemm_d_iq4_xs;
     vk_pipeline glim_fgu_gemm_iq4_xs;
+    vk_pipeline glim_fgu_gemm_d_iq4_xs;
     vk_pipeline glim_pnp;
     vk_pipeline glim_pnp_fp16;
     vk_pipeline glim_qknr;
@@ -1397,9 +1399,15 @@ static void qwen_ensure_gdn_pipelines(ggml_backend_vk_context * ctx) {
         g_qwen_gdn_pipes.glim_qkvg_gemm_m_iq4_xs = qwen_create_raw_spv_pipeline(
             dev, "qwen_ps5_glim_qkvg_gemm_m_iq4_xs", qwen_ps5_glim_qkvg_gemm_m_iq4_xs_spv, qwen_ps5_glim_qkvg_gemm_m_iq4_xs_spv_bytes,
             6, sizeof(QwenGlimMatVecPushConstants), {64u, 32u, 1u}, true, sg);
+        g_qwen_gdn_pipes.glim_qkvg_gemm_d_iq4_xs = qwen_create_raw_spv_pipeline(
+            dev, "qwen_ps5_glim_qkvg_gemm_d_iq4_xs", qwen_ps5_glim_qkvg_gemm_d_iq4_xs_spv, qwen_ps5_glim_qkvg_gemm_d_iq4_xs_spv_bytes,
+            6, sizeof(QwenGlimMatVecPushConstants), {128u, 16u, 1u}, true, sg);
         g_qwen_gdn_pipes.glim_fgu_gemm_iq4_xs = qwen_create_raw_spv_pipeline(
             dev, "qwen_ps5_glim_fgu_gemm_iq4_xs", qwen_ps5_glim_fgu_gemm_iq4_xs_spv, qwen_ps5_glim_fgu_gemm_iq4_xs_spv_bytes,
             4, sizeof(QwenGlimMatVecPushConstants), {64u, 64u, 1u}, true, sg);
+        g_qwen_gdn_pipes.glim_fgu_gemm_d_iq4_xs = qwen_create_raw_spv_pipeline(
+            dev, "qwen_ps5_glim_fgu_gemm_d_iq4_xs", qwen_ps5_glim_fgu_gemm_d_iq4_xs_spv, qwen_ps5_glim_fgu_gemm_d_iq4_xs_spv_bytes,
+            4, sizeof(QwenGlimMatVecPushConstants), {64u, 16u, 1u}, true, sg);
         g_qwen_gdn_pipes.glim_pnp = qwen_create_raw_spv_pipeline(
             dev, "qwen_ps5_glim_pnp_eq6656", qwen_ps5_glim_pnp_eq6656_spv, qwen_ps5_glim_pnp_eq6656_spv_bytes,
             6, sizeof(QwenGlimPnpPushConstants), {1u, 1u, 1u}, true, sg);
@@ -2208,7 +2216,8 @@ void __wrap__Z15ggml_vk_upscaleP23ggml_backend_vk_contextRNSt3__110shared_ptrI17
         dst->op_params[4] = 0;
         dst->op_params[5] = 0;
 
-        if (n_cols > 16u && t_gate->type == GGML_TYPE_IQ4_XS) {
+        const bool strict_fgu_det = g_qwen_vk_strict_fp16_determinism.load(std::memory_order_relaxed);
+        if ((n_cols > 16u || (n_cols >= 9u && !strict_fgu_det)) && t_gate->type == GGML_TYPE_IQ4_XS) {
             const vk_subbuffer b_gate = _Z24ggml_vk_tensor_subbufferPK23ggml_backend_vk_contextPK11ggml_tensorb(ctx, t_gate, false);
             const vk_subbuffer b_up   = _Z24ggml_vk_tensor_subbufferPK23ggml_backend_vk_contextPK11ggml_tensorb(ctx, t_up,   false);
             const vk_subbuffer b_x    = _Z24ggml_vk_tensor_subbufferPK23ggml_backend_vk_contextPK11ggml_tensorb(ctx, t_x,    true);
@@ -2288,7 +2297,9 @@ void __wrap__Z15ggml_vk_upscaleP23ggml_backend_vk_contextRNSt3__110shared_ptrI17
                 }
             }
 
-            vk_pipeline & fgu_gpipe = g_qwen_gdn_pipes.glim_fgu_gemm_iq4_xs;
+            vk_pipeline & fgu_gpipe = (n_cols <= 16u && g_qwen_gdn_pipes.glim_fgu_gemm_d_iq4_xs)
+                ? g_qwen_gdn_pipes.glim_fgu_gemm_d_iq4_xs
+                : g_qwen_gdn_pipes.glim_fgu_gemm_iq4_xs;
             GGML_ASSERT(fgu_gpipe != nullptr);
             _Z37ggml_pipeline_request_descriptor_setsP23ggml_backend_vk_contextRNSt3__110shared_ptrI18vk_pipeline_structEEj(ctx, fgu_gpipe, 1);
             QwenGlimMatVecPushConstants pc{
@@ -2311,9 +2322,9 @@ void __wrap__Z15ggml_vk_upscaleP23ggml_backend_vk_contextRNSt3__110shared_ptrI17
         // route all `n_cols >= 7` IQ4_XS batches to swizzled `multi_c4` (`_c4`, `N_CP = 2`, `GLIM_IQ4_COOP_LDS = 1`)!
         const bool is_iq4_fgu = (t_gate->type == GGML_TYPE_IQ4_XS);
         const bool strict_f16 = is_iq4_fgu && g_qwen_vk_strict_fp16_determinism.load(std::memory_order_relaxed);
-        const bool use_c8   = (!is_iq4_fgu && n_cols >= 6u && n_cols <= 8u);
+        const bool use_c8   = is_iq4_fgu ? (!strict_f16 && n_cols >= 7u && n_cols <= 8u) : (n_cols >= 6u && n_cols <= 8u);
         const bool use_c12  = false;
-        const bool multi_c4 = is_iq4_fgu ? (n_cols >= 7u) : (!use_c8 && n_cols >= 9u);
+        const bool multi_c4 = is_iq4_fgu ? (!use_c8 && n_cols >= 7u) : (!use_c8 && n_cols >= 9u);
         const uint32_t n_col_blks = multi_c4 ? ((n_cols + 3u) >> 2u) : 1u;
         vk_pipeline & pipe = (t_gate->type == GGML_TYPE_IQ4_XS)
             ? ((n_cols == 1u && !strict_f16) ? g_qwen_gdn_pipes.glim_fgu_iq4_xs_c1
@@ -2392,7 +2403,8 @@ void __wrap__Z15ggml_vk_upscaleP23ggml_backend_vk_contextRNSt3__110shared_ptrI17
                     get_misalign_bytes(ctx, t_wq) == 0u && get_misalign_bytes(ctx, t_wk) == 0u &&
                     get_misalign_bytes(ctx, t_wv) == 0u && get_misalign_bytes(ctx, t_wg) == 0u);
 
-        if (n_cols > 16u && t_wq->type == GGML_TYPE_IQ4_XS) {
+        const bool strict_qkvg_det = g_qwen_vk_strict_fp16_determinism.load(std::memory_order_relaxed);
+        if ((n_cols > 16u || (n_cols >= 9u && !strict_qkvg_det)) && t_wq->type == GGML_TYPE_IQ4_XS) {
             const vk_subbuffer b_wq  = _Z24ggml_vk_tensor_subbufferPK23ggml_backend_vk_contextPK11ggml_tensorb(ctx, t_wq, false);
             const vk_subbuffer b_wk  = _Z24ggml_vk_tensor_subbufferPK23ggml_backend_vk_contextPK11ggml_tensorb(ctx, t_wk, false);
             const vk_subbuffer b_wv  = _Z24ggml_vk_tensor_subbufferPK23ggml_backend_vk_contextPK11ggml_tensorb(ctx, t_wv, false);
@@ -2450,9 +2462,11 @@ void __wrap__Z15ggml_vk_upscaleP23ggml_backend_vk_contextRNSt3__110shared_ptrI17
                 }
             }
 
-            vk_pipeline & qkvg_gpipe = (n_cols <= 32u)
-                ? g_qwen_gdn_pipes.glim_qkvg_gemm_m_iq4_xs
-                : g_qwen_gdn_pipes.glim_qkvg_gemm_iq4_xs;
+            vk_pipeline & qkvg_gpipe = (n_cols <= 16u && g_qwen_gdn_pipes.glim_qkvg_gemm_d_iq4_xs)
+                ? g_qwen_gdn_pipes.glim_qkvg_gemm_d_iq4_xs
+                : ((n_cols <= 32u)
+                    ? g_qwen_gdn_pipes.glim_qkvg_gemm_m_iq4_xs
+                    : g_qwen_gdn_pipes.glim_qkvg_gemm_iq4_xs);
             GGML_ASSERT(qkvg_gpipe != nullptr);
             _Z37ggml_pipeline_request_descriptor_setsP23ggml_backend_vk_contextRNSt3__110shared_ptrI18vk_pipeline_structEEj(ctx, qkvg_gpipe, 1);
             QwenGlimMatVecPushConstants pc{
@@ -2476,8 +2490,8 @@ void __wrap__Z15ggml_vk_upscaleP23ggml_backend_vk_contextRNSt3__110shared_ptrI17
 
         const bool is_iq4_qkvg = (t_wq->type == GGML_TYPE_IQ4_XS);
         const bool strict_f16  = is_iq4_qkvg && g_qwen_vk_strict_fp16_determinism.load(std::memory_order_relaxed);
-        const bool use_c8   = (!is_iq4_qkvg && n_cols >= 6u && n_cols <= 8u);
-        const bool multi_c4 = is_iq4_qkvg ? (n_cols >= 7u) : (n_cols >= 9u);
+        const bool use_c8   = is_iq4_qkvg ? (!strict_f16 && n_cols >= 7u && n_cols <= 8u) : (n_cols >= 6u && n_cols <= 8u);
+        const bool multi_c4 = is_iq4_qkvg ? (!use_c8 && n_cols >= 7u) : (n_cols >= 9u);
         const uint32_t n_col_blks = multi_c4 ? ((n_cols + 3u) >> 2u) : 1u;
         vk_pipeline & pipe = (t_wq->type == GGML_TYPE_IQ4_XS)
             ? ((n_cols == 1u && !strict_f16) ? g_qwen_gdn_pipes.glim_qkvg_iq4_xs_c1
@@ -2538,7 +2552,8 @@ void __wrap__Z15ggml_vk_upscaleP23ggml_backend_vk_contextRNSt3__110shared_ptrI17
         GGML_ASSERT(get_misalign_bytes(ctx, t_a) == 0u &&
                     (x_mis & 15u) == 0u && (g_mis & 15u) == 0u && (d_mis & 3u) == 0u);
 
-        if (n_cols > 16u && t_a->type == GGML_TYPE_IQ4_XS && t_a->ne[0] == 4096 && t_a->ne[1] == 6656 &&
+        const bool strict_wog_det = g_qwen_vk_strict_fp16_determinism.load(std::memory_order_relaxed);
+        if ((n_cols > 16u || (n_cols >= 9u && !strict_wog_det)) && t_a->type == GGML_TYPE_IQ4_XS && t_a->ne[0] == 4096 && t_a->ne[1] == 6656 &&
             g_qwen_glim_fp16_x_ready.load(std::memory_order_acquire) &&
             g_qwen_gdn_pipes.glim_pack_x_fp16)
         {
@@ -2582,10 +2597,12 @@ void __wrap__Z15ggml_vk_upscaleP23ggml_backend_vk_contextRNSt3__110shared_ptrI17
                 }
             }
 
-            // Short-batch WOG (N = 17..64): fuse `X * sigmoid(Gate)` -> FP32 scratch (`<= 1.0 MiB` in GL2) + single-tile GEMM!
-            vk_pipeline & wog_gpipe = (n_cols <= 32u)
-                ? g_qwen_gdn_pipes.glim_gemm_m_iq4_xs
-                : g_qwen_gdn_pipes.glim_gemm_iq4_xs;
+            // Short-batch / Tree-16 WOG (N = 7..64): fuse `X * sigmoid(Gate)` -> FP32 scratch (`<= 1.0 MiB` in GL2) + single-tile GEMM!
+            vk_pipeline & wog_gpipe = (n_cols <= 16u && g_qwen_gdn_pipes.glim_gemm_d_iq4_xs)
+                ? g_qwen_gdn_pipes.glim_gemm_d_iq4_xs
+                : ((n_cols <= 32u)
+                    ? g_qwen_gdn_pipes.glim_gemm_m_iq4_xs
+                    : g_qwen_gdn_pipes.glim_gemm_iq4_xs);
             if (wog_gpipe) {
                 if (!ctx->unsynced_nodes_written.empty()) {
                     ggml_vk_sync_buffers(ctx, subctx);
@@ -2618,8 +2635,9 @@ void __wrap__Z15ggml_vk_upscaleP23ggml_backend_vk_contextRNSt3__110shared_ptrI17
         }
 
         const bool is_iq4_wog = (t_a->type == GGML_TYPE_IQ4_XS);
-        const bool use_c8   = (!is_iq4_wog && n_cols >= 6u && n_cols <= 8u);
-        const bool multi_c4 = is_iq4_wog ? (n_cols >= 7u) : (n_cols >= 9u);
+        const bool strict_wog_f16 = is_iq4_wog && g_qwen_vk_strict_fp16_determinism.load(std::memory_order_relaxed);
+        const bool use_c8   = is_iq4_wog ? (!strict_wog_f16 && n_cols >= 7u && n_cols <= 8u) : (n_cols >= 6u && n_cols <= 8u);
+        const bool multi_c4 = is_iq4_wog ? (!use_c8 && n_cols >= 7u) : (n_cols >= 9u);
         const uint32_t n_col_blks = multi_c4 ? ((n_cols + 3u) >> 2u) : 1u;
         vk_pipeline * pipe_ptr = nullptr;
         if (t_a->type == GGML_TYPE_IQ2_XS) {
@@ -2735,6 +2753,7 @@ void __wrap__Z15ggml_vk_upscaleP23ggml_backend_vk_contextRNSt3__110shared_ptrI17
         dst->op_params[4] = 0;
         dst->op_params[5] = 0;
         if (dst->op_params[3] == 1 &&
+            !g_qwen_vk_strict_fp16_determinism.load(std::memory_order_relaxed) &&
             tap_enable == 0u &&
             n_cols > 64u && n_cols <= 1024u &&
             g_qwen_glim_fp16_x_ready.load(std::memory_order_acquire) &&
@@ -3029,11 +3048,15 @@ void __wrap__Z15ggml_vk_mul_matP23ggml_backend_vk_contextRNSt3__110shared_ptrI17
             qwen_ensure_gdn_pipelines(ctx);
             const uint32_t n_cols = static_cast<uint32_t>(dst->ne[1]);
             const bool is_iq4_mmv     = (t_a->type == GGML_TYPE_IQ4_XS);
-            const bool can_single_c8  = (!is_iq4_mmv && n_cols >= 6u && n_cols <= 8u && t_a->type != GGML_TYPE_IQ2_S);
+            const bool strict_mmv_det = is_iq4_mmv && g_qwen_vk_strict_fp16_determinism.load(std::memory_order_relaxed);
+            const bool can_single_c8  = is_iq4_mmv
+                ? (!strict_mmv_det && n_cols >= 7u && n_cols <= 8u)
+                : (n_cols >= 6u && n_cols <= 8u && t_a->type != GGML_TYPE_IQ2_S);
             const bool can_single_c12 = false;
             const bool can_multi_c4   = (!can_single_c8 &&
-                                         (is_iq4_mmv ? (n_cols >= 7u && n_cols <= 16u) : (n_cols >= 9u && n_cols <= 16u)) &&
-                                         t_a->type != GGML_TYPE_IQ2_S &&
+                                         (is_iq4_mmv
+                                             ? (strict_mmv_det && n_cols >= 7u && n_cols <= 16u)
+                                             : (n_cols >= 9u && n_cols <= 16u && t_a->type != GGML_TYPE_IQ2_S)) &&
                                          ((static_cast<uint64_t>(t_a->ne[1]) * ((n_cols + 3u) >> 2u) + 15ull) / 16ull <=
                                           ctx->device->properties.limits.maxComputeWorkGroupCount[0]));
             const bool use_gemm   = (!can_single_c8 && !can_single_c12 && !can_multi_c4 &&
@@ -3342,7 +3365,7 @@ static bool qwen_glim_try_dispatch_gqa16_fa(
         return false;
     }
     if (q->ne[0] != 128 || k->ne[0] != 128 || v->ne[0] != 128 || dst->ne[0] != 128 ||
-        q->ne[1] < 2 || q->ne[1] > 8 ||
+        q->ne[1] < 2 || q->ne[1] > 16 ||
         q->ne[2] != 32 || k->ne[2] != 2 || v->ne[2] != 2 ||
         q->ne[3] != 1 || k->ne[3] != 1 || v->ne[3] != 1 ||
         k->ne[1] < 1024 || v->ne[1] != k->ne[1] ||
@@ -3397,7 +3420,7 @@ static bool qwen_glim_try_dispatch_gqa16_fa(
     const uint32_t n_tok    = static_cast<uint32_t>(q->ne[1]);
     const uint32_t kv_len   = static_cast<uint32_t>(k->ne[1]);
     const uint32_t n_ttiles = (n_tok + 4u) / 5u;
-    const uint32_t max_sk   = (n_ttiles == 1u) ? 36u : 18u;
+    const uint32_t max_sk   = std::max<uint32_t>(1u, 36u / n_ttiles);
     uint32_t split_k  = 1u;
     uint32_t split_kv = (kv_len + 15u) & ~15u;
     if (kv_len > 32u) {
