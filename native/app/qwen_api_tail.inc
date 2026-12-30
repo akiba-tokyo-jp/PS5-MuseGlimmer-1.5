@@ -4852,7 +4852,7 @@
                                 !rpc_dual_slot &&
                                 !head_pf_just_hit &&
                                 can_draft_bonus &&
-                                (!meta_disable_head_pf || meta_enable_idle_la) &&
+                                meta_enable_idle_la &&
                                 (qwen_glim_dflash2_try_resolve_idle_lookahead != nullptr);
                             if (allow_unified_idle_la) {
                                 std::int32_t la_tree18[18]{};

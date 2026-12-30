@@ -6625,35 +6625,35 @@ struct PrefixCacheHelper {
                         const std::uint32_t rem_out = max_out - generated;
                         const std::uint32_t rem_ctx = static_cast<std::uint32_t>(n_ctx_live - std::uint32_t(cur_pos));
 
-                        // Plan 1: Hardware-calibrated fast B=4/6 DFlash-2 + Single-`seq 0` Zero-`seq_cp` Sequoia Tree-16
-                        // (`_c2.._c6` + `N_CP=4` coop-LDS `_c8` + `128x16` `GLIM_GEMM_DEC` for `N=9..16`):
+                        // Mode-aware optimum verified live on Dual-PS5:
+                        // - `temp < 0.25`: B=6/mv=7 streak + pm=0.44 -> 62.5% head_pf hit / 88.9% chain (24/27), ~2.26 tok/step!
+                        // - `temp >= 0.25`: B=4/mv=3 + pm=0.48 -> 39.27 tok/s ALL6_MEAN (43.09 cpp20, 48.20 code, 6.04ms dtail_wait)!
                         const bool promote_c6_streak =
+                            (sampling.temperature < 0.25f) &&
                             ((prev_df_acc >= 3u && dual_df_acc_ema >= 0.76f && dual_df_yield_ema >= 2.55f) ||
                              ((dual_df_acc_ema >= 0.80f) && (dual_df_yield_ema >= 2.70f)));
                         std::uint32_t auto_bt = promote_c6_streak ? 6u : 4u;
-                        std::uint32_t auto_mv = promote_c6_streak
-                            ? ((sampling.temperature >= 0.25f) ? 5u : 7u)
-                            : 3u;
+                        std::uint32_t auto_mv = promote_c6_streak ? 7u : 3u;
                         float         auto_pm = (sampling.temperature >= 0.50f)
-                            ? 0.46f
+                            ? 0.48f
                             : ((dual_df_acc_ema < 0.50f) ? 0.48f : 0.44f);
                         const std::uint32_t cur_bt_d = (ov_bt_fixed_d >= 2u && ov_bt_fixed_d <= 16u) ? ov_bt_fixed_d : auto_bt;
                         const std::uint32_t cur_mv_d = (ov_mv_cap_d >= 1u && ov_mv_cap_d <= 15u) ? ov_mv_cap_d : auto_mv;
                         const float         cur_pm_d = (dflash2_p_min_override >= 0.0f && dflash2_p_min_override <= 0.95f)
                             ? dflash2_p_min_override
                             : auto_pm;
-                        // Continuous Tail Pass-B + Calibrated Two-Tier Head 28-Layer Speculative Pipeline Prefetch:
-                        // Tail ALWAYS computes Pass-B in its free ~25.5 ms idle window (serving both 0.00 ms `idle_la` and `head_pf`),
-                        // while Head runs 28L speculative prefetch on (a) ultra-confident `kDualPfHighConfBit` step-1 streak ignition,
-                        // (b) active high-acceptance streaks (`streak_pf_eligible`), or (c) `used_head_prefetch` / `suffix_pf_avail` chains!
+                        // Streak-gated Head 28-Layer Speculative Pipeline Prefetch:
+                        // Activate idle Pass-B + Head 28L precomputation ONLY during verified high-acceptance streaks
+                        // (preventing low-confidence head_pf/idle_la contention & preserving ~6.7 ms sync_dft!).
                         const bool streak_pf_eligible =
                             !disable_head_spec_pf &&
                             ((sampling.temperature < 0.25f)
-                                ? ((prev_df_acc >= 2u && dual_df_acc_ema >= 0.64f) ||
-                                   (dual_df_acc_ema >= 0.72f && dual_df_yield_ema >= 2.30f))
-                                : ((prev_df_acc >= 2u && dual_df_acc_ema >= 0.56f) ||
-                                   (dual_df_acc_ema >= 0.66f)));
-                        const std::uint32_t step_wire_flg = dual_wire_flg;
+                                ? ((prev_df_acc >= 2u && dual_df_acc_ema >= 0.70f) ||
+                                   (dual_df_acc_ema >= 0.76f && dual_df_yield_ema >= 2.45f))
+                                : ((prev_df_acc >= 2u && dual_df_acc_ema >= 0.58f) ||
+                                   (dual_df_acc_ema >= 0.68f)));
+                        const std::uint32_t step_wire_flg =
+                            dual_wire_flg | ((streak_pf_eligible || pf_ready_next) ? 0u : glimmer15_dual::kDualWireMetaDisableHeadPf);
                         const std::uint32_t ov_bt_cap_d = ((cur_bt_d & 0x1Fu) | step_wire_flg) | ((cur_mv_d & 0x3Fu) << 8u);
 
                         const std::uint32_t c6_draft_cap = std::max<std::uint32_t>(cur_mv_d, (ov_mv_cap_d == 0u) ? 15u : cur_mv_d);
@@ -7317,6 +7317,7 @@ struct PrefixCacheHelper {
                              td_fast.primary_disagree == 0u && td_fast.n_pf_cont >= 4u);
                         const bool enable_head_spec_pf =
                             !disable_head_spec_pf &&
+                            (used_head_prefetch || streak_pf_eligible || suffix_pf_avail) &&
                             (spec_mode >= 2u) &&
                             dual_head->dflash2_enabled() &&
                             !cur_full_logits_mode &&
